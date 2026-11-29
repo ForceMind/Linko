@@ -2743,7 +2743,6 @@ mod tests {
                         repeat: false,
                         modifiers,
                     },
-                    egui::Event::ModifiersChanged(egui::Modifiers::NONE),
                 ],
                 ..Default::default()
             };

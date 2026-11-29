@@ -1424,31 +1424,36 @@ impl App {
             return;
         }
         let action = ctx.input(|input| {
-            let cmd = input.modifiers.command || input.modifiers.ctrl;
-            if cmd && !input.modifiers.alt {
-                if input.key_pressed(egui::Key::Z) {
-                    return Some(if input.modifiers.shift {
-                        "redo"
-                    } else {
-                        "undo"
-                    });
+            for event in &input.events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = *event
+                else {
+                    continue;
+                };
+                let cmd = modifiers.command || modifiers.ctrl;
+                if cmd && !modifiers.alt {
+                    if key == egui::Key::Z && modifiers.shift {
+                        return Some("redo");
+                    }
+                    if key == egui::Key::Z {
+                        return Some("undo");
+                    }
+                    if !modifiers.shift && key == egui::Key::Y {
+                        return Some("redo");
+                    }
                 }
-                if !input.modifiers.shift && input.key_pressed(egui::Key::Y) {
-                    return Some("redo");
-                }
-            }
-            if input.modifiers == egui::Modifiers::NONE {
-                if input.key_pressed(egui::Key::ArrowLeft) {
-                    return Some("left");
-                }
-                if input.key_pressed(egui::Key::ArrowRight) {
-                    return Some("right");
-                }
-                if input.key_pressed(egui::Key::ArrowUp) {
-                    return Some("top");
-                }
-                if input.key_pressed(egui::Key::ArrowDown) {
-                    return Some("bottom");
+                if modifiers == egui::Modifiers::NONE {
+                    match key {
+                        egui::Key::ArrowLeft => return Some("left"),
+                        egui::Key::ArrowRight => return Some("right"),
+                        egui::Key::ArrowUp => return Some("top"),
+                        egui::Key::ArrowDown => return Some("bottom"),
+                        _ => (),
+                    }
                 }
             }
             None
