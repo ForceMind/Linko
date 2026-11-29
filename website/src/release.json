@@ -1,22 +1,22 @@
 {
-  "version": "2026.11.28-0023",
-  "sourceCommit": "6f003fb58f9426b1515fe58bb74290f21ea95c26",
+  "version": "2026.11.29-2014",
+  "sourceCommit": "6c736db2bb0df073a2294c87bb640d7cbe9bcab0",
   "releaseStatus": "experimental",
   "requiresGitHubLogin": false,
   "downloads": [
     {
       "platform": "macos",
-      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.11.28-0023/Linko-2026.11.28-0023-darwin-arm64.zip",
-      "sha256": "64efc146d14fa576c639bcbd90b9ece99cac5af25ddba7d2acf1fbd1ad1b22a8",
+      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.11.29-2014/Linko-2026.11.29-2014-darwin-arm64.zip",
+      "sha256": "b41edb3675585774f72334c34027c7b5fd82ef94e6adb159fbf5cbda365735a5",
       "checksumScope": "Portable package ZIP",
-      "bytes": 43483501
+      "bytes": 47267706
     },
     {
       "platform": "windows",
-      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.11.28-0023/Linko-2026.11.28-0023-windows-amd64.zip",
-      "sha256": "6cd4f3e276bb6df14a488223e05631089a1167e00f2e6e4a87ea268221246d20",
+      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.11.29-2014/Linko-2026.11.29-2014-windows-amd64.zip",
+      "sha256": "8bf1a8c4224b5a731420bdf5d6502e891a6d1f4ee4843427df03d0442373f472",
       "checksumScope": "Portable package ZIP",
-      "bytes": 44008672
+      "bytes": 47802961
     }
   ]
 }
