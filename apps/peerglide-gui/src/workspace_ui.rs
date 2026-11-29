@@ -2727,6 +2727,7 @@ mod tests {
                     egui::Pos2::ZERO,
                     Vec2::new(1280.0, 800.0),
                 )),
+                modifiers,
                 events: vec![egui::Event::Key {
                     key,
                     physical_key: None,
