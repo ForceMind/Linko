@@ -369,6 +369,12 @@ mod tests {
         assert_eq!(first_route.target.edge, Edge::Left);
         assert_eq!(second_route.target.edge, Edge::Top);
         assert_eq!(second_route.fraction, 0.25);
+        let (_, overshot, overshot_peer) = routes
+            .select_at(&layout, (5.0, 50.0))
+            .context("exposed routed edge lost its first overshoot sample")?;
+        assert_eq!(overshot.segment, second_route.segment);
+        assert_eq!(overshot.fraction, second_route.fraction);
+        assert_eq!(overshot_peer.certificate, second_peer.certificate);
         plan["peers"][1]["fingerprint"] = serde_json::json!(first.fingerprint());
         std::fs::write(&path, serde_json::to_vec(&plan)?)?;
         assert!(Routes::load(&path, &local.certificate, &layout).is_err());
