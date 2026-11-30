@@ -1,5 +1,9 @@
 # 屏跃：本机 Codex 接手开发
 
+## 当前官网下载（2026-11-30）
+
+官网 0.1.15 公开提供 `2026.11.30-1712` 的 Windows x64 `.exe` 安装程序和 macOS Apple 芯片 `.dmg`。应用提交 `47e6b41`，两个安装文件复用 [Actions 46388409753](https://github.com/ForceMind/Linko/actions/runs/46388409753) 原件，匿名完整下载、长度和 SHA-256 已核对。官网源码 PR402 为 `b3b22cc`，Actions 实际网站构建为 `d5cf77df`，Cloudflare 生产部署为 `4fcb386d`。双机使用同版「开启并诊断」。跨屏受阻时，在任意一端复制两端摘要。完整证据见 `VALIDATION.md`。[官网下载](https://linko-63e.pages.dev/#preview) · [公开开发预览](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1712)
+
 ## 安装格式验收候选（2026-11-30）
 
 PR180 `e8f0c6b` 的 `2026.11.30-1702` 已生成 Windows x64 安装程序和 macOS Apple 芯片 DMG。验证范围为 Windows 当前用户安装、从 `2026.11.30-1225` 覆盖升级、卸载并保留用户数据。macOS 验证只读挂载、目标文件及复制后同一 ad-hoc 签名。安装格式输入是同提交的已校验 ZIP。下一次公开发布需分别核对签名信任状态与下载授权，双机功能验收仍由用户执行。实现入口为 `tools/package_installers.py` 和 `tools/linko-windows.iss`。[Actions](https://github.com/ForceMind/Linko/actions/runs/46386865452)

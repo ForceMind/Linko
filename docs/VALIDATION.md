@@ -1,5 +1,12 @@
 # Validation record
 
+## 官网 0.1.15 与免登录安装版 2026.11.30-1712（2026-11-30）
+
+- 用户授权公开发布 Windows x64 安装程序和 macOS Apple 芯片 DMG，并更新既有 Cloudflare Pages。公开 [Release v2026.11.30-1712](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1712) 为开发预览，标签指向 PR180 `47e6b410f56b5628358fc505535e8044bcf25b0d`。复用 [应用 Actions 46388409753](https://github.com/ForceMind/Linko/actions/runs/46388409753) 的原始安装文件和独立 SHA-256，其中 macOS Caps Lock 回归、Windows 安装覆盖与卸载保留配置、DMG 只读挂载及复制后 ad-hoc 签名完整性均已通过。
+- Windows 安装程序为 35,613,026 字节，SHA-256 `4b3c2657034af8fa9e007a99f94a3e7348a9d1323bbf992d3d597441a0196b14`。macOS DMG 为 50,053,194 字节，SHA-256 `41d8679afc600b6f5f6734fb76eed7b66f4513fc6229ba5d68f06c4cb5ae54f7`。原件、GitHub 上传摘要、官网清单、公开校验文件和匿名分段下载的整文件摘要一致。官网上线后从两条静态入口回读，匿名 HEAD 均为 200，长度准确。
+- [官网 PR402](https://github.com/ForceMind/Linko/pull/402) 提交 `b3b22ccba32f6807f5a14841533f14e609892783`。客户端校验限定同一版本、平台和安装格式，官网静态检查覆盖错版本、平台对调、ZIP 和 Actions 链接，站点源码 Rust CI 与配对上游检查也通过。部署复用 [官网 Actions 46398923782](https://github.com/ForceMind/Linko/actions/runs/46398923782) 产物 `15368567331`，产物 ZIP SHA-256 `fe28de1884b52b04205090ddb4b07bac9308568be6acff9f74b2954258b7868b`，网站构建提交 `d5cf77df3c4eeef77a4e7078df321eb70226404b`。
+- Cloudflare `linko/main` 当前生产部署 `4fcb386d-9720-4a23-9eab-ad540dda565b` 状态 success。正式 Pages 域的 11 项在线资源 SHA-256 和安全头通过，两个正式域名与独立部署均指向相同的 `.exe` 和 `.dmg`。Windows 发布者签名、macOS Developer ID 公证及实际双机 C06 留待各自验收。[正式 Pages 域](https://linko-63e.pages.dev/#preview) · [自定义域](https://linko.xincreates.com/#preview) · [独立部署](https://4fcb386d.linko-63e.pages.dev/)
+
 ## Windows 安装程序与 macOS DMG（2026-11-30）
 
 - PR180 提交 `e8f0c6bcbbb09652c98162197c84c004c5eba531` 的 Actions 候选为 `2026.11.30-1702`。两种安装容器都以同一提交已验证的便携 ZIP 为输入。三端 Rust CI、便携包升级回滚、严格依赖审计、配对上游与 GUI 资源检查通过。[Rust CI](https://github.com/ForceMind/Linko/actions/runs/46386865452)
