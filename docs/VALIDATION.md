@@ -1,5 +1,12 @@
 # Validation record
 
+## 分段布局的外侧越界坐标（2026-11-29）
+
+- 已在 PR180 的 `ce17f1f` 复现。正常屏内边缘样本可选中第二分段，移到显示器外侧后，`Routes::select_at` 在分段匹配前返回空。相同回归在 Windows、macOS、Ubuntu 都报告 `exposed routed edge lost its first overshoot sample`。[复现 CI](https://github.com/ForceMind/Linko/actions/runs/46351915431)
+- `73cf61c` 让自动分段选路从全布局选择唯一最近的屏幕，并且只接受沿单个已暴露边缘越界的点。保留切向位置、分段映射和配对证书绑定。共享边、位于其他屏内、没有对应分段、等距及双轴角落越界仍拒绝。屏内选路、显式 CLI 探测和回程后须进入屏内才可重新触发的条件沿用。同步补了 Windows 首包测试的两轮会话分隔，等待前一轮释放后的可靠流确认。
+- 最终提交 `b41a81b` 将锁文件的 `curve25519-dalek` 更新到官方修复版 5.1.0。严格依赖审计、锁定工作区测试和配对上游检查在 Actions 通过。[最终 CI](https://github.com/ForceMind/Linko/actions/runs/46353162134) · [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+- macOS 首轮的 GUI 压力检查曾在文件续传用例等接收端监听时失败。同一提交复跑该作业后通过。候选 `2026.11.30-1225` 的三端包均从 `2026.11.29-2014` 成功升级启动，拒绝篡改回滚并恢复旧包。物理分段触边与真实双向输入随 C06 验收。[Windows](https://github.com/ForceMind/Linko/actions/runs/46353162134/artifacts/15347796320) · [macOS](https://github.com/ForceMind/Linko/actions/runs/46353162134/artifacts/15348667302) · [Linux](https://github.com/ForceMind/Linko/actions/runs/46353162134/artifacts/15348260935)
+
 ## 官网 0.1.13 与含 Oink 参考 UI 交互的公开验收包 2026.11.29-2014（2026-11-29）
 
 - 将桌面视觉改版 [PR #317](https://github.com/ForceMind/Linko/pull/317)–[PR #320](https://github.com/ForceMind/Linko/pull/320)（`desktop-gesture-settings`，`408549a`）零冲突合入 [PR #180](https://github.com/ForceMind/Linko/pull/180)（`07c9b4a`），并按本地参考 [Oink `3ca82127`](https://github.com/oinkvm/oink/tree/3ca82127e61f9d7106a70574a82cc63566d7a572) 在现有 `eframe` 内补齐 Oink 风格交互（`513e9f7`、`aa5ebb1`、`dca92bf`、`b899130`、`6c736db`）：展开侧栏设备内联能力胶囊（键鼠/权限/接收，均走既有显式同意与权限门控）、设置页侧栏子目录、画布工具栏布局撤销/重做与 `Ctrl/Cmd+Z` / `Ctrl+Y` / 方向键排屏（保留全部锁定门控），以及画布屏幕与侧栏设备行共享的右键上下文菜单。
