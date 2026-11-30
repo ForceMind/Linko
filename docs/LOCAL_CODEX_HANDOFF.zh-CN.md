@@ -1,5 +1,9 @@
 # 屏跃：本机 Codex 接手开发
 
+## 安装格式验收候选（2026-11-30）
+
+PR180 `e8f0c6b` 的 `2026.11.30-1702` 已生成 Windows x64 安装程序和 macOS Apple 芯片 DMG。验证范围为 Windows 当前用户安装、从 `2026.11.30-1225` 覆盖升级、卸载并保留用户数据。macOS 验证只读挂载、目标文件及复制后同一 ad-hoc 签名。安装格式输入是同提交的已校验 ZIP。下一次公开发布需分别核对签名信任状态与下载授权，双机功能验收仍由用户执行。实现入口为 `tools/package_installers.py` 和 `tools/linko-windows.iss`。[Actions](https://github.com/ForceMind/Linko/actions/runs/46386865452)
+
 ## 当前公开双机验收包（2026-11-29）
 
 Cloudflare Pages 官网 0.1.14 的公开下载为 Windows x64 与 macOS Apple 芯片同版 `2026.11.30-1225`。PR180 应用提交为 `b41a81b`，包含分段布局越界修复及通过严格审计的依赖锁。原始 ZIP 来自 [Actions 46353162134](https://github.com/ForceMind/Linko/actions/runs/46353162134)，已核对 GitHub 上传摘要、匿名完整下载和上线后的免登录链接。官网源码 PR402 为 `633d9c2`，实际 Actions 构建为 `ccab67e0`，Cloudflare 正式部署为 `8b0fac71`。继续保留应用提交与网站构建提交区分。双机使用同版「开启并诊断」，现场受阻时从任意一端复制两端摘要。详细证据见 `VALIDATION.md`。[官网](https://linko-63e.pages.dev/#preview) · [公开开发预览](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1225)

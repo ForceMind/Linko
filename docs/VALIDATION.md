@@ -1,5 +1,13 @@
 # Validation record
 
+## Windows 安装程序与 macOS DMG（2026-11-30）
+
+- PR180 提交 `e8f0c6bcbbb09652c98162197c84c004c5eba531` 的 Actions 候选为 `2026.11.30-1702`。两种安装容器都以同一提交已验证的便携 ZIP 为输入。三端 Rust CI、便携包升级回滚、严格依赖审计、配对上游与 GUI 资源检查通过。[Rust CI](https://github.com/ForceMind/Linko/actions/runs/46386865452)
+- Windows x64 使用托管机自带 Inno Setup 6.7.1，安装到当前用户的 `%LOCALAPPDATA%\Programs\Linko`。从已验证的 `2026.11.30-1225` 构建同 AppId 的测试基线，演练安装、覆盖升级到 `2026.11.30-1702`、卸载，核对载荷哈希、卸载登记和 worker 启动。卸载后用户配置、证书和身份测标以及安装目录内用户自建文件保留。Windows 发布者代码签名待做。[验证日志](https://github.com/ForceMind/Linko/actions/runs/46386865452/job/141750375742) · [安装程序产物](https://github.com/ForceMind/Linko/actions/runs/46386865452/artifacts/15363720120)
+- macOS Apple 芯片用 `hdiutil` 生成只读 DMG，含原 `Linko.app`、Applications 链接、构建来源与许可文件。CI 已校验映像、挂载、核对文件及原 ad-hoc 签名，并复制到临时 Applications 目录验证完整性和 worker 启动。Developer ID 签名、公证与真实双机仍待验收。[验证日志](https://github.com/ForceMind/Linko/actions/runs/46386865452/job/141750375892) · [DMG 产物](https://github.com/ForceMind/Linko/actions/runs/46386865452/artifacts/15361997843)
+
+Actions 下载外层 ZIP 内含相应安装文件和独立 SHA-256。当前交付为 Actions 验收，公开下载与官网部署按各自授权推进。
+
 ## 官网 0.1.14 与公开双机验收包 2026.11.30-1225（2026-11-29）
 
 - 用户授权发布 Windows/macOS 开发预览并更新现有 Cloudflare Pages 正式站点。公开 [Release v2026.11.30-1225](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1225) 的标签指向 `b41a81b61df9d804202591b93787eae1a8da068e`。两端复用 [应用 Actions 46353162134](https://github.com/ForceMind/Linko/actions/runs/46353162134) 原 ZIP 和校验文件，包内 checkout 为 `e5164577a92927c8686c7e98a0e3d4e2ce10b8c9`，源码树 `dca9382ed8f1298357bba2c00b6b2b2c0df90eae` 与候选一致。
