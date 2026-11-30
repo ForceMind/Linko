@@ -160,6 +160,38 @@ jobs:
           LINKO_PACKAGE_ARTIFACT: linko-prototype-${{ matrix.os }}
           LINKO_CURRENT_PACKAGE_DIR: ${{ runner.temp }}/linko-current-portable
 
+  installer:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: build
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linko-prototype-${{ matrix.os }}
+          path: ${{ runner.temp }}/linko-installer-portable
+      - name: Package and rehearse installer from the verified portable archive
+        run: python tools/package_installers.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINKO_REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+          LINKO_PACKAGE_ARTIFACT: linko-prototype-${{ matrix.os }}
+          LINKO_CURRENT_PACKAGE_DIR: ${{ runner.temp }}/linko-installer-portable
+          LINKO_INSTALLER_DIR: ${{ runner.temp }}/linko-installer-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linko-installer-${{ matrix.os }}
+          path: ${{ runner.temp }}/linko-installer-output/*
+          if-no-files-found: error
+
   dependency-audit:
     runs-on: ubuntu-latest
     env:
