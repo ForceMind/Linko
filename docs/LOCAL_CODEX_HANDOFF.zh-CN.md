@@ -1,5 +1,63 @@
 # 屏跃：本机 Codex 接手开发
 
+## 当前官网下载（2026-11-30）
+
+官网 0.1.15 公开提供 `2026.11.30-1712` 的 Windows x64 `.exe` 安装程序和 macOS Apple 芯片 `.dmg`。应用提交 `47e6b41`，两个安装文件复用 [Actions 46388409753](https://github.com/ForceMind/Linko/actions/runs/46388409753) 原件，匿名完整下载、长度和 SHA-256 已核对。官网源码 PR402 为 `b3b22cc`，Actions 实际网站构建为 `d5cf77df`，Cloudflare 生产部署为 `4fcb386d`。双机使用同版「开启并诊断」。跨屏受阻时，在任意一端复制两端摘要。完整证据见 `VALIDATION.md`。[官网下载](https://linko-63e.pages.dev/#preview) · [公开开发预览](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1712)
+
+## 安装格式验收候选（2026-11-30）
+
+PR180 `e8f0c6b` 的 `2026.11.30-1702` 已生成 Windows x64 安装程序和 macOS Apple 芯片 DMG。验证范围为 Windows 当前用户安装、从 `2026.11.30-1225` 覆盖升级、卸载并保留用户数据。macOS 验证只读挂载、目标文件及复制后同一 ad-hoc 签名。安装格式输入是同提交的已校验 ZIP。下一次公开发布需分别核对签名信任状态与下载授权，双机功能验收仍由用户执行。实现入口为 `tools/package_installers.py` 和 `tools/linko-windows.iss`。[Actions](https://github.com/ForceMind/Linko/actions/runs/46386865452)
+
+## 当前公开双机验收包（2026-11-29）
+
+Cloudflare Pages 官网 0.1.14 的公开下载为 Windows x64 与 macOS Apple 芯片同版 `2026.11.30-1225`。PR180 应用提交为 `b41a81b`，包含分段布局越界修复及通过严格审计的依赖锁。原始 ZIP 来自 [Actions 46353162134](https://github.com/ForceMind/Linko/actions/runs/46353162134)，已核对 GitHub 上传摘要、匿名完整下载和上线后的免登录链接。官网源码 PR402 为 `633d9c2`，实际 Actions 构建为 `ccab67e0`，Cloudflare 正式部署为 `8b0fac71`。继续保留应用提交与网站构建提交区分。双机使用同版「开启并诊断」，现场受阻时从任意一端复制两端摘要。详细证据见 `VALIDATION.md`。[官网](https://linko-63e.pages.dev/#preview) · [公开开发预览](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1225)
+
+## 分段布局越界修复（2026-11-29）
+
+PR180 在三端 Actions 复现了分段选路问题。自动分段路由现会把越界样本归到本机唯一最近屏幕的暴露边缘，并保留分段映射、配对证书、共享边拦截及屏内重新触发条件。最终提交 `b41a81b` 的候选版本为 `2026.11.30-1225`。三端构建、锁定测试、严格审计和升级回滚均通过。原生鼠标的真机双向跨屏与实际分段布局随 [#3/C06](https://github.com/ForceMind/Linko/issues/3) 验收。[验证记录](https://github.com/ForceMind/Linko/actions/runs/46353162134)
+
+## 当前优先故障与公开候选（2026-11-29）
+
+PR #180（`6c736db2bb0df073a2294c87bb640d7cbe9bcab0`）现已集成：桌面改版 PR #317–#320（`07c9b4a`）+ Oink 参考 UI 交互（`513e9f7`–`6c736db`：侧栏内联能力胶囊与设置子目录、画布撤销/重做与方向键排屏、屏幕/设备右键上下文菜单，全部保留显式同意、权限、布局锁与紧急恢复门控）、PR #312 两端独立诊断流互看与一键「复制两端摘要」及 `KVM-HELD/1` 按住状态、外侧未裁剪越界触边修复与回程边缘 8 单位阻力。[Actions 46261201073](https://github.com/ForceMind/Linko/actions/runs/46261201073) 三端包、Linux Xvfb 界面冒烟、升级回滚、GUI 内存诊断与配对上游检查 11/11 全部通过。
+
+官网 [linko-63e.pages.dev](https://linko-63e.pages.dev/#preview) 已上线 **0.1.13**（Cloudflare 生产部署 `dd648088`，源码 PR402 `3d5269c`，Actions 产物 `15311047043`），公开下载已切换为同版 Windows x64 / macOS Apple 芯片验收候选 **`2026.11.29-2014`**（[Release v2026.11.29-2014](https://github.com/ForceMind/Linko/releases/tag/v2026.11.29-2014)，复用 Actions `46261201073` 原 ZIP，无二次打包）。线上 11 项文件哈希、安全头及 GitHub / `gh-proxy.org` 匿名下载均已核对；应用源码 `main` 未合并。
+
+C06 尚未通过，此前 `2026.11.20-1322` 现场卡点与 #10 历史根因仍未知。双机统一验收请两端使用同版 `2026.11.29-2014` 且均选「开启并诊断」；如遇跨屏受阻，在**任意一端**右键本机屏幕/设备 →「诊断与资料」或进入「设置 → 诊断与资料 → 高级诊断」一键点击**「复制两端摘要」**即可带出双方 `KVM-DIAG/5`、本机说明行与 `KVM-HELD/1`。详见 `VALIDATION.md`。
+
+## 早期公开候选记录（2026-11-27 晚）
+
+PR #312（`diag-held-and-peer-sync`，`e41e381`）已合入 PR #180（合并提交 `6f003fb58f9426b1515fe58bb74290f21ea95c26`），带来独立低优先级 QUIC 诊断流互看（ADR-0019）、任意一端一键「复制两端摘要」、本机说明行与 `KVM-HELD/1` 按住状态诊断，同时保留 `b94b4d4` 的外侧越界触边修复、原生鼠标回调回归及托管 Windows/macOS 双角色首包回归。[Actions 46033236090](https://github.com/ForceMind/Linko/actions/runs/46033236090) 三端包、升级回滚、GUI 内存诊断与配对上游检查 11/11 全部通过。
+
+官网 [linko-63e.pages.dev](https://linko-63e.pages.dev/#preview) 已上线 **0.1.12**（Cloudflare 生产部署 `2831d6cc`，源码 PR402 `3e9a20d`，Actions 产物 `15218037713`），公开下载已切换为同版 Windows x64 / macOS Apple 芯片验收候选 **`2026.11.28-0023`**（[Release v2026.11.28-0023](https://github.com/ForceMind/Linko/releases/tag/v2026.11.28-0023)，复用 Actions `46033236090` 原 ZIP，无二次打包）。线上 11 项文件哈希、安全头及 GitHub / `gh-proxy.org` 匿名下载均已核对；应用源码 `main` 未合并。
+
+C06 尚未通过，此前 `2026.11.20-1322` 现场卡点与 #10 历史根因仍未知。双机统一验收请两端使用同版 `2026.11.28-0023` 且均选「开启并诊断」；如遇跨屏受阻，只需在**任意一端**打开「设置 → 诊断与资料 → 高级诊断」点击**「复制两端摘要」**即可带出双方 `KVM-DIAG/5`、本机说明行与 `KVM-HELD/1`（同时可顺带确认 macOS Caps Lock 开启态与独立分段布局 `routed_source.rs`）。详见 `VALIDATION.md`。
+
+## 早期公开候选记录（2026-11-27）
+
+PR180 `b94b4d4`（含 `510ef8f`）修复了 `session.rs` `primary_edge_entry` 丢弃主屏外侧未裁剪越界坐标（如 Windows `WH_MOUSE_LL` 外推屏幕边界时返回的越界点）的问题，补齐 Windows `mouse_hook` 与 macOS `callback` 鼠标回调单元测试，并在托管 Windows 与 macOS（只读权限预检通过，`native=true`）双连接角色跑通精确触边 + 越界触边两轮首包与恢复回归。[Actions 45954302383](https://github.com/ForceMind/Linko/actions/runs/45954302383) 三端包、升级回滚、GUI 内存诊断与配对上游检查 11/11 通过。
+
+官网 [linko-63e.pages.dev](https://linko-63e.pages.dev/#preview) 已上线 **0.1.11**（Cloudflare 生产部署 `a58d85ed`，源码 PR402 `a6b3772`，Actions 产物 `15187881506`），公开下载已切换为同版 Windows x64 / macOS Apple 芯片验收候选 **`2026.11.27-1449`**（[Release v2026.11.27-1449](https://github.com/ForceMind/Linko/releases/tag/v2026.11.27-1449)，复用 Actions `45954302383` 原 ZIP，无二次打包）。线上 11 项文件哈希、安全头与匿名下载均已核对；应用源码 `main` 未合并。
+
+C06 尚未通过，此前 `2026.11.20-1322` 现场卡点与 #10 历史根因仍未知。双机统一验收请使用两端同版 `2026.11.27-1449` 并开启「开启并诊断」；若遇到跨屏受阻，保留连接状态与两端 `KVM-DIAG/5`（重点核对发送端 `edge_hit/blk_gate/acq_tx/grant/commit/deq/tx` 与接收端 `acq_rx/rx/apply/sdk_fail/first_rx_to`），并顺带核对 macOS Caps Lock 开启态与独立分段布局（`routed_source.rs`）。详见 `VALIDATION.md`。
+
+## 历史排查记录（2026-11-26）
+
+用户安装官网 `2026.11.20-1322` 后确认两个方向均无法跨屏。按固定提交的 Oink 机制修复了一处刚取权就意外回程的问题，[PR180](https://github.com/ForceMind/Linko/pull/180) 最新修复为 `983c169`，候选 `2026.11.27-0118` 的三端包、回归测试和升级回滚均有 [Actions 证据](https://github.com/ForceMind/Linko/actions/runs/45866678224)，详情见 `VALIDATION.md`。公开官网当前仍下载 `2026.11.20-1322`。
+
+C06 尚未通过，原失败会话是否已取权仍未知。若统一双机验收仍遇到跨屏故障，用当次连接状态和两端 KVM-DIAG/5 按顺序定位原生开启、触边、取权、回程和接收注入。诊断摘要按钮只在已有摘要时显示。继续复用原单一捕获和恢复生命周期，编译测试只在 Actions。
+
+PR180 `5a79351` 增加交换连接角色的首个移动测试。两种角色都通过取权并发送首个移动，Windows 托管桌面读回预期光标位置且无 `first_rx_to`，macOS 与 Ubuntu 验证到会话接收处理。发送端使用协议测试端，真实触边和 macOS 注入随 C06 验收。遇到故障先对照发送端 `acq_tx/grant/commit/tx` 和接收端 `acq_rx/rx/apply/sdk_fail/first_rx_to`，从第一个断点继续。详见 `VALIDATION.md`。[Actions](https://github.com/ForceMind/Linko/actions/runs/45874950570)
+
+PR180 `28d2ffa` 补上 Windows 托管桌面标准会话的发送端测试。两种连接角色均从模拟边缘位置经过真捕获提交和 QUIC 发送，首包及本地恢复通过。候选 `2026.11.27-0310` 三端升级回滚通过。后续 C06 使用同一候选核对真实触边以及两端首个阶段计数，分段布局和 macOS 原生路径仍待现场验证。[Actions](https://github.com/ForceMind/Linko/actions/runs/45881596535)
+
+## 当前官网发布接手（2026-11-25）
+
+官网 [linko-63e.pages.dev](https://linko-63e.pages.dev/#preview) 已上线 0.1.10，公开下载为 Windows x64/macOS Apple 芯片同版 `2026.11.20-1322`。[开发预览](https://github.com/ForceMind/Linko/releases/tag/v2026.11.20-1322) 已发布，用户可免登录下载四项核心功能验收包。原 ZIP 来自 PR180 `3790a804` 的 Actions，两端包内版本、构建来源、原随包摘要及 GitHub 服务端摘要已核对。完整证据见 VALIDATION.md 的「官网 0.1.10 与公开验收包」。
+
+官网源码在 PR402 `2ae5213`，准确提交的官网检查、三端 Rust CI 与依赖审计、配对上游检查通过。部署使用 Actions 产物，实际网站构建提交为 `d7d1f9d`，Cloudflare 正式部署 `b99ab8c2`。正式域名与独立部署域名的本次修改文件和构建清单均通过 HTTP 摘要核对，两端匿名下载端点可用。浏览器未验证，双机验收待用户统一完成。
+
+项目记忆保留本次单目标 Cloudflare Pages 授权，现有项目为 linko，正式分支标识为 main。应用源码主分支未合并。所有编译和测试继续在 Actions，本机不安装软件。Mac 来源的 Wrangler node_modules 无法在本机直接运行，本次使用已有会话和官方 API。后续更新下载时应同步 release.json、无 JS 下载链接、版本校验规则和原 ZIP 摘要。官网 sourceCommit 与 App sourceCommit 分别记录，禁止混用。远程窗口支线从 PR401 继续；它的实验结果不代表已进入本公开验收包。
+
 这是既有 Rust 工程的延续，不是重建项目。仓库 ForceMind/PeerGlide，main，MIT。
 先重新读取 GitHub 当前 main/PR/Issues/CI，不把本文件中的历史 SHA 当作最新状态。
 PR #27 的云端基础候选 6ebeda55b22a3edba159c8f88f34f09784134fa8 已通过三平台
