@@ -1565,6 +1565,12 @@ pub fn pointer(x: f64, y: f64) -> Result<()> {
         anyhow::bail!("native injection unavailable")
     }
 }
+/// Promote the Windows worker process to Per-Monitor-V2 DPI awareness before
+/// hooks or display enumeration run so hook points and display bounds agree.
+pub fn init_process_dpi_awareness() {
+    #[cfg(windows)]
+    windows::init_process_dpi_awareness();
+}
 /// Read the local cursor outside input callbacks. Windows returns physical
 /// desktop pixels and macOS returns CoreGraphics desktop points.
 pub fn cursor_position() -> Option<[f64; 2]> {

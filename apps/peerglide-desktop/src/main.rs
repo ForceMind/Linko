@@ -464,6 +464,7 @@ fn parse_display_origin(text: &str) -> std::result::Result<(f64, f64), &'static 
 }
 
 fn main() -> Result<()> {
+    peerglide_platform::init_process_dpi_awareness();
     match Cli::parse().command {
         Command::PairOffer {
             identity,

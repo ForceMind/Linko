@@ -40,6 +40,18 @@ impl HookState {
             || (usize::from(usage) < self.pairs.keys.len()
                 && matches!(self.pairs.keys[usize::from(usage)], PairOwner::Protected(_)))
     }
+    #[cfg(target_os = "macos")]
+    pub(super) fn clear_unowned_startup_key(&mut self, token: u16) -> bool {
+        let index = usize::from(token);
+        let owned =
+            index < self.pairs.keys.len() && !matches!(self.pairs.keys[index], PairOwner::Empty);
+        let unknown_owned =
+            token >= 0x8000 && self.pairs.unknown[index / 64] & (1u64 << (index % 64)) != 0;
+        if owned || unknown_owned {
+            return false;
+        }
+        self.keys.remove(&token)
+    }
     fn finish_force_chord(&mut self) {
         if self.pairs.force_pending && !self.suppressed_modifiers() && !self.physical_key_held(0x29)
         {

@@ -13,6 +13,15 @@ const TAG: usize = 0x50474c44;
 /// Receiver injection queue; adjacent pointer moves coalesce into one slot.
 const INJECT_CAPACITY: usize = 256;
 
+/// Promote the worker process to Per-Monitor-V2 DPI awareness once before any
+/// hooks or display queries run. Already-configured host processes ignore this
+/// cleanly while threads still enter PMv2 explicitly.
+pub(super) fn init_process_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Runs once on the receiver injection thread, matching the capture thread's
 /// coordinate context. It installs no hook.
 pub(super) fn prepare_inject_thread() {
@@ -149,6 +158,7 @@ fn capture_impl(
     local_gestures: Option<gesture_capture::CallbackBroker>,
     receive: Option<(receive_driver::ReceiveEngine, Arc<ReceiveWake>)>,
 ) -> Result<CaptureThread> {
+    init_process_dpi_awareness();
     let reservation = capture_thread::Reservation::acquire()?;
     let (ready, rx) = std::sync::mpsc::sync_channel(1);
     let thread = CaptureThread::spawn_reserved(
@@ -1683,5 +1693,21 @@ mod tests {
         };
         assert_eq!(route, restored);
         assert_eq!((x, y), (f64::from(interior.x), f64::from(interior.y)));
+    }
+
+    #[test]
+    fn process_dpi_awareness_matches_display_layout_metrics() {
+        init_process_dpi_awareness();
+        let _dpi = windows_display::PhysicalContext::enter().unwrap();
+        let layout = windows_display::read_display_layout().unwrap();
+        let primary = layout
+            .displays()
+            .iter()
+            .find(|display| display.id == layout.primary())
+            .unwrap();
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f64;
+        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f64;
+        assert!((primary.bounds.right - primary.bounds.left - width).abs() <= f64::EPSILON);
+        assert!((primary.bounds.bottom - primary.bounds.top - height).abs() <= f64::EPSILON);
     }
 }

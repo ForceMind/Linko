@@ -2,6 +2,7 @@
 use super::*;
 use crate::display_layout::{Bounds, Display, DisplayId, Layout, Rotation};
 use anyhow::{ensure, Context};
+use std::cell::Cell;
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut, sync::Mutex};
 type Ref = *mut c_void;
 #[repr(C)]
@@ -369,6 +370,7 @@ impl FractionalWheel {
 
 thread_local! {
     static WHEEL: RefCell<FractionalWheel> = const { RefCell::new(FractionalWheel::new()) };
+    static STARTUP_KEYS: Cell<StartupKeys> = const { Cell::new(StartupKeys::EMPTY) };
 }
 thread_local! {static STATE:RefCell<Option<HookState>>=const {RefCell::new(None)};}
 static MODIFIERS: Mutex<u64> = Mutex::new(0);
@@ -414,13 +416,15 @@ pub(super) fn capture_receiving(
             // Observe transitions during the startup snapshot. The tap's source is
             // scheduled on this thread only after the initial holds are published.
             CGEventTapEnable(tap, true);
+            let startup_keys = initial_startup_keys();
+            STARTUP_KEYS.set(startup_keys);
             let state = HookState {
                 pairs: PairLedger::default(),
                 stopping: false,
                 toggle_route: None,
                 tx,
                 gate,
-                keys: initial_keys().into_iter().collect(),
+                keys: startup_keys.into_tokens().into_iter().collect(),
                 buttons: initial_buttons().into_iter().collect(),
                 toggle_armed: false,
                 target,
@@ -435,6 +439,7 @@ pub(super) fn capture_receiving(
                 // Fail-open path independent of the async session: a watchdog,
                 // Emergency, fault or stop that leaves Remote reconnects here.
                 reconcile_source_cursor(|| receive_gate.remote_live().is_some());
+                reconcile_startup_keys(|code| CGEventSourceKeyState(HID_SYSTEM_STATE, code));
                 let debt = STATE
                     .with_borrow(|state| state.as_ref().is_some_and(|s| s.pairs.debt != 0))
                     || receive_gate.receiving_epoch().is_some();
@@ -469,6 +474,7 @@ pub(super) fn capture_receiving(
             engine.pump(&mut backend, now_ms(), true);
             let _ = engine.outcome();
             CGEventTapEnable(tap, false);
+            STARTUP_KEYS.set(StartupKeys::EMPTY);
             STATE.with_borrow(|s| {
                 if let Some(s) = s {
                     s.gate.disable();
@@ -531,6 +537,7 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
         match kind {
             10..=12 => {
                 let code = CGEventGetIntegerValueField(event, 9) as u16;
+                clear_startup_key(code);
                 let usage = from_code(code);
                 if kind == 12 {
                     if let Some(usage) = usage.filter(|usage| (0xe0..=0xe7).contains(usage)) {
@@ -991,20 +998,110 @@ fn modifier_flags(bits: u64) -> u64 {
     }
     flags
 }
+/// `kCGEventSourceStateHIDSystemState`: physical HID state, excluding stale
+/// software-synthesized keys or buttons left in `CombinedSessionState` (0).
+const HID_SYSTEM_STATE: i32 = 1;
 /// macOS `kVK_CapsLock`. Quartz reports its latched lock state rather than a
 /// physical press in `CGEventSourceKeyState`.
 const MAC_CAPS_LOCK: u16 = 57;
+/// macOS `kVK_ANSI_KeypadClear` (HID Num Lock / Clear). External keyboards can
+/// leave this lock key latched across capture startup.
+const MAC_KEYPAD_CLEAR: u16 = 71;
 
-fn sampled_keys(mut key_down: impl FnMut(u16) -> bool) -> std::collections::BTreeSet<u16> {
-    // Exclude Caps Lock's latched lock state so enabling Caps Lock never seeds
-    // a permanent held key that blocks outgoing edge handoff or incoming Acquire.
-    (0u16..128)
-        .filter(|code| *code != MAC_CAPS_LOCK && key_down(*code))
-        .map(|code| from_code(code).unwrap_or(0x8000 | code))
-        .collect()
+fn sampled_key_token(code: u16) -> u16 {
+    from_code(code).unwrap_or(0x8000 | code)
 }
-unsafe fn initial_keys() -> std::collections::BTreeSet<u16> {
-    sampled_keys(|code| CGEventSourceKeyState(0, code))
+
+#[derive(Clone, Copy, Default)]
+struct StartupKeys([u64; 2]);
+
+impl StartupKeys {
+    const EMPTY: Self = Self([0, 0]);
+
+    fn sample(mut key_down: impl FnMut(u16) -> bool) -> Self {
+        // Exclude latched lock keys so they never seed a permanent held key
+        // that blocks outgoing edge handoff or incoming Acquire.
+        let mut bits = [0u64; 2];
+        for code in 0u16..128 {
+            if code != MAC_CAPS_LOCK && code != MAC_KEYPAD_CLEAR && key_down(code) {
+                bits[usize::from(code / 64)] |= 1u64 << (code % 64);
+            }
+        }
+        Self(bits)
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == [0, 0]
+    }
+
+    fn clear_code(&mut self, code: u16) {
+        if code < 128 {
+            self.0[usize::from(code / 64)] &= !(1u64 << (code % 64));
+        }
+    }
+
+    fn into_tokens(self) -> std::collections::BTreeSet<u16> {
+        (0u16..128)
+            .filter(|code| self.0[usize::from(*code / 64)] & (1u64 << (*code % 64)) != 0)
+            .map(sampled_key_token)
+            .collect()
+    }
+
+    /// Reconcile startup-polled holds outside callbacks against physical HID
+    /// state so a key released before the tap attached (or whose Up was dropped
+    /// by another tap/IME) cannot lock `CaptureGate` forever.
+    fn reconcile(&mut self, state: &mut HookState, mut key_down: impl FnMut(u16) -> bool) {
+        if self.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for code in 0u16..128 {
+            let word = usize::from(code / 64);
+            let bit = 1u64 << (code % 64);
+            if self.0[word] & bit == 0 {
+                continue;
+            }
+            if !key_down(code) {
+                self.0[word] &= !bit;
+                if state.clear_unowned_startup_key(sampled_key_token(code)) {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            state.update_held();
+        }
+    }
+}
+
+fn clear_startup_key(code: u16) {
+    let mut startup = STARTUP_KEYS.get();
+    if !startup.is_empty() {
+        startup.clear_code(code);
+        STARTUP_KEYS.set(startup);
+    }
+}
+
+fn reconcile_startup_keys(key_down: impl FnMut(u16) -> bool) {
+    let mut startup = STARTUP_KEYS.get();
+    if startup.is_empty() {
+        return;
+    }
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            startup.reconcile(state, key_down);
+        }
+    });
+    STARTUP_KEYS.set(startup);
+}
+
+#[cfg(test)]
+fn sampled_keys(key_down: impl FnMut(u16) -> bool) -> std::collections::BTreeSet<u16> {
+    StartupKeys::sample(key_down).into_tokens()
+}
+
+unsafe fn initial_startup_keys() -> StartupKeys {
+    StartupKeys::sample(|code| CGEventSourceKeyState(HID_SYSTEM_STATE, code))
 }
 fn sampled_buttons(held: u64) -> std::collections::BTreeSet<u8> {
     // Match the existing callback's 0..31 native button numbers. No additional
@@ -1017,11 +1114,11 @@ fn sampled_buttons(held: u64) -> std::collections::BTreeSet<u8> {
 unsafe fn initial_buttons() -> std::collections::BTreeSet<u8> {
     // NSEvent's one-time snapshot can include synthesized state. It is used only
     // conservatively to refuse admission while held, never for event tracking or
-    // physical provenance. Preserve the original three CG source observations.
+    // physical provenance. Query physical HID state for the primary buttons.
     let mut held =
         objc2::rc::autoreleasepool(|_| objc2_app_kit::NSEvent::pressedMouseButtons() as u64);
     for number in 0..3 {
-        if CGEventSourceButtonState(0, number) {
+        if CGEventSourceButtonState(HID_SYSTEM_STATE, number) {
             held |= 1u64 << number;
         }
     }
@@ -1122,7 +1219,7 @@ mod tests {
 
     #[test]
     fn startup_latched_caps_lock_does_not_block_handoff_or_receiving() {
-        let latched_only = sampled_keys(|code| code == MAC_CAPS_LOCK);
+        let latched_only = sampled_keys(|code| code == MAC_CAPS_LOCK || code == MAC_KEYPAD_CLEAR);
         assert!(latched_only.is_empty());
 
         let with_physical_a = sampled_keys(|code| code == MAC_CAPS_LOCK || code == 0);
@@ -1149,6 +1246,40 @@ mod tests {
             .prepare_commit(state.gate.snapshot().epoch())
             .is_some());
         assert!(state.gate.enter_receiving().is_some());
+    }
+
+    #[test]
+    fn startup_key_reconciliation_clears_released_holds_and_keeps_live_pairs() {
+        let mut startup = StartupKeys::sample(|code| code == 0 || code == 11);
+        let (tx, _rx) = capture_events::channel(8).unwrap();
+        let mut state = HookState {
+            pairs: PairLedger::default(),
+            stopping: false,
+            toggle_route: None,
+            tx,
+            gate: CaptureGate::default(),
+            keys: startup.into_tokens().into_iter().collect(),
+            buttons: Default::default(),
+            toggle_armed: false,
+            target: InputCapabilities::new(&key_usages(), true, 7, true).unwrap(),
+        };
+        state.update_held();
+        assert_eq!(state.gate.held_inputs(), 2);
+
+        // Keycode 11 (HID 5) receives a live local Down so it is tap-owned.
+        let local = state.gate.route().unwrap();
+        assert!(!state.key_routed(5, true, local));
+        startup.clear_code(11);
+
+        // Once HID reports keycode 0 (HID 4) up, reconciliation releases only it.
+        startup.reconcile(&mut state, |_| false);
+        assert_eq!(state.gate.held_inputs(), 1);
+        assert!(state.physical_key_held(5));
+        assert!(!state.physical_key_held(4));
+
+        assert!(!state.key_routed(5, false, local));
+        assert_eq!(state.gate.held_inputs(), 0);
+        assert!(state.gate.idle());
     }
 
     #[test]
