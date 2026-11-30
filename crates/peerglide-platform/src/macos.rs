@@ -1144,7 +1144,10 @@ mod tests {
         state.update_held();
         assert!(state.gate.idle());
         assert_eq!(state.gate.held_inputs(), 0);
-        assert!(state.gate.prepare_commit(state.gate.snapshot().epoch()).is_some());
+        assert!(state
+            .gate
+            .prepare_commit(state.gate.snapshot().epoch())
+            .is_some());
         assert!(state.gate.enter_receiving().is_some());
     }
 
