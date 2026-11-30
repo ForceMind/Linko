@@ -1,5 +1,9 @@
 # 屏跃：本机 Codex 接手开发
 
+## 当前公开双机验收包（2026-11-29）
+
+Cloudflare Pages 官网 0.1.14 的公开下载为 Windows x64 与 macOS Apple 芯片同版 `2026.11.30-1225`。PR180 应用提交为 `b41a81b`，包含分段布局越界修复及通过严格审计的依赖锁。原始 ZIP 来自 [Actions 46353162134](https://github.com/ForceMind/Linko/actions/runs/46353162134)，已核对 GitHub 上传摘要、匿名完整下载和上线后的免登录链接。官网源码 PR402 为 `633d9c2`，实际 Actions 构建为 `ccab67e0`，Cloudflare 正式部署为 `8b0fac71`。继续保留应用提交与网站构建提交区分。双机使用同版「开启并诊断」，现场受阻时从任意一端复制两端摘要。详细证据见 `VALIDATION.md`。[官网](https://linko-63e.pages.dev/#preview) · [公开开发预览](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1225)
+
 ## 分段布局越界修复（2026-11-29）
 
 PR180 在三端 Actions 复现了分段选路问题。自动分段路由现会把越界样本归到本机唯一最近屏幕的暴露边缘，并保留分段映射、配对证书、共享边拦截及屏内重新触发条件。最终提交 `b41a81b` 的候选版本为 `2026.11.30-1225`。三端构建、锁定测试、严格审计和升级回滚均通过。原生鼠标的真机双向跨屏与实际分段布局随 [#3/C06](https://github.com/ForceMind/Linko/issues/3) 验收。[验证记录](https://github.com/ForceMind/Linko/actions/runs/46353162134)

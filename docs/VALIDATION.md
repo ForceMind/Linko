@@ -1,5 +1,12 @@
 # Validation record
 
+## 官网 0.1.14 与公开双机验收包 2026.11.30-1225（2026-11-29）
+
+- 用户授权发布 Windows/macOS 开发预览并更新现有 Cloudflare Pages 正式站点。公开 [Release v2026.11.30-1225](https://github.com/ForceMind/Linko/releases/tag/v2026.11.30-1225) 的标签指向 `b41a81b61df9d804202591b93787eae1a8da068e`。两端复用 [应用 Actions 46353162134](https://github.com/ForceMind/Linko/actions/runs/46353162134) 原 ZIP 和校验文件，包内 checkout 为 `e5164577a92927c8686c7e98a0e3d4e2ce10b8c9`，源码树 `dca9382ed8f1298357bba2c00b6b2b2c0df90eae` 与候选一致。
+- Windows ZIP 为 47,807,533 字节，SHA-256 `745c91c23ffb6c2b805fceee7ad0c97d56771543c55f63aaa5c1649a34239dcb`。macOS ZIP 为 47,270,623 字节，SHA-256 `d0d2773f0b83bbaf1e873aa01ca3fa0c072c6844e6c3d45f2836e81d5caefa82`。GitHub 上传摘要、随包校验和匿名完整下载的摘要一致。匿名完整下载在超时后用 HTTP 206 续传完成，生产上线后两条 ZIP 链接以及两份校验文件均匿名返回 200，长度和摘要匹配。
+- 官网 [PR402](https://github.com/ForceMind/Linko/pull/402) 提交 `633d9c2dc34d587d09e0df20d14715d02bbf9e90`。网站静态检查、Rust CI 和配对上游检查都通过。部署使用 [官网 Actions 46373077273](https://github.com/ForceMind/Linko/actions/runs/46373077273) 的原始产物 `15355446713`，外层 SHA-256 `c498b1601699f5362dd1d2c8450bade76625c4409f4bc012f5b147c01c3249bf`，包内网站构建提交为 `ccab67e0b16152ac3f3e0b721d3ab507ad2d6955`。
+- Wrangler 本机连接失败后通过已有 Cloudflare 会话和官方 Pages API 上传相同静态产物。Cloudflare `linko/main` 生产部署 `8b0fac71-b26e-4c3b-8100-78c83d974e19` 状态 success，上一部署为 `dd648088-a050-4b1b-8271-140634ab3d0d`。[Pages 正式域](https://linko-63e.pages.dev/) 的 11 项在线文件 SHA-256、MIME、CSP、`nosniff` 与中文 404 通过。正式域、自定义域及独立部署都回读到 0.1.14、同版下载清单与两个静态下载入口。自定义域的显式 404 含 Cloudflare Insights 脚本，字节与 Pages 原件有差异，缺页仍返回中文 404。双机输入随 C06 验收。[自定义域](https://linko.xincreates.com/) · [独立部署](https://8b0fac71.linko-63e.pages.dev/)
+
 ## 分段布局的外侧越界坐标（2026-11-29）
 
 - 已在 PR180 的 `ce17f1f` 复现。正常屏内边缘样本可选中第二分段，移到显示器外侧后，`Routes::select_at` 在分段匹配前返回空。相同回归在 Windows、macOS、Ubuntu 都报告 `exposed routed edge lost its first overshoot sample`。[复现 CI](https://github.com/ForceMind/Linko/actions/runs/46351915431)
