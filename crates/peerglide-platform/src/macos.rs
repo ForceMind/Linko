@@ -532,18 +532,26 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
             10..=12 => {
                 let code = CGEventGetIntegerValueField(event, 9) as u16;
                 let usage = from_code(code);
-                let down = if kind == 12 {
-                    match usage {
-                        Some(usage) if (0xe0..=0xe7).contains(&usage) => modifier_changed_down(
+                if kind == 12 {
+                    if let Some(usage) = usage.filter(|usage| (0xe0..=0xe7).contains(usage)) {
+                        let down = modifier_changed_down(
                             usage,
                             CGEventGetFlags(event),
                             s.physical_key_held(usage),
-                        ),
-                        _ => CGEventSourceKeyState(0, code),
+                        );
+                        return s.key_routed(usage, down, route);
                     }
-                } else {
-                    kind == 10
-                };
+                    // Non-modifier FlagsChanged (such as kVK_CapsLock lock
+                    // notifications, lock-guard kVK=255, or companion flags) is
+                    // not a reliably paired key stream, and CGEventSourceKeyState
+                    // reports Caps Lock as a latched toggle rather than a press.
+                    if matches!(route, CaptureRoute::Receiving(_)) {
+                        s.gate.request_takeover(route);
+                        return true;
+                    }
+                    return false;
+                }
+                let down = kind == 10;
                 return match usage {
                     Some(usage) => s.key_routed(usage, down, route),
                     None => s.unsupported_key(code, down),
@@ -983,11 +991,20 @@ fn modifier_flags(bits: u64) -> u64 {
     }
     flags
 }
-unsafe fn initial_keys() -> std::collections::BTreeSet<u16> {
+/// macOS `kVK_CapsLock`. Quartz reports its latched lock state rather than a
+/// physical press in `CGEventSourceKeyState`.
+const MAC_CAPS_LOCK: u16 = 57;
+
+fn sampled_keys(mut key_down: impl FnMut(u16) -> bool) -> std::collections::BTreeSet<u16> {
+    // Exclude Caps Lock's latched lock state so enabling Caps Lock never seeds
+    // a permanent held key that blocks outgoing edge handoff or incoming Acquire.
     (0u16..128)
-        .filter(|code| CGEventSourceKeyState(0, *code))
+        .filter(|code| *code != MAC_CAPS_LOCK && key_down(*code))
         .map(|code| from_code(code).unwrap_or(0x8000 | code))
         .collect()
+}
+unsafe fn initial_keys() -> std::collections::BTreeSet<u16> {
+    sampled_keys(|code| CGEventSourceKeyState(0, code))
 }
 fn sampled_buttons(held: u64) -> std::collections::BTreeSet<u8> {
     // Match the existing callback's 0..31 native button numbers. No additional
@@ -1084,13 +1101,12 @@ mod tests {
         (gate, events)
     }
 
-    fn flags_changed(usage: u16, flags: u64, tagged: bool) -> bool {
+    fn flags_changed_code(code: u16, flags: u64, tagged: bool) -> bool {
         extern "C" {
             fn CGEventSetType(event: Ref, kind: u32);
         }
         // Deliver an unposted CoreGraphics event to the real callback on this test thread.
         unsafe {
-            let code = to_code(usage).unwrap();
             let raw = CGEventCreateKeyboardEvent(null_mut(), code, true);
             let event = OwnedEvent::created(raw).unwrap();
             CGEventSetType(event.0, 12);
@@ -1098,6 +1114,65 @@ mod tests {
             CGEventSetIntegerValueField(event.0, 42, if tagged { TAG } else { 0 });
             callback(null_mut(), 12, event.0, null_mut()).is_null()
         }
+    }
+
+    fn flags_changed(usage: u16, flags: u64, tagged: bool) -> bool {
+        flags_changed_code(to_code(usage).unwrap(), flags, tagged)
+    }
+
+    #[test]
+    fn startup_latched_caps_lock_does_not_block_handoff_or_receiving() {
+        let latched_only = sampled_keys(|code| code == MAC_CAPS_LOCK);
+        assert!(latched_only.is_empty());
+
+        let with_physical_a = sampled_keys(|code| code == MAC_CAPS_LOCK || code == 0);
+        assert!(with_physical_a.contains(&4));
+        assert!(!with_physical_a.contains(&57));
+
+        let (tx, _rx) = capture_events::channel(8).unwrap();
+        let state = HookState {
+            pairs: PairLedger::default(),
+            stopping: false,
+            toggle_route: None,
+            tx,
+            gate: CaptureGate::default(),
+            keys: latched_only.into_iter().collect(),
+            buttons: Default::default(),
+            toggle_armed: false,
+            target: InputCapabilities::new(&key_usages(), true, 7, true).unwrap(),
+        };
+        state.update_held();
+        assert!(state.gate.idle());
+        assert_eq!(state.gate.held_inputs(), 0);
+        assert!(state.gate.prepare_commit(state.gate.snapshot().epoch()).is_some());
+        assert!(state.gate.enter_receiving().is_some());
+    }
+
+    #[test]
+    fn caps_lock_and_non_modifier_flags_changed_do_not_hold_the_gate() {
+        const ALPHA_SHIFT: u64 = 1 << 16;
+        struct ResetState;
+        impl Drop for ResetState {
+            fn drop(&mut self) {
+                let _ = STATE.take();
+            }
+        }
+        let (gate, mut events) = callback_gate();
+        let _reset = ResetState;
+
+        assert!(!flags_changed(57, ALPHA_SHIFT, false));
+        assert!(!flags_changed(57, 0, false));
+        assert!(!flags_changed_code(48, ALPHA_SHIFT, false));
+        assert!(!flags_changed_code(255, ALPHA_SHIFT, false));
+        assert_eq!(gate.held_inputs(), 0);
+        assert!(gate.idle());
+        assert!(events.try_recv().is_err());
+        assert!(gate.prepare_commit(gate.snapshot().epoch()).is_some());
+
+        let epoch = gate.enter_receiving().unwrap();
+        assert!(flags_changed(57, ALPHA_SHIFT, false));
+        assert_eq!(gate.held_inputs(), 0);
+        assert!(gate.leave_receiving(epoch, false));
     }
 
     #[test]
