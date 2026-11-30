@@ -263,17 +263,66 @@ impl Layout {
         }
         let id = self.display_at(x, y)?;
         let display = self.displays.iter().find(|display| display.id == id)?;
-        if display.bounds.distance(edge, x, y) > width
-            || self.displays.iter().any(|other| {
-                other.id != id && other.bounds.covers_outside(display.bounds, edge, x, y)
-            })
-        {
+        if display.bounds.distance(edge, x, y) > width {
+            return None;
+        }
+        self.exposed_anchor(display, edge, x, y)
+    }
+
+    /// Attribute an unclipped native position to a single exposed edge.
+    /// An on-screen point, a tied nearest display, or a diagonal corner has
+    /// no overshoot anchor.
+    pub fn overshot_edge_at(&self, x: f64, y: f64) -> Option<EdgeAnchor> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let mut nearest = None;
+        let mut nearest_distance = f64::INFINITY;
+        for display in &self.displays {
+            let bounds = display.bounds;
+            if bounds.contains(x, y) {
+                return None;
+            }
+            let dx = x - x.clamp(bounds.left, bounds.right);
+            let dy = y - y.clamp(bounds.top, bounds.bottom);
+            let distance = dx * dx + dy * dy;
+            if distance < nearest_distance {
+                nearest = Some(display);
+                nearest_distance = distance;
+            } else if distance == nearest_distance {
+                nearest = None;
+            }
+        }
+        let display = nearest?;
+        let bounds = display.bounds;
+        let (edge, x, y) = if in_span(y, bounds.top, bounds.bottom) {
+            if x < bounds.left {
+                (Edge::Left, bounds.left, y)
+            } else {
+                (Edge::Right, bounds.right, y)
+            }
+        } else if in_span(x, bounds.left, bounds.right) {
+            if y < bounds.top {
+                (Edge::Top, x, bounds.top)
+            } else {
+                (Edge::Bottom, x, bounds.bottom)
+            }
+        } else {
+            return None;
+        };
+        self.exposed_anchor(display, edge, x, y)
+    }
+
+    fn exposed_anchor(&self, display: &Display, edge: Edge, x: f64, y: f64) -> Option<EdgeAnchor> {
+        if self.displays.iter().any(|other| {
+            other.id != display.id && other.bounds.covers_outside(display.bounds, edge, x, y)
+        }) {
             return None;
         }
         Some(EdgeAnchor {
             instance: self.instance,
             generation: self.generation,
-            display: id,
+            display: display.id,
             edge,
             fraction: display.bounds.along(edge, x, y).clamp(0.0, 1.0),
         })
@@ -429,6 +478,29 @@ mod tests {
         assert!(layout.edge_at(Edge::Bottom, 80.0, 99.5, 2.0).is_some());
         assert!(layout.edge_at(Edge::Top, 1.0, 0.5, 2.0).is_some());
         assert!(layout.edge_at(Edge::Top, 1.0, f64::NAN, 2.0).is_none());
+    }
+
+    #[test]
+    fn overshoot_uses_the_unique_display_and_keeps_the_along_edge_fraction() {
+        let left = display(1, [-200.0, -150.0, -100.0, -50.0], 2.0);
+        let right = display(2, [-90.0, -150.0, 10.0, -50.0], 1.0);
+        let layout = Layout::new(right.id, vec![left, right]).unwrap();
+        for (x, y, edge, fraction) in [
+            (-205.0, -125.0, Edge::Left, 0.25),
+            (-150.0, -155.0, Edge::Top, 0.5),
+            (-100.0, -125.0, Edge::Right, 0.25),
+            (-99.0, -125.0, Edge::Right, 0.25),
+            (-175.0, -50.0, Edge::Bottom, 0.25),
+        ] {
+            let anchor = layout.overshot_edge_at(x, y).unwrap();
+            assert_eq!(anchor.display, left.id);
+            assert_eq!(anchor.edge, edge);
+            assert_eq!(anchor.fraction, fraction);
+        }
+        assert!(layout.overshot_edge_at(-95.0, -125.0).is_none());
+        assert!(layout.overshot_edge_at(-90.0, -125.0).is_none());
+        assert!(layout.overshot_edge_at(-205.0, -155.0).is_none());
+        assert!(layout.overshot_edge_at(f64::NAN, -125.0).is_none());
     }
 
     #[test]

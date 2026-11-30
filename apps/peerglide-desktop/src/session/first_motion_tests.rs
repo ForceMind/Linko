@@ -283,6 +283,20 @@ async fn probe_source(
         })
         .await
         .context("peer Release did not restore local capture")?;
+        // A heartbeat queued before Release can still precede the next
+        // Acquire on the reliable stream. Fence the round before rearming.
+        send(tx, &Message::Ping { lease: 0 }).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match transport::receive(rx).await? {
+                    Message::Pong { lease: 0 } => return Ok(()),
+                    Message::Ping { lease: previous } if previous == lease => {}
+                    _ => anyhow::bail!("unexpected frame while fencing the released lease"),
+                }
+            }
+        })
+        .await
+        .context("source did not acknowledge the released round")??;
     }
     Ok(())
 }

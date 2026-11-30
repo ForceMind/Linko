@@ -193,6 +193,14 @@ impl Routes {
         (x, y): (f64, f64),
     ) -> Option<(EdgeAnchor, Route, &Peer)> {
         let anchor = layout.edge_at(edge, x, y, 1.0)?;
+        self.resolve_anchor(layout, anchor)
+    }
+
+    fn resolve_anchor(
+        &self,
+        layout: &Layout,
+        anchor: EdgeAnchor,
+    ) -> Option<(EdgeAnchor, Route, &Peer)> {
         let route = self.table.resolve(layout, anchor)?;
         let peer = self.peers.get(&route.target.peer)?;
         Some((anchor, route, peer))
@@ -206,9 +214,12 @@ impl Routes {
         let mut matches = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
             .into_iter()
             .filter_map(|edge| self.resolve(layout, edge, point));
-        let selection = matches.next()?;
-        // Two adjacent configured edges can meet at a corner. No implicit priority.
-        matches.next().is_none().then_some(selection)
+        if let Some(selection) = matches.next() {
+            // Two adjacent configured edges can meet at a corner. No implicit priority.
+            return matches.next().is_none().then_some(selection);
+        }
+        let anchor = layout.overshot_edge_at(point.0, point.1)?;
+        self.resolve_anchor(layout, anchor)
     }
 }
 
@@ -375,6 +386,14 @@ mod tests {
         assert_eq!(overshot.segment, second_route.segment);
         assert_eq!(overshot.fraction, second_route.fraction);
         assert_eq!(overshot_peer.certificate, second_peer.certificate);
+        let (_, overshot_first, overshot_first_peer) = routes
+            .select_at(&layout, (5.0, 35.0))
+            .context("exposed overshoot did not resolve the first segment")?;
+        assert_eq!(overshot_first.segment, first_route.segment);
+        assert_eq!(overshot_first_peer.certificate, first_peer.certificate);
+        for point in [(5.0, 10.0), (5.0, 26.0), (5.0, 30.0), (5.0, 105.0)] {
+            assert!(routes.select_at(&layout, point).is_none());
+        }
         plan["peers"][1]["fingerprint"] = serde_json::json!(first.fingerprint());
         std::fs::write(&path, serde_json::to_vec(&plan)?)?;
         assert!(Routes::load(&path, &local.certificate, &layout).is_err());
