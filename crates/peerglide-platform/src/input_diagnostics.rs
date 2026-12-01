@@ -599,9 +599,13 @@ mod tests {
         let (previous, _) = without_latency.split_once(" edge_miss=").unwrap();
         let (_, latency) = without_timeout.split_once(" hb_rtt_n=").unwrap();
         assert!(is_summary(&format!("{previous} hb_rtt_n={latency}")));
-        assert!(is_summary(&format!("{previous} hb_rtt_n={latency} first_rx_to=55")));
+        assert!(is_summary(&format!(
+            "{previous} hb_rtt_n={latency} first_rx_to=55"
+        )));
         assert!(!is_summary(&format!("{previous} edge_miss=1")));
-        assert!(!is_summary(&summary.replace("edge_no_layout=", "edge_rearm=")));
+        assert!(!is_summary(
+            &summary.replace("edge_no_layout=", "edge_rearm=")
+        ));
         let (receive_only, _) = previous.rsplit_once(' ').unwrap();
         assert!(is_summary(receive_only));
         let (legacy, _) = receive_only.rsplit_once(' ').unwrap();
