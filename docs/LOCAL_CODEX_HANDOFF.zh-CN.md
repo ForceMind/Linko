@@ -10,7 +10,7 @@ run 41587053713，合并为 d8b6c54239da741e64a706fa087fa0f9a0fa7509，源码树
 
 PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按住保护。本轮调整启动采样和回调中的重复键归属，诊断计数、软件回归范围与双机验收边界见 [验证记录](VALIDATION.md#pr-180按住普通键与跨屏准入)。
 
-Mac Developer ID 后续从[发布规范](RELEASING.md#macos-developer-id-签名)接手。打包支持显式签名身份，双版本可核验主程序和 worker 的代码身份。真实签名等待证书、私钥及受保护的作业配置。
+用户已明确告知，Linko 当前没有可用的 Apple Developer ID Application 证书及对应私钥。真实签名和签名版权限延续验收暂缓，待用户主动告知证书已具备后再恢复。签名代码在草稿 PR #403，接手步骤见[发布规范](RELEASING.md#macos-developer-id-签名)。现有候选包可继续用于双机功能验收。
 
 在仓库根目录，使用已有 stable Rust（GUI 最低 1.95）和 Python 3：
 
