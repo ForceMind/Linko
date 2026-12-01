@@ -2231,3 +2231,11 @@ Windows两个amd64 PE通过；Mac0.3.21 plist、图标原字节、bundle身份�
 官网 0.1.8 已部署 772c352，部署地址 https://2f4ca213.linko-63e.pages.dev，正式域名 https://linko-63e.pages.dev 的源码／版本／下载／摘要、安全头、MIME、中文404和两端各11份在线哈希回读通过。只上传网站静态白名单，浏览器未验证。Issue3/5已更新；main仍未合并。
 
 宿主通过应用菜单正常退出22，实际打开冻结23，原配对与右侧布局保留。真实GUI显示0.3.23，实际worker只读诊断确认辅助功能未授予、输入监控未授予，Secure Input未检测到；未改系统授权、未开启本轮原生键鼠。当前需要Windows更新并确认23已打开，以及用户对这个新代码身份的两项系统授权作当前确认；已分别提出最小操作／确认请求，尚未收到回复。系统认证由用户本人完成，不能把等待写成已授予或物理复测成功。当前仍无稳定开发者签名凭据，Windows未知发布者和Mac升级权限沿用没有修复，不能承诺再登记一次便永久解决。本迭代原生复测在这些外部条件前停止，冻结包不重新构建、改名或重签。
+
+
+## 2026-12-01：官网 0.1.16 与 1440 双机验收包
+
+- 应用来源为 PR #180 的 `91c17be`。Windows x64 安装程序与 macOS Apple 芯片 DMG 均取自 [Actions 46592226883](https://github.com/ForceMind/Linko/actions/runs/46592226883)。[公开预览版](https://github.com/ForceMind/Linko/releases/tag/v2026.12.1-1440)附两份 SHA-256 文件，标签已回读到该提交。
+- 官网源码 `520133f` 通过 [官网 Actions 46602402690](https://github.com/ForceMind/Linko/actions/runs/46602402690)。Cloudflare Pages 生产部署 [63216e5a](https://63216e5a.linko-63e.pages.dev/) 的版本为 0.1.16。[Pages 域名](https://linko-63e.pages.dev/)和[正式域名](https://linko.xincreates.com/)的首页、下载链接和发布清单均与 Actions 产物吻合。
+- 两条 GitHub 原链的匿名 HEAD 均返回 HTTP 200。官网已配置的备用线路完成匿名全量下载，Windows 35,611,682 字节、macOS 50,064,288 字节，两个 SHA-256 均与 CI 原件、GitHub 公开附件元数据及官网清单一致。
+- 双机实测仍按 #3/C06 由用户统一验收。
