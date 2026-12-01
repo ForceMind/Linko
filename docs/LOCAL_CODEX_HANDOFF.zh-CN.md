@@ -10,7 +10,9 @@ run 41587053713，合并为 d8b6c54239da741e64a706fa087fa0f9a0fa7509，源码树
 
 PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按住保护。本轮调整启动采样和回调中的重复键归属，诊断计数、软件回归范围与双机验收边界见 [验证记录](VALIDATION.md#pr-180按住普通键与跨屏准入)。
 
-用户已明确告知，Linko 当前没有可用的 Apple Developer ID Application 证书及对应私钥。真实签名和签名版权限延续验收暂缓，待用户主动告知证书已具备后再恢复。签名代码在草稿 PR #403，接手步骤见[发布规范](RELEASING.md#macos-developer-id-签名)。现有候选包可继续用于双机功能验收。
+用户已明确告知，Linko 当前没有可用的 Apple Developer ID Application 证书及对应私钥。Developer ID 签名暂缓，待用户主动告知证书已具备后再恢复。签名代码在草稿 PR #403，接手步骤见[发布规范](RELEASING.md#macos-developer-id-签名)。
+
+Mac 内部测试已有固定自签流程。复用原 Mac 钥匙串中的 `Linko Local Signing` 自签身份重签开发包，保留签名标识和证书叶子，再经用户授权替换 `/Applications/Linko.app`。证书留在原钥匙串。当前是否已安装同一身份签出的最新版，以及一次实际升级后两项权限是否都沿用，仍须核对。[最初交接的 Mac 授权记录](https://github.com/ForceMind/Linko/blob/12ed379/docs/HANDOFF_CLAUDE_TO_GPT.zh-CN.md#L277)
 
 在仓库根目录，使用已有 stable Rust（GUI 最低 1.95）和 Python 3：
 
