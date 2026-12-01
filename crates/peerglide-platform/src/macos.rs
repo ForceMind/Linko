@@ -1283,6 +1283,40 @@ mod tests {
     }
 
     #[test]
+    fn ignored_companion_flags_keep_startup_key_eligible_for_reconciliation() {
+        struct ResetState;
+        impl Drop for ResetState {
+            fn drop(&mut self) {
+                STARTUP_KEYS.set(StartupKeys::EMPTY);
+                let _ = STATE.take();
+            }
+        }
+
+        let (gate, mut events) = callback_gate();
+        let _reset = ResetState;
+        let code = to_code(4).unwrap();
+        let startup = StartupKeys::sample(|candidate| candidate == code);
+        STARTUP_KEYS.set(startup);
+        STATE.with_borrow_mut(|state| {
+            let state = state.as_mut().unwrap();
+            state.keys = startup.into_tokens().into_iter().collect();
+            state.update_held();
+        });
+
+        assert!(!flags_changed_code(code, 0, false));
+        reconcile_startup_keys(|candidate| candidate == code);
+        assert_eq!(gate.held_inputs(), 1);
+        assert!(gate.prepare_commit(gate.snapshot().epoch()).is_none());
+        assert!(gate.enter_receiving().is_none());
+
+        reconcile_startup_keys(|_| false);
+        assert_eq!(gate.held_inputs(), 0);
+        assert!(gate.prepare_commit(gate.snapshot().epoch()).is_some());
+        assert!(gate.enter_receiving().is_some());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
     fn caps_lock_and_non_modifier_flags_changed_do_not_hold_the_gate() {
         const ALPHA_SHIFT: u64 = 1 << 16;
         struct ResetState;
