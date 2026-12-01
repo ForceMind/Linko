@@ -24,6 +24,7 @@ struct Rect {
     size: Size,
 }
 const TAG: i64 = 0x50474c44;
+const KEYBOARD_AUTOREPEAT: u32 = 8;
 const WHEEL_AXIS1: u32 = 11;
 const WHEEL_AXIS2: u32 = 12;
 const WHEEL_CONTINUOUS: u32 = 88;
@@ -552,15 +553,21 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                     // notifications, lock-guard kVK=255, or companion flags) is
                     // not a reliably paired key stream, and CGEventSourceKeyState
                     // reports Caps Lock as a latched toggle rather than a press.
-                    // Keep any startup hold eligible for reconciliation.
                     if matches!(route, CaptureRoute::Receiving(_)) {
                         s.gate.request_takeover(route);
                         return true;
                     }
                     return false;
                 }
-                clear_startup_key(code);
                 let down = kind == 10;
+                if (!down || CGEventGetIntegerValueField(event, KEYBOARD_AUTOREPEAT) != 0)
+                    && !has_key_down(s, code, usage)
+                {
+                    // The original Down went to macOS before this tap observed it.
+                    // Leave its repeat and Up with the same owner across route changes.
+                    return false;
+                }
+                clear_startup_key(code);
                 return match usage {
                     Some(usage) => s.key_routed(usage, down, route),
                     None => s.unsupported_key(code, down),
@@ -1002,12 +1009,16 @@ fn modifier_flags(bits: u64) -> u64 {
 }
 /// Quartz HID event-source state (`kCGEventSourceStateHIDSystemState`).
 const HID_SYSTEM_STATE: i32 = 1;
-/// macOS `kVK_CapsLock`. Quartz reports its latched lock state rather than a
-/// physical press in `CGEventSourceKeyState`.
-const MAC_CAPS_LOCK: u16 = 57;
-/// macOS `kVK_ANSI_KeypadClear` (HID Num Lock / Clear). External keyboards can
-/// leave this lock key latched across capture startup.
-const MAC_KEYPAD_CLEAR: u16 = 71;
+
+fn has_key_down(state: &HookState, code: u16, usage: Option<u16>) -> bool {
+    if let Some(usage) = usage {
+        return state.keys.contains(&usage)
+            || !matches!(state.pairs.keys[usize::from(usage)], PairOwner::Empty);
+    }
+    let token = 0x8000 | (code & 0x7fff);
+    state.keys.contains(&token)
+        || state.pairs.unknown[usize::from(token / 64)] & (1u64 << (token % 64)) != 0
+}
 
 fn sampled_key_token(code: u16) -> u16 {
     from_code(code).unwrap_or(0x8000 | code)
@@ -1020,11 +1031,11 @@ impl StartupKeys {
     const EMPTY: Self = Self([0, 0]);
 
     fn sample(mut key_down: impl FnMut(u16) -> bool) -> Self {
-        // Exclude latched lock keys so they never seed a permanent held key
-        // that blocks outgoing edge handoff or incoming Acquire.
+        // Only modifiers need a startup snapshot for chord protection. Ordinary
+        // keys acquire ownership when the tap observes the initial Down.
         let mut bits = [0u64; 2];
-        for code in 0u16..128 {
-            if code != MAC_CAPS_LOCK && code != MAC_KEYPAD_CLEAR && key_down(code) {
+        for &(usage, code) in KEYS {
+            if (0xe0..=0xe7).contains(&usage) && key_down(code) {
                 bits[usize::from(code / 64)] |= 1u64 << (code % 64);
             }
         }
@@ -1218,14 +1229,67 @@ mod tests {
         flags_changed_code(to_code(usage).unwrap(), flags, tagged)
     }
 
-    #[test]
-    fn startup_latched_caps_lock_does_not_block_handoff_or_receiving() {
-        let latched_only = sampled_keys(|code| code == MAC_CAPS_LOCK || code == MAC_KEYPAD_CLEAR);
-        assert!(latched_only.is_empty());
+    fn keyboard_event(code: u16, down: bool, repeat: bool) -> bool {
+        unsafe {
+            let raw = CGEventCreateKeyboardEvent(null_mut(), code, down);
+            let event = OwnedEvent::created(raw).unwrap();
+            CGEventSetIntegerValueField(event.0, KEYBOARD_AUTOREPEAT, i64::from(repeat));
+            callback(null_mut(), if down { 10 } else { 11 }, event.0, null_mut()).is_null()
+        }
+    }
 
-        let with_physical_a = sampled_keys(|code| code == MAC_CAPS_LOCK || code == 0);
-        assert!(with_physical_a.contains(&4));
-        assert!(!with_physical_a.contains(&57));
+    #[test]
+    fn ordinary_keys_require_an_observed_down_and_keep_their_owner() {
+        let code = to_code(4).unwrap();
+        let unknown = 127;
+        assert_eq!(from_code(unknown), None);
+        let (gate, mut events) = callback_gate();
+        let token = gate.prepare_commit(gate.snapshot().epoch()).unwrap();
+        assert!(matches!(
+            gate.commit_from(token, u64::MAX, now_ms()),
+            CaptureCommit::Committed(_)
+        ));
+        for key in [code, unknown] {
+            assert!(!keyboard_event(key, true, true));
+            assert!(!keyboard_event(key, false, false));
+        }
+        assert!(gate.snapshot().remote());
+        assert_eq!(gate.held_inputs(), 0);
+        assert!(events.try_recv().is_err());
+
+        gate.disable();
+        let epoch = gate.enter_receiving().unwrap();
+        for key in [code, unknown] {
+            assert!(!keyboard_event(key, true, true));
+            assert!(!keyboard_event(key, false, false));
+            assert_eq!(gate.receiving_epoch(), Some(epoch));
+            assert_eq!(gate.held_inputs(), 0);
+            assert!(events.try_recv().is_err());
+
+            assert!(keyboard_event(key, true, false));
+            assert!(keyboard_event(key, true, true));
+            assert_eq!(gate.held_inputs(), 1);
+            assert!(keyboard_event(key, false, false));
+            assert_eq!(gate.held_inputs(), 0);
+        }
+        assert!(gate.leave_receiving(epoch, false));
+
+        assert!(!keyboard_event(code, true, false));
+        assert!(!keyboard_event(code, true, true));
+        assert_eq!(gate.held_inputs(), 1);
+        assert!(gate.prepare_commit(gate.snapshot().epoch()).is_none());
+        assert!(gate.enter_receiving().is_none());
+        assert!(!keyboard_event(code, false, false));
+        assert!(gate.prepare_commit(gate.snapshot().epoch()).is_some());
+        assert!(gate.enter_receiving().is_some());
+        let _ = STATE.take();
+    }
+
+    #[test]
+    fn startup_ordinary_key_stuck_down_allows_handoff_and_receiving() {
+        let non_modifiers = sampled_keys(|code| matches!(code, 0 | 57 | 71 | 127));
+        assert!(non_modifiers.is_empty());
+        assert_eq!(sampled_keys(|_| true), (0xe0..=0xe7).collect());
 
         let (tx, _rx) = capture_events::channel(8).unwrap();
         let state = HookState {
@@ -1234,7 +1298,7 @@ mod tests {
             toggle_route: None,
             tx,
             gate: CaptureGate::default(),
-            keys: latched_only.into_iter().collect(),
+            keys: non_modifiers.into_iter().collect(),
             buttons: Default::default(),
             toggle_armed: false,
             target: InputCapabilities::new(&key_usages(), true, 7, true).unwrap(),
@@ -1251,7 +1315,9 @@ mod tests {
 
     #[test]
     fn startup_key_reconciliation_clears_released_holds_and_keeps_live_pairs() {
-        let mut startup = StartupKeys::sample(|code| code == 0 || code == 11);
+        let ctrl = to_code(0xe0).unwrap();
+        let shift = to_code(0xe1).unwrap();
+        let mut startup = StartupKeys::sample(|code| code == ctrl || code == shift);
         let (tx, _rx) = capture_events::channel(8).unwrap();
         let mut state = HookState {
             pairs: PairLedger::default(),
@@ -1267,24 +1333,23 @@ mod tests {
         state.update_held();
         assert_eq!(state.gate.held_inputs(), 2);
 
-        // Keycode 11 (HID 5) receives a live local Down so it is tap-owned.
+        // The tap now owns Shift, while Control only has a startup sample.
         let local = state.gate.route().unwrap();
-        assert!(!state.key_routed(5, true, local));
-        startup.clear_code(11);
+        assert!(!state.key_routed(0xe1, true, local));
+        startup.clear_code(shift);
 
-        // Once HID reports keycode 0 (HID 4) up, reconciliation releases only it.
         startup.reconcile(&mut state, |_| false);
         assert_eq!(state.gate.held_inputs(), 1);
-        assert!(state.physical_key_held(5));
-        assert!(!state.physical_key_held(4));
+        assert!(state.physical_key_held(0xe1));
+        assert!(!state.physical_key_held(0xe0));
 
-        assert!(!state.key_routed(5, false, local));
+        assert!(!state.key_routed(0xe1, false, local));
         assert_eq!(state.gate.held_inputs(), 0);
         assert!(state.gate.idle());
     }
 
     #[test]
-    fn ignored_companion_flags_keep_startup_key_eligible_for_reconciliation() {
+    fn companion_flags_do_not_clear_a_sampled_modifier() {
         struct ResetState;
         impl Drop for ResetState {
             fn drop(&mut self) {
@@ -1295,7 +1360,7 @@ mod tests {
 
         let (gate, mut events) = callback_gate();
         let _reset = ResetState;
-        let code = to_code(4).unwrap();
+        let code = to_code(0xe1).unwrap();
         let startup = StartupKeys::sample(|candidate| candidate == code);
         STARTUP_KEYS.set(startup);
         STATE.with_borrow_mut(|state| {
@@ -1304,7 +1369,7 @@ mod tests {
             state.update_held();
         });
 
-        assert!(!flags_changed_code(code, 0, false));
+        assert!(!flags_changed(4, 0, false));
         reconcile_startup_keys(|candidate| candidate == code);
         assert_eq!(gate.held_inputs(), 1);
         assert!(gate.prepare_commit(gate.snapshot().epoch()).is_none());
