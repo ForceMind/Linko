@@ -3283,3 +3283,10 @@ Windows 托管 Actions 的原生接收探针复用现有钩子、消息循环、
    `extra`、`changes`、`changed_ms`。`changes=1` 且 `changed_ms` 接近 0 表示启动采样；`gate` 大于
    各类之和表示计数来自 `update_held` 之外的路径。
 5. 若另一台显示「另一台未提供诊断」，确认两端都是新包并都选了「开启并诊断」，再分别复制本机摘要。
+
+## PR #180：macOS 启动按键清理与触边拒绝诊断
+
+- 在 macOS 上向实际 tap 回调直接递送未投递到系统的 CoreGraphics 伴随事件。测试先建立启动采样保留的按键，确认硬件仍报按住时保留双向准入拦截，再确认该键松开后出入方向均恢复准入。基线回归运行 [46590473715](https://github.com/ForceMind/Linko/actions/runs/46590473715)，测试名为 `ignored_companion_flags_keep_startup_key_eligible_for_reconciliation`。
+- 开启键鼠诊断时，`KVM-DIAG/5` 对本机位置事件按首个判定结果计数。`edge_miss` 包含正常屏内移动和未到配置边，`edge_no_layout` 表示向配置方向越界但没有布局，`edge_geometry` 表示捕获尺寸无效或与布局主屏不一致，`edge_covered` 表示边段被本机显示器占用或越界点更接近其他本机显示器，`edge_rearm` 表示仍需回到内侧或等待冷却。触边成功后继续看已有的 `edge_hit`、`blk_*` 和 `acq_tx`。计数不含坐标或按键内容。
+- 会话测试覆盖四向越界、布局缺失、相邻屏蔽、尺寸不一致及回到内侧后重新触发。摘要测试覆盖新旧格式、数字字段和 1600 字节上限。新版可读取旧版摘要，旧版界面可能省略新版的扩展摘要。诊断扩展不影响 v5 输入或 ALPN。
+- 两端真实鼠标跨屏和 Windows 首个拒绝原因仍需 #3/C06 双机证据。Actions 运行、候选包与升级回滚见 [PR #180 检查](https://github.com/ForceMind/Linko/pull/180/checks)。

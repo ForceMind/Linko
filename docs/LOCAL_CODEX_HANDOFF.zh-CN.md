@@ -1677,3 +1677,9 @@ KVM-DIAG/2 expired cap=97 zero=27 filtered=1257 full=0 deq=97 stale=0 no_lease=0
 从 `617158f` 起新建 `kvm-023-input-diagnostics-v3`，计划快进推送到 `kvm-023-native-validation` 更新 PR95。只加聚合计数，不改输入行为、协议或生命周期；详见 VALIDATION“KVM-DIAG/3”节。改动文件：`platform/input_diagnostics.rs`、`receive_driver.rs`、`lib.rs`、`windows.rs`、`desktop/session.rs`、`gui/main.rs`。本机缺 Rust，未编译；必须等精确提交 CI。
 
 下一步不变：用同一份新包两端同步 120 秒窗口物理短测，复制两端摘要。解读顺序写在 VALIDATION。旧 f8cce5d 冻结包仍是 `/2`，其摘要与新 GUI 不兼容；新候选需两端同包，权限需实际 GUI 托管 worker 复查，不要先要求重配对。Windows→Mac 滚轮失效是本轮用户新增现象：代码路径读不出缺陷，等 `wh_*`／`scr_*` 计数再定位。
+
+## PR #180：启动按键清理与触边诊断
+
+以 `roadmap-integration` 上 [PR #180](https://github.com/ForceMind/Linko/pull/180) 的实际 head 为准。官网公开候选仍是 `2026.11.30-1712`，本轮只生成 Actions 候选。基线 `34bef61` 已切换到 HID 状态采样并添加启动按键清理。本轮让被忽略的 macOS 伴随事件保留待清理标记，由已有捕获线程在采样表明松开后恢复准入。真实按住、配对按下与松开、紧急恢复和单一捕获生命周期沿用现有规则。
+
+Windows 若再报 `edge_hit=0`，先看新版摘要里的 `edge_no_layout`、`edge_geometry`、`edge_covered`、`edge_rearm`，字段解释和软件验证见 [VALIDATION.md](VALIDATION.md)。这些计数来自会话线程。只有实际摘要出现相应拒绝，才能据此决定是否改越界策略。用户最后统一做双机验收。

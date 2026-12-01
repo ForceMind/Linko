@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::{sync::Mutex, time::Duration};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Count {
     Captured,
     ZeroDelta,
@@ -74,6 +74,11 @@ pub enum Count {
     LoopStall,
     PointerCoalesced,
     MotionCoalesced,
+    EdgeMiss,
+    EdgeNoLayout,
+    EdgeGeometry,
+    EdgeCovered,
+    EdgeRearm,
 }
 
 #[cfg(windows)]
@@ -101,7 +106,7 @@ pub(crate) enum ReceiveCommand {
 pub const MAX_SUMMARY_BYTES: usize = 1600;
 const MAX_HEARTBEAT_SAMPLES: usize = 1024;
 
-const KEYS: [&str; Count::MotionCoalesced as usize + 1] = [
+const KEYS: [&str; Count::EdgeRearm as usize + 1] = [
     "cap",
     "zero",
     "filtered",
@@ -171,6 +176,11 @@ const KEYS: [&str; Count::MotionCoalesced as usize + 1] = [
     "loop_stall",
     "rx_coalesced",
     "tx_coalesced",
+    "edge_miss",
+    "edge_no_layout",
+    "edge_geometry",
+    "edge_covered",
+    "edge_rearm",
 ];
 
 pub struct InputDiagnostics {
@@ -503,13 +513,14 @@ impl fmt::Display for Snapshot {
 
 /// Only bounded, numeric summaries are eligible for the GUI copy action.
 pub fn is_summary(line: &str) -> bool {
-    let mut fields = line.split_ascii_whitespace();
+    let mut fields = line.split_ascii_whitespace().peekable();
     let matches_counter = |field: &str, key: &str| {
         field.split_once('=').is_some_and(|(name, value)| {
             name == key && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u32>().is_ok()
         })
     };
     let coalesced = Count::PointerCoalesced as usize;
+    let edge = Count::EdgeMiss as usize;
     line.len() <= MAX_SUMMARY_BYTES
         && !line.bytes().any(|b| b.is_ascii_control())
         && fields.next() == Some("KVM-DIAG/5")
@@ -518,9 +529,15 @@ pub fn is_summary(line: &str) -> bool {
             .iter()
             .all(|key| fields.next().is_some_and(|field| matches_counter(field, key)))
         // Older workers omit some or all of the appended counters.
-        && KEYS[coalesced..]
+        && KEYS[coalesced..edge]
             .iter()
             .all(|key| fields.next().is_none_or(|field| matches_counter(field, key)))
+        && (!fields
+            .peek()
+            .is_some_and(|field| field.starts_with("edge_miss="))
+            || KEYS[edge..]
+                .iter()
+                .all(|key| fields.next().is_some_and(|field| matches_counter(field, key))))
         && match fields.next() {
             None => true,
             Some(count) => {
@@ -579,7 +596,13 @@ mod tests {
         assert!(!is_summary(missing_percentile));
         let (without_latency, _) = missing_percentile.rsplit_once(' ').unwrap();
         assert!(is_summary(without_latency));
-        let (receive_only, _) = without_latency.rsplit_once(' ').unwrap();
+        let (previous, _) = without_latency.split_once(" edge_miss=").unwrap();
+        let (_, latency) = without_timeout.split_once(" hb_rtt_n=").unwrap();
+        assert!(is_summary(&format!("{previous} hb_rtt_n={latency}")));
+        assert!(is_summary(&format!("{previous} hb_rtt_n={latency} first_rx_to=55")));
+        assert!(!is_summary(&format!("{previous} edge_miss=1")));
+        assert!(!is_summary(&summary.replace("edge_no_layout=", "edge_rearm=")));
+        let (receive_only, _) = previous.rsplit_once(' ').unwrap();
         assert!(is_summary(receive_only));
         let (legacy, _) = receive_only.rsplit_once(' ').unwrap();
         assert!(is_summary(legacy));

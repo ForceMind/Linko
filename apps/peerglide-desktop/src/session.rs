@@ -1086,11 +1086,16 @@ pub(super) async fn run_with_diagnostics(
                     },
                     Captured::Position{x,y,width,height,route,primary}=>{
                         if !matches!(route,CaptureRoute::Local(_)){continue;}
-                        if !width.is_finite() || !height.is_finite() || width<1.0 || height<1.0 {continue;}
+                        if !width.is_finite() || !height.is_finite() || width<1.0 || height<1.0 {
+                            count(Count::EdgeGeometry);
+                            continue;
+                        }
                         size=(width,height);
-                        let entry=primary_edge_entry(&mut edge_gate,edge,(x,y),size,now_ms(),topology.as_ref());
+                        let entry=match primary_edge_entry(&mut edge_gate,edge,(x,y),size,now_ms(),topology.as_ref()) {
+                            Ok(along)=>{count(Count::EdgeHit);Some(along)}
+                            Err(reason)=>{count(reason);None}
+                        };
                         let cross=entry.is_some();
-                        if cross {count(Count::EdgeHit);}
                         // Same order as the original condition chain; only the first blocker is tallied.
                         let gate_idle=capture.as_ref().is_some_and(|cap|cap.gate.idle());
                         let source_hold = match &drop_route {
@@ -1482,36 +1487,40 @@ async fn watch_display_layout(original: Option<&Layout>) -> Result<()> {
     }
 }
 
-fn exposed_primary_edge(
-    layout: Option<&Layout>,
-    edge: Edge,
-    (x, y): (f64, f64),
+fn primary_bounds(
+    layout: &Layout,
     (width, height): (f64, f64),
-) -> bool {
-    let Some(layout) = layout else {
-        return true;
-    };
-    let primary = layout.primary();
-    let Some(display) = layout
+) -> Result<platform::display_layout::Bounds, Count> {
+    let display = layout
         .displays()
         .iter()
-        .find(|display| display.id == primary)
-    else {
-        return false;
-    };
+        .find(|display| display.id == layout.primary())
+        .ok_or(Count::EdgeGeometry)?;
     let bounds = display.bounds;
     if (bounds.right - bounds.left - width).abs() > f64::EPSILON
         || (bounds.bottom - bounds.top - height).abs() > f64::EPSILON
     {
-        return false;
+        return Err(Count::EdgeGeometry);
     }
+    Ok(bounds)
+}
+
+fn require_exposed_primary_edge(
+    layout: &Layout,
+    edge: Edge,
+    (x, y): (f64, f64),
+    (width, height): (f64, f64),
+    bounds: platform::display_layout::Bounds,
+) -> Result<(), Count> {
     let axis = match edge {
         Edge::Left | Edge::Right => width,
         Edge::Top | Edge::Bottom => height,
     };
     layout
         .edge_at(edge, bounds.left + x, bounds.top + y, 1.0 + axis * 0.001)
-        .is_some_and(|anchor| anchor.display == primary)
+        .filter(|anchor| anchor.display == layout.primary())
+        .map(|_| ())
+        .ok_or(Count::EdgeCovered)
 }
 
 fn bounds_distance_sq(bounds: platform::display_layout::Bounds, (x, y): (f64, f64)) -> f64 {
@@ -1537,9 +1546,9 @@ fn overshot_primary_edge(
     edge: Edge,
     (x, y): (f64, f64),
     (width, height): (f64, f64),
-) -> Option<(f64, f64)> {
+) -> Result<(f64, f64), Count> {
     if !x.is_finite() || !y.is_finite() {
-        return None;
+        return Err(Count::EdgeMiss);
     }
     let overshot = match edge {
         Edge::Left => x < 0.0,
@@ -1548,23 +1557,14 @@ fn overshot_primary_edge(
         Edge::Bottom => y >= height,
     };
     if !overshot {
-        return None;
+        return Err(Count::EdgeMiss);
     }
-    let layout = layout?;
+    let layout = layout.ok_or(Count::EdgeNoLayout)?;
     let primary = layout.primary();
-    let display = layout
-        .displays()
-        .iter()
-        .find(|display| display.id == primary)?;
-    let bounds = display.bounds;
-    if (bounds.right - bounds.left - width).abs() > f64::EPSILON
-        || (bounds.bottom - bounds.top - height).abs() > f64::EPSILON
-    {
-        return None;
-    }
+    let bounds = primary_bounds(layout, (width, height))?;
     let desktop = (bounds.left + x, bounds.top + y);
     if layout.display_at(desktop.0, desktop.1).is_some() {
-        return None;
+        return Err(Count::EdgeCovered);
     }
     let primary_distance = bounds_distance_sq(bounds, desktop);
     if layout
@@ -1573,13 +1573,14 @@ fn overshot_primary_edge(
         .filter(|other| other.id != primary)
         .any(|other| bounds_distance_sq(other.bounds, desktop) <= primary_distance)
     {
-        return None;
+        return Err(Count::EdgeCovered);
     }
     let clamped = (
         x.clamp(0.0, (width - 1.0).max(0.0)),
         y.clamp(0.0, (height - 1.0).max(0.0)),
     );
-    exposed_primary_edge(Some(layout), edge, clamped, (width, height)).then_some(clamped)
+    require_exposed_primary_edge(layout, edge, clamped, (width, height), bounds)?;
+    Ok(clamped)
 }
 
 fn primary_edge_entry(
@@ -1589,7 +1590,7 @@ fn primary_edge_entry(
     (width, height): (f64, f64),
     now: u64,
     layout: Option<&Layout>,
-) -> Option<f64> {
+) -> Result<f64, Count> {
     // A secondary display can produce coordinates beyond the primary rectangle.
     // Only an observed position inside that rectangle can rearm the entry gate,
     // while unclipped outer-edge overshoot from the primary display still crosses.
@@ -1605,10 +1606,17 @@ fn primary_edge_entry(
         Edge::Top | Edge::Bottom => nx,
     };
     let at_edge = distance(edge, nx, ny) <= 0.001;
-    if at_edge && !exposed_primary_edge(layout, edge, (x, y), (width, height)) {
-        return None;
+    if let Some(layout) = layout.filter(|_| at_edge) {
+        let bounds = primary_bounds(layout, (width, height))?;
+        require_exposed_primary_edge(layout, edge, (x, y), (width, height), bounds)?;
     }
-    gate.update(at_edge, now).then_some(along)
+    if gate.update(at_edge, now) {
+        Ok(along)
+    } else if at_edge {
+        Err(Count::EdgeRearm)
+    } else {
+        Err(Count::EdgeMiss)
+    }
 }
 
 // Source coordinate units beyond the receiver's entry edge before returning.
@@ -2335,27 +2343,27 @@ mod tests {
             let mut gate = EdgeGate::default();
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, outside, size, 500, None),
-                None
+                Err(Count::EdgeNoLayout)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, boundary, size, 501, None),
-                Some(0.5)
+                Ok(0.5)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, outside, size, 900, None),
-                None
+                Err(Count::EdgeNoLayout)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, boundary, size, 901, None),
-                None
+                Err(Count::EdgeRearm)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, interior, size, 902, None),
-                None
+                Err(Count::EdgeMiss)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, boundary, size, 903, None),
-                Some(0.5)
+                Ok(0.5)
             );
         }
     }
@@ -2367,12 +2375,12 @@ mod tests {
         for y in [-1.0, 1080.0, f64::NAN, f64::INFINITY] {
             assert_eq!(
                 primary_edge_entry(&mut gate, Edge::Right, (1919.0, y), size, 500, None),
-                None
+                Err(Count::EdgeMiss)
             );
         }
         assert_eq!(
             primary_edge_entry(&mut gate, Edge::Right, (1919.0, 539.5), size, 501, None),
-            Some(0.5)
+            Ok(0.5)
         );
     }
 
@@ -2403,15 +2411,17 @@ mod tests {
         let layout = Layout::new(primary.id, vec![primary, right]).unwrap();
         let mut gate = EdgeGate::default();
         let size = (1920.0, 1080.0);
-        assert!(primary_edge_entry(
-            &mut gate,
-            Edge::Right,
-            (1919.0, 200.0),
-            size,
-            500,
-            Some(&layout)
-        )
-        .is_none());
+        assert_eq!(
+            primary_edge_entry(
+                &mut gate,
+                Edge::Right,
+                (1919.0, 200.0),
+                size,
+                500,
+                Some(&layout)
+            ),
+            Err(Count::EdgeCovered)
+        );
         assert!(primary_edge_entry(
             &mut gate,
             Edge::Right,
@@ -2420,30 +2430,32 @@ mod tests {
             501,
             Some(&layout)
         )
-        .is_some());
+        .is_ok());
         let mut rebuilding = session_edge_gate(true);
-        for (at, now, crossed) in [
-            ((1919.0, 200.0), 600, false),
-            ((1919.0, 700.0), 601, false),
-            ((1800.0, 700.0), 602, false),
-            ((1919.0, 700.0), 603, true),
+        for (at, now, reason) in [
+            ((1919.0, 200.0), 600, Some(Count::EdgeCovered)),
+            ((1919.0, 700.0), 601, Some(Count::EdgeRearm)),
+            ((1800.0, 700.0), 602, Some(Count::EdgeMiss)),
+            ((1919.0, 700.0), 603, None),
         ] {
             assert_eq!(
                 primary_edge_entry(&mut rebuilding, Edge::Right, at, size, now, Some(&layout))
-                    .is_some(),
-                crossed
+                    .err(),
+                reason
             );
         }
         let mut gate = EdgeGate::default();
-        assert!(primary_edge_entry(
-            &mut gate,
-            Edge::Right,
-            (1918.0, 700.0),
-            (1919.0, 1080.0),
-            600,
-            Some(&layout)
-        )
-        .is_none());
+        assert_eq!(
+            primary_edge_entry(
+                &mut gate,
+                Edge::Right,
+                (1918.0, 700.0),
+                (1919.0, 1080.0),
+                600,
+                Some(&layout)
+            ),
+            Err(Count::EdgeGeometry)
+        );
     }
 
     #[test]
@@ -2472,29 +2484,29 @@ mod tests {
             let mut gate = EdgeGate::default();
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, wrong_side, size, 499, Some(&single)),
-                None
+                Err(Count::EdgeMiss)
             );
             let along =
                 primary_edge_entry(&mut gate, edge, overshoot, size, 500, Some(&single)).unwrap();
             assert!((along - 0.5).abs() < 1e-6);
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, overshoot, size, 900, Some(&single)),
-                None
+                Err(Count::EdgeRearm)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, wrong_side, size, 901, Some(&single)),
-                None
+                Err(Count::EdgeMiss)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, overshoot, size, 902, Some(&single)),
-                None
+                Err(Count::EdgeRearm)
             );
             assert_eq!(
                 primary_edge_entry(&mut gate, edge, interior, size, 903, Some(&single)),
-                None
+                Err(Count::EdgeMiss)
             );
             assert!(
-                primary_edge_entry(&mut gate, edge, overshoot, size, 904, Some(&single)).is_some()
+                primary_edge_entry(&mut gate, edge, overshoot, size, 904, Some(&single)).is_ok()
             );
         }
         let mut corner_gate = EdgeGate::default();
@@ -2506,7 +2518,7 @@ mod tests {
             500,
             Some(&single),
         );
-        assert_eq!(corner, Some(0.0));
+        assert_eq!(corner, Ok(0.0));
 
         let right = Display {
             id: DisplayId(2),
@@ -2528,7 +2540,7 @@ mod tests {
             500,
             Some(&multi),
         );
-        assert_eq!(on_secondary, None);
+        assert_eq!(on_secondary, Err(Count::EdgeCovered));
         let past_secondary = primary_edge_entry(
             &mut gate,
             Edge::Right,
@@ -2537,7 +2549,7 @@ mod tests {
             501,
             Some(&multi),
         );
-        assert_eq!(past_secondary, None);
+        assert_eq!(past_secondary, Err(Count::EdgeCovered));
         let exposed = primary_edge_entry(
             &mut gate,
             Edge::Right,
@@ -2546,7 +2558,7 @@ mod tests {
             502,
             Some(&multi),
         );
-        assert!(exposed.is_some());
+        assert!(exposed.is_ok());
     }
 
     #[test]

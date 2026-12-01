@@ -537,10 +537,10 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
         match kind {
             10..=12 => {
                 let code = CGEventGetIntegerValueField(event, 9) as u16;
-                clear_startup_key(code);
                 let usage = from_code(code);
                 if kind == 12 {
                     if let Some(usage) = usage.filter(|usage| (0xe0..=0xe7).contains(usage)) {
+                        clear_startup_key(code);
                         let down = modifier_changed_down(
                             usage,
                             CGEventGetFlags(event),
@@ -552,12 +552,14 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                     // notifications, lock-guard kVK=255, or companion flags) is
                     // not a reliably paired key stream, and CGEventSourceKeyState
                     // reports Caps Lock as a latched toggle rather than a press.
+                    // Keep any startup hold eligible for reconciliation.
                     if matches!(route, CaptureRoute::Receiving(_)) {
                         s.gate.request_takeover(route);
                         return true;
                     }
                     return false;
                 }
+                clear_startup_key(code);
                 let down = kind == 10;
                 return match usage {
                     Some(usage) => s.key_routed(usage, down, route),
@@ -998,8 +1000,7 @@ fn modifier_flags(bits: u64) -> u64 {
     }
     flags
 }
-/// `kCGEventSourceStateHIDSystemState`: physical HID state, excluding stale
-/// software-synthesized keys or buttons left in `CombinedSessionState` (0).
+/// Quartz HID event-source state (`kCGEventSourceStateHIDSystemState`).
 const HID_SYSTEM_STATE: i32 = 1;
 /// macOS `kVK_CapsLock`. Quartz reports its latched lock state rather than a
 /// physical press in `CGEventSourceKeyState`.
