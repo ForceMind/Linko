@@ -1,22 +1,63 @@
 #!/usr/bin/env python3
 """Verify sealed prototype bytes after ZIP extraction; never launches the app."""
+import argparse
 import pathlib
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
 
-from package import APP_BUNDLE_NAME, APP_ICON_FILE, PRODUCT_NAME, verify_macos_bundle_metadata
+from package import APP_BUNDLE_NAME, APP_ICON_FILE, MAC_WORKER, PRODUCT_NAME, verify_macos_bundle_metadata
 
 
-def verify(app):
+def verify(app, team_id=None):
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
-    verify_macos_bundle_metadata(app, subprocess.run)
+    verify_macos_bundle_metadata(app, subprocess.run, team_id)
+
+
+def designated_requirement(path):
+    result = subprocess.run(
+        ["codesign", "--display", "--requirements", "-", str(path)],
+        capture_output=True, text=True, check=True,
+    )
+    requirements = re.findall(
+        r"(?m)^(?:#\s*)?designated => (.+)$", result.stdout + "\n" + result.stderr,
+    )
+    if len(requirements) != 1:
+        raise ValueError("expected exactly one designated requirement")
+    return requirements[0]
+
+
+def verify_upgrade_identity(previous, candidate, team_id):
+    if team_id is None:
+        raise ValueError("an expected Developer ID Team ID is required for an upgrade identity check")
+    for app in (previous, candidate):
+        verify(app, team_id)
+    versions = {
+        plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleVersion"]
+        for app in (previous, candidate)
+    }
+    if len(versions) != 2:
+        raise ValueError("upgrade identity checks need two different build versions")
+    for relative in (pathlib.Path("."), MAC_WORKER):
+        for source, target in ((previous, candidate), (candidate, previous)):
+            requirement = designated_requirement(source / relative)
+            command = ["codesign", "--verify", "--strict", "-R=" + requirement]
+            subprocess.run([*command, str(source / relative)], check=True)
+            subprocess.run([*command, str(target / relative)], check=True)
+    print("PASS: both app and worker designated requirements match across both versions")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--team-id")
+    parser.add_argument("--previous-app", type=pathlib.Path)
+    args = parser.parse_args()
+    if args.previous_app is not None and args.team_id is None:
+        parser.error("--previous-app requires --team-id")
     if sys.platform != "darwin":
         raise RuntimeError("this verification requires macOS codesign")
     archives = list(pathlib.Path("dist").glob(f"{PRODUCT_NAME}-*-darwin-*.zip"))
@@ -34,7 +75,10 @@ def main():
         apps = list(extracted.glob(f"*/{APP_BUNDLE_NAME}"))
         if len(apps) != 1:
             raise RuntimeError("expected one app bundle")
-        verify(apps[0])
+        if args.previous_app is None:
+            verify(apps[0], args.team_id)
+        else:
+            verify_upgrade_identity(args.previous_app.resolve(strict=True), apps[0], args.team_id)
         for kind in ("plist", "helper", "icon"):
             altered = root / kind / APP_BUNDLE_NAME
             shutil.copytree(apps[0], altered)
@@ -62,7 +106,8 @@ def main():
             if result.returncode == 0:
                 raise RuntimeError("modified package was incorrectly accepted")
     print("PASS: extracted macOS bundle identity/icon/seal and modified plist/helper/icon rejection")
-    print("This verifies ad-hoc integrity only, not Developer ID, notarization, TCC or physical input.")
+    policy = "Developer ID Application" if args.team_id is not None else "ad-hoc"
+    print(f"Signature policy verified: {policy}. Notarization and OS permission retention require separate checks.")
 
 
 if __name__ == "__main__":
