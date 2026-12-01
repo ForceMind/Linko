@@ -58,7 +58,7 @@ def regular_directory(path):
     return not attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
 
-def stage(versions, archive, expected_digest, expected_source):
+def stage(versions, archive, expected_digest, expected_source, *, mac_team_id=None):
     """Stage a new version. Leave any existing version and activation record alone.
 
     The caller supplies expected provenance and checksum from a trusted channel.
@@ -99,7 +99,7 @@ def stage(versions, archive, expected_digest, expected_source):
                 if os.name != "nt" and member.external_attr >> 16 & 0o111:
                     file.chmod(0o755)
         if expected_source["system"] == "darwin" and sys.platform == "darwin":
-            verify_macos_package.verify(payload / package.APP_BUNDLE_NAME)
+            verify_macos_package.verify(payload / package.APP_BUNDLE_NAME, mac_team_id)
 
         receipt = {
             "schema_version": 1,

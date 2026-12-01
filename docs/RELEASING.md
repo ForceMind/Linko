@@ -31,6 +31,33 @@ Git 提交及源码树。PR 工作流同时记录受审提交，GitHub 合成提
 提交来源。来源字段和 SHA-256 需从可信 CI 或发布记录核对，
 本地 ad-hoc 校验和 ZIP 来源文件不提供发布者身份。
 
+## macOS Developer ID 签名
+
+当前实现阶段可用普通 PR 的无密钥 CI 检查。真实签名需要 Apple Developer ID
+Application 证书及对应私钥、证书的 Apple Team ID，以及单独的 GitHub Actions
+受保护环境。由仓库所有者在环境中保存证书和密码。签名作业应只运行受信任的
+已审查提交，将身份导入 runner 的临时钥匙串，结束时清理钥匙串和证书文件。
+普通 PR 作业使用 ad-hoc 签名。
+
+在受信任的 macOS runner 上用 `security find-identity -v -p codesigning`
+查询指定钥匙串中的身份指纹。先按既有 CI 步骤设置构建版本和提交来源，构建后
+使用同一个 Team ID 执行对应阶段。签完 ZIP 即清理临时钥匙串并结束凭据步骤。
+安装包步骤沿用现有的产物和输出目录环境变量。
+
+```text
+python tools/package.py --developer-id FINGERPRINT TEAM_ID /absolute/temporary.keychain-db
+python tools/verify_macos_package.py --team-id TEAM_ID
+python tools/package_installers.py --mac-team-id TEAM_ID
+```
+
+后续签名版使用 `python tools/verify_macos_package.py --team-id TEAM_ID --previous-app /absolute/previous/Linko.app`。
+主程序和 worker 各用两版各自的默认签名要求交叉验证。校验身份、Team ID、
+安全时间戳及 Hardened Runtime 后才能交付签名包。公开分发前还须完成 Apple
+公证。首次从 ad-hoc 版切换到 Developer ID 版可能需要重新授权。两版正式签名包
+之间升级后能否继续使用辅助功能和输入监控，由 #3/C06 真机验收确认。
+[Apple 签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/) ·
+[GitHub Actions 临时钥匙串](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)
+
 ## 便携版本选择与回滚
 
 `tools/portable_update.py` 使用用户指定且已存在的独立版本目录。

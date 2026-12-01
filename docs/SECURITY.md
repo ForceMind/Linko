@@ -64,14 +64,14 @@ No input transport or ALPN changes, network enrollment or accept-any verifier ar
 introduced by this convenience format.
 
 
-macOS prototypes now sign freshly assembled nested worker code and the complete
-app with local ad-hoc integrity signatures, binding Info.plist and resource seals.
-They have no Developer ID publisher identity or notarization. Default designated
-requirements remain intact; fixed identifiers do not guarantee TCC continuity
-between builds. No identifier-only requirements or private TCC entitlements are
-used. Signing, strict validation and metadata failures prevent packaging; the
-extracted ZIP must validate and modified plist/helper fixtures must fail. Existing
-installed/artifact bytes, device keys, trust and OS permissions are never rewritten.
+Routine macOS CI signs the worker and app with ad-hoc integrity signatures.
+Developer ID packaging requires an explicit identity and checks both signatures
+against Apple's Developer ID Application certificate policy and the expected Team
+ID. Signed upgrade candidates can verify their default designated requirements
+in both directions. The app and worker identifiers, Info.plist and resource
+seals are checked after extraction. See [the release procedure](RELEASING.md#macos-developer-id-签名)
+for credential handling, notarization, and Accessibility and Input Monitoring
+acceptance.
 
 GUI diagnostics can separately query the actual sibling worker using only
 `diagnose-context`, with bounded output, cancellation and a deadline. A diagnostic

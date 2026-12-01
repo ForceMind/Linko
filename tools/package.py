@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build a local portable prototype; never publish, install or change permissions.
 
-macOS staging bundles get ad-hoc integrity signatures, not a Developer ID
-publisher identity or notarization. No signing credentials, custom requirements,
-private entitlements, OS protection changes or TCC edits are used.
+macOS staging bundles use ad-hoc integrity signatures by default. Developer ID
+signing uses an identity already imported into an explicitly supplied keychain.
 """
+import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -30,6 +31,26 @@ WORKER_IDENTIFIER = APP_IDENTIFIER + ".worker"
 MICROPHONE_PURPOSE = "仅在您开启麦克风共享并连接到已核验的电脑时使用麦克风。"
 SOURCE_MANIFEST = "BUILD_SOURCE.json"
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}")
+MAC_WORKER = pathlib.Path("Contents/MacOS/peerglide")
+
+
+def validate_team_id(team_id):
+    if not re.fullmatch(r"[A-Z0-9]{10}", team_id):
+        raise ValueError("expected a 10-character Apple Team ID")
+
+
+@dataclass(frozen=True)
+class DeveloperID:
+    fingerprint: str
+    team_id: str
+    keychain: pathlib.Path
+
+    def __post_init__(self):
+        validate_team_id(self.team_id)
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", self.fingerprint):
+            raise ValueError("expected a Developer ID Application identity fingerprint")
+        if not self.keychain.is_absolute() or not self.keychain.is_file():
+            raise ValueError("expected an existing keychain at an absolute path")
 
 
 def bundle_versions(version):
@@ -126,17 +147,34 @@ def _display_signature(path, run):
     return (result.stdout or "") + "\n" + (result.stderr or "")
 
 
-def _require_identifier(metadata, expected):
+def _require_signer(path, metadata, expected, team_id, run):
     identifiers = re.findall(r"(?m)^Identifier=(.+)$", metadata)
-    if identifiers != [expected] or not re.search(r"(?m)^Signature=adhoc$", metadata):
-        raise RuntimeError("staging code signature identity is not the expected ad-hoc identity")
+    if identifiers != [expected]:
+        raise RuntimeError("staging code signature identifier is not the expected identifier")
+    if team_id is None:
+        if not re.search(r"(?m)^Signature=adhoc$", metadata):
+            raise RuntimeError("staging code signature is not ad-hoc")
+        return
+    validate_team_id(team_id)
+    if (re.findall(r"(?m)^TeamIdentifier=(.+)$", metadata) != [team_id]
+            or not re.search(r"(?m)^Timestamp=.+$", metadata)
+            or not re.search(r"(?m)^CodeDirectory .*flags=0x[0-9a-f]+\(runtime\)", metadata)):
+        raise RuntimeError("staging signature lacks the expected Team ID, timestamp or hardened runtime")
+    # Check Apple's certificate policy as well as the embedded identity.
+    # This tests the signature without substituting a custom designated requirement.
+    requirement = (
+        f'identifier "{expected}" and anchor apple generic'
+        " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+        " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        f' and certificate leaf[subject.OU] = "{team_id}"'
+    )
+    run(["codesign", "--verify", "--strict", "-R=" + requirement, str(path)], check=True)
 
 
-def verify_macos_bundle_metadata(app, run):
+def verify_macos_bundle_metadata(app, run, team_id=None):
     """Read actual codesign metadata and the sealed-resource plist on Mac CI.
 
-    This verifies local integrity only. It makes no Accessibility, TCC, launch,
-    Gatekeeper, publisher, cross-version identity or notarization promise.
+    Verify the configured signing policy, identifiers and bundle resource seal.
     """
     contents = app / "Contents"
     info = plistlib.loads((contents / "Info.plist").read_bytes())
@@ -151,9 +189,9 @@ def verify_macos_bundle_metadata(app, run):
     if icon[:4] != b"icns" or len(icon) <= 8 or int.from_bytes(icon[4:8], "big") != len(icon):
         raise RuntimeError("staging app icon is not a complete ICNS resource")
     main = _display_signature(app, run)
-    worker = _display_signature(contents / "MacOS" / "peerglide", run)
-    _require_identifier(main, APP_IDENTIFIER)
-    _require_identifier(worker, WORKER_IDENTIFIER)
+    worker = app / MAC_WORKER
+    _require_signer(app, main, APP_IDENTIFIER, team_id, run)
+    _require_signer(worker, _display_signature(worker, run), WORKER_IDENTIFIER, team_id, run)
     bound = re.search(r"(?m)^Info\.plist entries=([0-9]+)$", main)
     if bound is None or int(bound.group(1)) == 0:
         raise RuntimeError("staging app Info.plist is not bound to the code signature")
@@ -169,19 +207,21 @@ def verify_macos_bundle_metadata(app, run):
         raise RuntimeError("staging app icon is missing from the resource seal or changed")
 
 
-def sign_macos_bundle(app, run):
+def sign_macos_bundle(app, run, developer_id=None):
     """Sign only a newly assembled staging app, inside out, using default DRs."""
-    helper = app / "Contents" / "MacOS" / "peerglide"
-    run(["codesign", "--force", "--sign", "-", "--identifier", WORKER_IDENTIFIER,
-         "--timestamp=none", str(helper)], check=True)
-    run(["codesign", "--force", "--sign", "-", "--identifier", APP_IDENTIFIER,
-         "--timestamp=none", str(app)], check=True)
+    if developer_id is None:
+        signing = ["--sign", "-", "--timestamp=none"]
+    else:
+        signing = ["--sign", developer_id.fingerprint, "--keychain", str(developer_id.keychain),
+                   "--options", "runtime", "--timestamp"]
+    for path, identifier in ((app / MAC_WORKER, WORKER_IDENTIFIER), (app, APP_IDENTIFIER)):
+        run(["codesign", "--force", *signing, "--identifier", identifier, str(path)], check=True)
     # --deep is verification only: never recursively force-resign nested code.
     run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
-    verify_macos_bundle_metadata(app, run)
+    verify_macos_bundle_metadata(app, run, developer_id.team_id if developer_id else None)
 
 
-def _stage_bundle(root, bundle, system, version, source, run):
+def _stage_bundle(root, bundle, system, version, source, run, developer_id):
     bundle.mkdir()
     (bundle / SOURCE_MANIFEST).write_text(
         json.dumps(source, ensure_ascii=True, sort_keys=True, indent=2) + "\n",
@@ -210,13 +250,15 @@ def _stage_bundle(root, bundle, system, version, source, run):
         cwd=root, check=True)
     signing = ("macOS bundle uses local ad-hoc integrity signatures only; no Developer ID publisher identity or notarization.\n"
                if system == "Darwin" else "Windows/Linux archive has no authenticated publisher signature or notarization.\n")
+    if developer_id is not None:
+        signing = f"macOS bundle is signed by Developer ID Application team {developer_id.team_id}. Notarization pending.\n"
     launch = ("Open Linko.app; keep its GUI and peerglide worker together inside Contents/MacOS.\n"
               if system == "Darwin" else
               "Launch Linko.exe; keep peerglide.exe in the same directory.\n"
               if system == "Windows" else
               "Launch ./linko; keep ./peerglide in the same directory. Linux supports GUI/communication diagnostics, not native input.\n")
     (bundle / "PROTOTYPE.txt").write_text(
-        "Linko experimental prototype with no authenticated publisher identity.\n"
+        "Linko experimental prototype.\n"
         + launch
         + "Existing configuration, device identities and protocol identifiers are not migrated or replaced by packaging.\n"
         "Physical Windows/macOS dual-machine acceptance remains pending.\n"
@@ -227,15 +269,17 @@ def _stage_bundle(root, bundle, system, version, source, run):
         encoding="utf-8")
     if system == "Darwin":
         # All app contents exist before signing. Never modify the app after this.
-        sign_macos_bundle(bundle / APP_BUNDLE_NAME, run)
+        sign_macos_bundle(bundle / APP_BUNDLE_NAME, run, developer_id)
 
 
-def build_package(root=ROOT, system=None, machine=None, run=None):
+def build_package(root=ROOT, system=None, machine=None, run=None, *, developer_id=None):
     """Assemble/sign new temporary staging, verify, then create a new archive."""
     root = pathlib.Path(root)
     system = system or platform.system()
     machine = machine or platform.machine()
     run = run or subprocess.run
+    if developer_id is not None and system != "Darwin":
+        raise ValueError("Developer ID packaging requires macOS")
     version = resolve_version(root)
     source = build_source(root, version, system, machine)
     label = f"{PRODUCT_NAME}-{version}-{system.lower()}-{machine.lower()}"
@@ -247,7 +291,7 @@ def build_package(root=ROOT, system=None, machine=None, run=None):
     dist.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="peerglide-package-") as temporary:
         bundle = pathlib.Path(temporary) / label
-        _stage_bundle(root, bundle, system, version, source, run)
+        _stage_bundle(root, bundle, system, version, source, run, developer_id)
         archive_created = False
         checksum_created = False
         try:
@@ -274,7 +318,14 @@ def build_package(root=ROOT, system=None, machine=None, run=None):
 
 
 def main():
-    print(build_package())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--developer-id", nargs=3, metavar=("FINGERPRINT", "TEAM_ID", "KEYCHAIN"))
+    args = parser.parse_args()
+    developer_id = None
+    if args.developer_id:
+        fingerprint, team_id, keychain = args.developer_id
+        developer_id = DeveloperID(fingerprint, team_id, pathlib.Path(keychain))
+    print(build_package(developer_id=developer_id))
     return 0
 
 

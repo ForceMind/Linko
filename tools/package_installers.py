@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Wrap a verified portable package and rehearse installation on Actions."""
+import argparse
 from datetime import datetime
 import hashlib
 import os
@@ -112,7 +113,7 @@ def windows_rehearsal(root, previous, current):
         shutil.rmtree(profile)
 
 
-def macos_image(root, payload, output):
+def macos_image(root, payload, output, team_id=None):
     applications = payload / "Applications"
     applications.symlink_to("/Applications", target_is_directory=True)
     subprocess.run(
@@ -131,13 +132,13 @@ def macos_image(root, payload, output):
         verify_copy(payload, mount)
         require((mount / "Applications").readlink() == Path("/Applications"),
                 "DMG is missing its Applications shortcut")
-        verify_macos_package.verify(mount / package.APP_BUNDLE_NAME)
+        verify_macos_package.verify(mount / package.APP_BUNDLE_NAME, team_id)
         copied = root / "Applications" / package.APP_BUNDLE_NAME
         copied.parent.mkdir()
         subprocess.run(["ditto", str(mount / package.APP_BUNDLE_NAME), str(copied)],
                        check=True, timeout=60)
         verify_copy(payload / package.APP_BUNDLE_NAME, copied)
-        verify_macos_package.verify(copied)
+        verify_macos_package.verify(copied, team_id)
         start_worker(root, copied / "Contents" / "MacOS" / "peerglide")
     finally:
         subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=60)
@@ -145,11 +146,17 @@ def macos_image(root, payload, output):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mac-team-id")
+    args = parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "installer rehearsal is limited to GitHub-hosted Actions")
     version = package.resolve_version(package.ROOT)
     system, machine = platform.system(), platform.machine()
+    if args.mac_team_id is not None:
+        require(system == "Darwin", "Developer ID verification requires macOS")
+        package.validate_team_id(args.mac_team_id)
     require((system, machine.lower()) in (("Windows", "amd64"), ("Darwin", "arm64")),
             "installer packages require Windows x64 or macOS Apple silicon")
     source = package.build_source(package.ROOT, version, system, machine)
@@ -164,7 +171,8 @@ def main():
         root = Path(folder)
         versions = root / "versions"
         versions.mkdir()
-        payload = portable_update.stage(versions, archive, archive_digest, source) / portable_update.PAYLOAD
+        payload = portable_update.stage(versions, archive, archive_digest, source,
+                                        mac_team_id=args.mac_team_id) / portable_update.PAYLOAD
         dist.mkdir()
         if system == "Windows":
             baseline = find_baseline(root, source)
@@ -180,7 +188,7 @@ def main():
             build_windows(payload, output, version)
             windows_rehearsal(root, (old_setup, older, old_version), (output, payload, version))
         else:
-            macos_image(root, payload, output)
+            macos_image(root, payload, output, args.mac_team_id)
     with checksum.open("x", encoding="ascii") as sidecar:
         sidecar.write(f"{digest(output)}  {output.name}\n")
     print(f"PASS: {output.name} and {checksum.name}")

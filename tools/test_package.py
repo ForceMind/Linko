@@ -289,6 +289,53 @@ class Packaging(unittest.TestCase):
                              f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
             self.assertFalse(Path(codesign[1][-1]).exists(), "only our temporary staging was signed and removed")
 
+    def test_developer_id_requires_both_components_and_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fixture(root)
+            keychain = root / "signing.keychain-db"
+            team = "DEMO123456"
+            with self.assertRaisesRegex(ValueError, "existing keychain"):
+                package.DeveloperID("a" * 40, team, keychain)
+            keychain.touch()
+            config = package.DeveloperID("a" * 40, team, keychain)
+
+            common = (f"TeamIdentifier={team}\nTimestamp=fixture\n"
+                      "CodeDirectory v=20500 size=200 flags=0x10000(runtime) hashes=2+7\n")
+            main = MAIN_METADATA.replace("Signature=adhoc\n", common)
+            worker = WORKER_METADATA.replace("Signature=adhoc\n", common)
+            for run, expected_error in (
+                (FakeCodesign(fail="helper_sign"), subprocess.CalledProcessError),
+                (FakeCodesign(main=main, worker=worker.replace(team, "WRONG12345")), RuntimeError),
+                (FakeCodesign(main=main, worker=WORKER_METADATA), RuntimeError),
+            ):
+                with self.assertRaises(expected_error):
+                    package.build_package(root, "Darwin", "arm64", run, developer_id=config)
+                self.assertEqual(list((root / "dist").iterdir()), [])
+                self.assertTrue(all("-" not in command for command, _ in run.calls if "--sign" in command))
+
+            run = FakeCodesign(main=main, worker=worker)
+            archive = package.build_package(root, "Darwin", "arm64", run, developer_id=config)
+            commands = [command for command, _ in run.calls]
+            signed = [command for command in commands if "--sign" in command]
+            self.assertEqual(len(signed), 2)
+            for command in signed:
+                self.assertEqual(command[command.index("--sign") + 1], config.fingerprint)
+                self.assertEqual(command[command.index("--keychain") + 1], str(keychain))
+                self.assertIn("--timestamp", command)
+                self.assertIn("runtime", command)
+                self.assertNotIn("--requirements", command)
+                self.assertNotIn("--entitlements", command)
+            required = [arg for command in commands for arg in command if arg.startswith("-R=")]
+            self.assertEqual(len(required), 2)
+            for identifier, requirement in zip((package.APP_IDENTIFIER, package.WORKER_IDENTIFIER), required):
+                self.assertIn(f'identifier "{identifier}"', requirement)
+                self.assertIn(f'certificate leaf[subject.OU] = "{team}"', requirement)
+                self.assertIn("certificate leaf[field.1.2.840.113635.100.6.1.13] exists", requirement)
+            with zipfile.ZipFile(archive) as zipped:
+                notice = zipped.read(archive.stem + "/PROTOTYPE.txt").decode()
+                self.assertIn(f"Developer ID Application team {team}", notice)
+
     def test_non_macos_packages_never_call_codesign(self):
         for system in ("Linux", "Windows"):
             with self.subTest(system=system), tempfile.TemporaryDirectory() as folder:
