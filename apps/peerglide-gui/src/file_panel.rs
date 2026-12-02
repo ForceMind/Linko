@@ -340,8 +340,8 @@ impl Panel {
         });
         self.paused = None;
         self.progress = None;
+        self.prepared_id = None;
         if sending {
-            self.prepared_id = None;
             self.notice = "正在读取文件并计算分块校验。".into();
         } else {
             self.notice = "正在准备接收文件请求。".into();
@@ -1244,6 +1244,15 @@ mod tests {
             contents
         );
         drop(resumed_receiver);
+        assert_eq!(panel.prepared_id, prepared_id);
+        panel.bind = "127.0.0.1:0".into();
+        assert!(panel.start(&mut app, false, false).is_err());
+        assert_eq!(panel.prepared_id, prepared_id);
+        panel.bind = target.to_string();
+        panel.start(&mut app, false, false)?;
+        assert_eq!(panel.prepared_id, None);
+        panel.stop(&mut app);
+        finish_sender(&mut panel, &mut app, &ctx)?;
         drop(panel);
         drop(app);
         fixture.close()
