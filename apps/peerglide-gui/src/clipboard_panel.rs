@@ -249,10 +249,6 @@ impl Panel {
 
     fn start(&mut self, app: &App, send: bool) -> Result<()> {
         anyhow::ensure!(self.active.is_none(), "请先结束当前共享");
-        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-        {
-            self.drag_offer = None;
-        }
         let for_drop = self.for_drop;
         let (pin, identity, peer) = Pin::load(app)?;
         let wake = app.wake_ui.clone();
@@ -281,6 +277,11 @@ impl Panel {
             )
         };
         let job = job.context("无法启动剪贴板后台任务")?;
+        self.local_outcome = None;
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        {
+            self.drag_offer = None;
+        }
         self.active = Some(Active {
             pin,
             job,
@@ -431,7 +432,6 @@ impl Panel {
             ui.label("接收端地址");
             ui.add(egui::TextEdit::singleline(&mut self.target).hint_text(hint));
             if ui.button(send_label).clicked() {
-                self.local_outcome = None;
                 if let Err(error) = self.start(app, true) {
                     self.notice = error.to_string();
                 }
@@ -443,7 +443,6 @@ impl Panel {
                     .hint_text(format!("留空自动监听 IPv4 / IPv6，端口 {PORT}")),
             );
             if ui.button("等待接收").clicked() {
-                self.local_outcome = None;
                 if let Err(error) = self.start(app, false) {
                     self.notice = error.to_string();
                 }
@@ -572,5 +571,47 @@ fn outcome_label(outcome: TextOutcome, for_drop: bool) -> &'static str {
         TextOutcome::Declined => "接收端已拒绝导入。",
         TextOutcome::Failed => "接收端无法导入。",
         TextOutcome::Unknown => "系统未能确认导入结果，请在接收端检查剪贴板。",
+    }
+}
+
+#[cfg(all(test, any(all(windows, target_env = "msvc"), target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_share_address_preserves_the_existing_copy_offer_and_result() -> Result<()> {
+        let fixture = crate::tests::Fixture::new()?;
+        let mut app = App::load(fixture.path.clone());
+        transport::Identity::create(&app.identity_dir())?;
+        let peer = transport::Identity::generate()?;
+        std::fs::write(app.dir.join("trusted-peer.crt.der"), &peer.certificate)?;
+        app.config.fingerprint = Some(peer.fingerprint());
+        let (pin, _, _) = Pin::load(&app)?;
+        let offer = clipboard_drop::Offer::new(pin, DragPayload::Text("fixture".into()));
+        let mut panel = Panel {
+            for_drop: true,
+            bind: "invalid".into(),
+            target: "invalid".into(),
+            local_outcome: Some(TextOutcome::Submitted),
+            drag_offer: Some(offer),
+            ..Panel::default()
+        };
+        for sending in [false, true] {
+            assert!(panel.start(&app, sending).is_err());
+            assert!(panel.active.is_none() && panel.drag_offer.is_some());
+            assert_eq!(panel.local_outcome, Some(TextOutcome::Submitted));
+        }
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        panel.bind = socket.local_addr()?.to_string();
+        drop(socket);
+        panel.start(&app, false)?;
+        assert!(panel.active.is_some());
+        assert!(panel.drag_offer.is_none() && panel.local_outcome.is_none());
+        panel.stop();
+        assert!(panel.active.as_ref().is_some_and(|active| active.stopping));
+        drop(panel);
+        drop(app);
+        fixture.close()
     }
 }
