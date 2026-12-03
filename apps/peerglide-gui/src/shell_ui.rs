@@ -520,7 +520,7 @@ impl App {
             ui.add_space(4.0);
             ui.heading(desktop_style::heading_text(title));
         });
-        ui.add_space(14.0);
+        ui.add_space(tokens::SPACE_LG);
     }
 }
 

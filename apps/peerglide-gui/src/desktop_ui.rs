@@ -324,7 +324,8 @@ impl App {
             });
         });
     }
-    /// Home view: pure arrangement canvas; device controls live in the sidebar.
+    /// Home view test wrapper: pure arrangement canvas; device controls live in the sidebar.
+    #[cfg(test)]
     pub(super) fn devices(&mut self, ui: &mut egui::Ui) {
         self.devices_with_fallback(ui, false);
     }
