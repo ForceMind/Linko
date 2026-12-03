@@ -482,7 +482,10 @@ pub(super) fn capture_receiving(
                 }
             });
             // The tap is disabled: waiting for an in-flight session request is safe.
-            let _ = release_source_cursor();
+            SOURCE_CURSOR
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .finish_capture(&receive_gate, &mut NativeCursor);
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
             CFRelease(source);
             CFRelease(tap);

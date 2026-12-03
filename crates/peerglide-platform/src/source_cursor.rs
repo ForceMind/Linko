@@ -45,6 +45,14 @@ impl FreezeState {
         }
     }
 
+    pub(crate) fn finish_capture(
+        &mut self,
+        _gate: &super::CaptureGate,
+        backend: &mut impl CursorBackend,
+    ) {
+        self.release(backend);
+    }
+
     #[cfg(test)]
     fn owed(&self) -> bool {
         self.owed
@@ -127,5 +135,35 @@ mod tests {
         assert!(!state.owed());
         state.reconcile(false, &mut backend);
         assert_eq!(backend.calls, [false, true, true, true]);
+    }
+
+    #[test]
+    fn capture_exit_only_confirms_a_restored_source_cursor() {
+        for final_success in [true, false] {
+            let gate = crate::CaptureGate::default();
+            let mut cursor = FreezeState::new();
+            let mut backend = Fake::new(true);
+            cursor.freeze(true, &mut backend);
+            backend.accept = false;
+            cursor.reconcile(false, &mut backend);
+            backend.accept = final_success;
+            cursor.finish_capture(&gate, &mut backend);
+
+            assert_eq!(backend.calls, [false, true, true]);
+            assert_eq!(cursor.owed(), !final_success);
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let mut session = crate::CaptureSession {
+                    gate: gate.clone(),
+                    _thread: crate::CaptureThread::spawn(|_| ()),
+                    return_position: std::sync::Mutex::new(None),
+                    receive_driver: None,
+                    receive_control: None,
+                };
+                assert!(session._thread.shutdown(std::time::Duration::from_secs(5)));
+                assert_eq!(session.shutdown_poll().is_ok(), final_success);
+            }
+            assert_eq!(gate.route().is_some(), final_success);
+        }
     }
 }
