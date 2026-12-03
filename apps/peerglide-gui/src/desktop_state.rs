@@ -16,10 +16,10 @@ impl Action {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::AddDevice => "添加另一台电脑",
-            Self::StartInput => "开启键鼠协同…",
-            Self::CheckPermissions => "检查本机键鼠权限",
-            Self::Connect => "连接电脑 · 仅通信",
-            Self::Recovery => "查看恢复指引",
+            Self::StartInput => "开始跨屏键鼠",
+            Self::CheckPermissions => "检查系统权限",
+            Self::Connect => "建立连接",
+            Self::Recovery => "查看恢复状态",
             Self::None => "等待当前操作完成",
         }
     }
@@ -198,17 +198,17 @@ pub(super) fn present(s: Snapshot) -> View {
         if !s.registered {
             return View::new(
                 "连接你的另一台电脑",
-                "未添加",
-                "添加并核验一次，之后会记住这台电脑。",
+                "未配对",
+                "同一局域网输入 8 位配对码即可完成配对。",
                 Tone::Accent,
                 Action::AddDevice,
             );
         }
         if s.peer_wait_expired {
             return View::new(
-                "等待另一台电脑已超时",
+                "等待另一台电脑超时",
                 "等待超时",
-                "配对已保留。请在另一台也开启协同，再重新发起；不会自动重试或恢复旧控制。",
+                "配对已保留。请在另一台也打开跨屏后再重试。",
                 Tone::Warning,
                 if s.native_supported {
                     native_action(s.readiness)
@@ -222,17 +222,17 @@ pub(super) fn present(s: Snapshot) -> View {
         }
         return View::new(
             if s.failed {
-                "上次连接没有完成"
+                "上次连接未成功"
             } else {
-                "设备已记住，尚未连接"
+                "设备已就绪，尚未连接"
             },
-            if s.failed { "未完成" } else { "未连接" },
+            if s.failed { "连接失败" } else { "未连接" },
             if s.native_supported && s.readiness != Readiness::Ready {
                 s.readiness.detail()
             } else if s.failed {
-                "检查另一台电脑是否已打开，或到设置检查键鼠权限；详细原因在高级连接里。"
+                "请确认另一台电脑的屏跃已打开，或检查系统权限。"
             } else {
-                "按桌面上的位置摆好屏幕，再明确开启键鼠协同。"
+                "摆好两台屏幕的相对位置，点击「开始跨屏键鼠」即可使用。"
             },
             if s.failed {
                 Tone::Warning
@@ -622,7 +622,7 @@ mod tests {
             assert!(!view.title.contains("已开启"));
             let mut s = snapshot();
             s.switch_state = Some(switch);
-            assert_eq!(present(s).title, "设备已记住，尚未连接");
+            assert_eq!(present(s).title, "设备已就绪，尚未连接");
             let mut s = snapshot();
             s.running = true;
             s.connected = true;
@@ -737,7 +737,7 @@ mod tests {
         let mut s = snapshot();
         s.peer_wait_expired = true;
         s.failed = true;
-        assert_eq!(present(s).title, "等待另一台电脑已超时");
+        assert_eq!(present(s).title, "等待另一台电脑超时");
         let mut s = snapshot();
         s.peer_wait_expired = true;
         s.recovery_blocked = true;

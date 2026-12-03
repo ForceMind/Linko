@@ -324,10 +324,13 @@ impl App {
             });
         });
     }
-    /// Home view. The connection and identity details live in the context column's drawer.
+    /// Home view: pure arrangement canvas; device controls live in the sidebar.
     pub(super) fn devices(&mut self, ui: &mut egui::Ui) {
+        self.devices_with_fallback(ui, false);
+    }
+    pub(super) fn devices_with_fallback(&mut self, ui: &mut egui::Ui, show_canvas_primary: bool) {
         self.recovery_panel(ui);
-        self.device_workspace(ui);
+        self.device_workspace(ui, show_canvas_primary);
     }
     /// Body of the details drawer: the former connection and identity card, discovery included.
     pub(super) fn connection_details(&mut self, ui: &mut egui::Ui) {
@@ -745,78 +748,138 @@ impl App {
                     self.worker_permissions.ui(ui, idle);
                 });
                 ui.add_space(14.0);
+                desktop_style::card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().min(680.0));
+                    ui.strong("快捷键与紧急恢复");
+                    ui.add_space(8.0);
+                    for shortcut in &SHORTCUTS {
+                        shortcut_row(ui, shortcut);
+                    }
+                    ui.add_space(6.0);
+                    ui.weak("仅在已开启的跨屏键鼠会话中生效；按 Ctrl+Alt+Esc 可随时强制回到本机。");
+                });
+                ui.add_space(14.0);
+                desktop_style::card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().min(680.0));
+                    self.device_permissions(ui);
+                });
+                ui.add_space(24.0);
             }
             SettingsSection::Advanced => {
-                egui::CollapsingHeader::new("高级诊断").show(ui, |ui| {
+                desktop_style::card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().min(680.0));
                     self.diagnostics(ui);
                 });
+                ui.add_space(14.0);
+                desktop_style::card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().min(680.0));
+                    ui.strong("连接信息与设备管理");
+                    ui.add_space(6.0);
+                    self.connection_details(ui);
+                });
+                ui.add_space(24.0);
+            }
+            SettingsSection::Experimental => {
+                desktop_style::card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().min(680.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("鼠标手势（实验功能）");
+                        desktop_style::pill(ui, "仅窗口内练习", desktop_style::Tone::Neutral);
+                    });
+                    ui.add_space(6.0);
+                    ui.label("全局鼠标手势仍在开发中，当前仅限在应用窗口内练习轨迹与预览规则，不会监听或接管全局鼠标。");
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("打开手势练习画布").clicked() {
+                            self.navigate_to(Page::GestureLab);
+                            self.mouse_tab = MouseTab::Practice;
+                        }
+                        if ui.button("管理规则与应用").clicked() {
+                            self.navigate_to(Page::GestureRules);
+                            self.mouse_tab = MouseTab::Rules;
+                        }
+                    });
+                });
+                ui.add_space(24.0);
             }
         }
     }
-    /// Advanced diagnostics, collapsed by default.
+    /// Diagnostics & logs in Settings → 诊断与高级.
     fn diagnostics(&mut self, ui: &mut egui::Ui) {
-        ui.strong("本GUI进程的系统权限");
-        ui.weak("只在点击时读取，不申请或修改权限。实际输入进程会独立复查。");
-        if ui.button("检查当前系统权限").clicked() {
-            self.permission_report = Some(peerglide_platform::context::permissions());
-        }
-        if let Some(report) = self.permission_report {
-            use peerglide_platform::context::{PermissionStatus, SecureInput};
-            let label = |p| match p {
-                PermissionStatus::Granted => "已授予",
-                PermissionStatus::Denied => "未授予",
-                PermissionStatus::NotRequired => "此平台无需同名权限",
-                PermissionStatus::Unknown => "未知",
-                PermissionStatus::Unsupported => "尚不支持",
-            };
-            ui.label(format!(
-                "辅助功能：{} · 输入监控：{} · 输入桌面：{}",
-                label(report.accessibility),
-                label(report.input_monitoring),
-                label(report.input_desktop)
-            ));
-            ui.label(match report.secure_input {
-                SecureInput::Active => "Secure Input正在保护输入，屏跃不会绕过。",
-                SecureInput::Inactive => "当前未检测到Secure Input。",
-                SecureInput::Unknown => "Secure Input状态未知。",
-                SecureInput::Unsupported => "此平台无同名Secure Input检查。",
-            });
-        }
-        ui.weak("macOS按需要在系统设置中处理辅助功能/输入监控，再重新检查。");
-        ui.weak("Windows UAC与安全桌面不绕过。GUI快照不等于真实输入可用。");
-        ui.separator();
-        ui.strong("会话记录 · 不含按键内容");
+        ui.strong("跨屏诊断摘要 · 不含按键或剪贴板内容");
+        ui.weak("开启跨屏时选择「开启并诊断」，即可在此一键复制两端链路摘要用于排查。");
+        ui.add_space(6.0);
         let latest = match self.input_summary.lock() {
             Ok(latest) => latest.clone(),
             Err(_) => Default::default(),
         };
-        if let Some(summary) = &latest.summary {
-            if ui.button("复制本机输入诊断摘要").clicked() {
-                let header = diagnostic_report::header(&self.diagnostic_facts());
-                let text = diagnostic_report::local_text(&header, &latest);
-                ui.ctx().copy_text(text);
-            }
-            if !self.logs.contains(summary) {
-                ui.monospace(summary.as_str());
-            }
-        }
-        ui.strong("另一台的诊断");
         let peer = latest.peer_lines();
-        if peer.is_empty() {
-            ui.weak(diagnostic_report::NO_PEER);
-        }
-        for line in &peer {
-            ui.monospace(*line);
-        }
         let copyable = latest.summary.is_some() || !peer.is_empty();
-        if copyable && ui.button("复制两端摘要").clicked() {
-            let header = diagnostic_report::header(&self.diagnostic_facts());
-            let text = diagnostic_report::both_text(&header, &latest);
-            ui.ctx().copy_text(text);
-        }
-        for line in &self.logs {
-            ui.monospace(line);
-        }
+        ui.horizontal_wrapped(|ui| {
+            if copyable && ui.add(desktop_style::primary("复制两端摘要")).clicked() {
+                let header = diagnostic_report::header(&self.diagnostic_facts());
+                let text = diagnostic_report::both_text(&header, &latest);
+                ui.ctx().copy_text(text);
+                self.notice = "已复制两端诊断摘要。".into();
+            }
+            if let Some(summary) = &latest.summary {
+                if ui.button("仅复制本机摘要").clicked() {
+                    let header = diagnostic_report::header(&self.diagnostic_facts());
+                    let text = diagnostic_report::local_text(&header, &latest);
+                    ui.ctx().copy_text(text);
+                    self.notice = "已复制本机诊断摘要。".into();
+                }
+                let _ = summary;
+            }
+            if !copyable {
+                ui.weak("当前暂无诊断采样。");
+            }
+        });
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new("查看详细日志与权限快照").show(ui, |ui| {
+            ui.strong("本 GUI 进程的系统权限");
+            ui.weak("仅在点击时读取，不申请或修改权限。");
+            if ui.button("检查当前系统权限").clicked() {
+                self.permission_report = Some(peerglide_platform::context::permissions());
+            }
+            if let Some(report) = self.permission_report {
+                use peerglide_platform::context::{PermissionStatus, SecureInput};
+                let label = |p| match p {
+                    PermissionStatus::Granted => "已授予",
+                    PermissionStatus::Denied => "未授予",
+                    PermissionStatus::NotRequired => "此平台无需同名权限",
+                    PermissionStatus::Unknown => "未知",
+                    PermissionStatus::Unsupported => "尚不支持",
+                };
+                ui.label(format!(
+                    "辅助功能：{} · 输入监控：{} · 输入桌面：{}",
+                    label(report.accessibility),
+                    label(report.input_monitoring),
+                    label(report.input_desktop)
+                ));
+                ui.label(match report.secure_input {
+                    SecureInput::Active => "Secure Input 正在保护输入，屏跃不会绕过。",
+                    SecureInput::Inactive => "当前未检测到 Secure Input。",
+                    SecureInput::Unknown => "Secure Input 状态未知。",
+                    SecureInput::Unsupported => "此平台无同名 Secure Input 检查。",
+                });
+            }
+            ui.separator();
+            if let Some(summary) = &latest.summary {
+                if !self.logs.contains(summary) {
+                    ui.monospace(summary.as_str());
+                }
+            }
+            if peer.is_empty() {
+                ui.weak(diagnostic_report::NO_PEER);
+            }
+            for line in &peer {
+                ui.monospace(*line);
+            }
+            for line in &self.logs {
+                ui.monospace(line);
+            }
+        });
     }
     fn recovery_panel(&mut self, ui: &mut egui::Ui) {
         if self.stopping.is_some() || self.recovery_blocked {
@@ -1111,13 +1174,13 @@ impl App {
         let mut open = true;
         let viewport = ctx.viewport_rect();
         let size = Vec2::new(
-            580.0f32.min((viewport.width() - 48.0).max(1.0)),
-            540.0f32.min((viewport.height() - 48.0).max(1.0)),
+            540.0f32.min((viewport.width() - 48.0).max(1.0)),
+            500.0f32.min((viewport.height() - 48.0).max(1.0)),
         );
         let title = if self.pending_routed.is_some() {
             "开启分段键鼠"
         } else {
-            "开启键鼠协同"
+            "开始跨屏键鼠"
         };
         egui::Window::new(title)
             .open(&mut open)
@@ -1135,8 +1198,8 @@ impl App {
     }
 
     fn native_start_contents(&mut self, ui: &mut egui::Ui) {
-        const HEADER_HEIGHT: f32 = 112.0;
-        const FOOTER_HEIGHT: f32 = 104.0;
+        const HEADER_HEIGHT: f32 = 104.0;
+        const FOOTER_HEIGHT: f32 = 96.0;
         let routed = self.pending_routed.is_some();
         let permission_idle =
             self.child.is_none() || self.active_mode == Some(SessionMode::Communication);
@@ -1193,16 +1256,14 @@ impl App {
                     permissions_fresh,
                     egui::Checkbox::new(
                         &mut self.native_confirmation,
-                        "我明确同意本次使用真实键鼠协同",
+                        "我已确认，开启本次跨屏键鼠",
                     ),
                 );
+                ui.add_space(4.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 38.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        if ui.button("立即停止并恢复本机").clicked() {
-                            self.stop();
-                        }
                         let ready = cfg!(any(windows, target_os = "macos"))
                             && self.writable()
                             && self.worker_permissions.readiness()
@@ -1213,7 +1274,7 @@ impl App {
                             && (!routed
                                 || self.pending_routed.is_some() && self.routed_start_available());
                         let start = ui
-                            .add_enabled(ready, egui::Button::new("确认并开启键鼠"))
+                            .add_enabled(ready, desktop_style::primary("开启跨屏"))
                             .clicked();
                         let diagnose = !routed
                             && ui
@@ -1221,7 +1282,7 @@ impl App {
                                     ready && self.child.is_none(),
                                     egui::Button::new("开启并诊断"),
                                 )
-                                .on_hover_text("统计本机输入链路 120 秒，可复制不含输入内容的摘要")
+                                .on_hover_text("统计 120 秒输入链路状态，便于排查问题，不记录按键内容")
                                 .clicked();
                         if start || diagnose {
                             let result = if diagnose {
@@ -1230,10 +1291,13 @@ impl App {
                                 self.request_native()
                             };
                             let success = result.is_ok();
-                            self.feedback(result, "正在准备真实键鼠会话，输入归属等待进程报告。");
+                            self.feedback(result, "正在启动跨屏键鼠会话。");
                             if success {
                                 self.dialog = None;
                             }
+                        }
+                        if self.child.is_some() && ui.button("停止当前会话").clicked() {
+                            self.stop();
                         }
                     },
                 );
@@ -1471,26 +1535,89 @@ impl App {
             None => (),
         }
     }
-    /// Laid out right to left: emergency recovery stays in the top-right corner.
+    /// Laid out right to left: quiet emergency recovery stays in the top-right corner.
     pub(super) fn safety_controls(&mut self, ui: &mut egui::Ui) {
-        if shell_ui::icon_button(ui, Icon::Recover, "紧急恢复本机", true)
-            .on_hover_text("Ctrl+Alt+Esc；立即请求停止，不等待二次确认")
+        if shell_ui::icon_button(ui, Icon::Recover, "恢复本机", true)
+            .on_hover_text("Ctrl+Alt+Esc · 立即停止并恢复本机控制")
             .clicked()
         {
             self.stop();
             self.gesture_lab.cancel();
         }
-        let stop = ui.add_enabled(self.child.is_some(), |ui: &mut egui::Ui| {
-            shell_ui::icon_button(ui, Icon::Stop, "停止协同", true)
-        });
-        if stop.clicked() {
+        if self.child.is_some()
+            && shell_ui::icon_button(ui, Icon::Stop, "停止", true)
+                .on_hover_text("停止当前跨屏会话")
+                .clicked()
+        {
             self.stop();
         }
-        // The capsule carries the recovery state; this entry opens the full guidance.
         if (self.stopping.is_some() || self.recovery_blocked)
-            && shell_ui::icon_button(ui, Icon::Warning, "查看恢复状态", true).clicked()
+            && shell_ui::icon_button(ui, Icon::Warning, "恢复状态", true).clicked()
         {
             self.dialog = Some(Dialog::Recovery);
+        }
+    }
+    pub(super) fn action_allowed(&self, action: desktop_state::Action) -> bool {
+        match action {
+            desktop_state::Action::AddDevice | desktop_state::Action::Connect => {
+                self.idle_writable()
+            }
+            desktop_state::Action::CheckPermissions | desktop_state::Action::StartInput => {
+                self.native_start_available()
+            }
+            desktop_state::Action::Recovery => true,
+            desktop_state::Action::None => false,
+        }
+    }
+    fn floating_notice_toast(&mut self, ctx: &egui::Context) {
+        if self.notice.is_empty() {
+            return;
+        }
+        let dark = self.config.dark;
+        let viewport = ctx.viewport_rect();
+        let max_w = (viewport.width() - 32.0).clamp(180.0, 420.0);
+        let mut dismiss = false;
+        let mut open_details = false;
+        egui::Area::new(egui::Id::unique("linko-notice-toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -14.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(desktop_style::tokens::surface_color(dark))
+                    .stroke(egui::Stroke::new(1.0, desktop_style::tokens::line_color(dark)))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 3],
+                        blur: 14,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(if dark { 42 } else { 14 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.horizontal(|ui| {
+                            let mut summary: String = self.notice.chars().take(48).collect();
+                            let truncated = self.notice.chars().count() > 48;
+                            if truncated {
+                                summary.push('…');
+                            }
+                            ui.label(RichText::new(summary).size(12.5))
+                                .on_hover_text(&self.notice);
+                            if truncated && ui.small_button("详情").clicked() {
+                                open_details = true;
+                            }
+                            if ui.small_button("关闭").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if open_details {
+            self.notice_details = true;
+        }
+        if dismiss {
+            self.notice.clear();
+            self.notice_details = false;
         }
     }
     pub(super) fn desktop(&mut self, root: &mut egui::Ui) {
@@ -1522,47 +1649,30 @@ impl App {
             self.handle_workspace_shortcuts(&ctx);
         }
         let window_width = ctx.viewport_rect().width();
-        // The title bar spans the window, so the safety controls never move with the sidebar.
+        let chrome_bg = desktop_style::tokens::sidebar_color(self.config.dark);
+        // Unified calm header spanning the window so safety controls never jump with the sidebar.
         egui::Panel::top("global-actions")
-            .exact_size(52.0)
+            .exact_size(46.0)
             .resizable(false)
-            .show_separator_line(false)
+            .show_separator_line(true)
             .frame(
                 egui::Frame::NONE
-                    .fill(root.visuals().panel_fill)
-                    .inner_margin(egui::Margin::symmetric(16, 6)),
+                    .fill(chrome_bg)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(root, |ui| self.title_bar(ui, window_width));
-        egui::Panel::bottom("status").show(root, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.small("Linko / 屏跃");
-                if !self.notice.is_empty() {
-                    ui.separator();
-                    let mut summary: String = self.notice.chars().take(64).collect();
-                    if self.notice.chars().count() > 64 {
-                        summary.push('…');
-                    }
-                    ui.small(summary).on_hover_text(&self.notice);
-                    if ui.small_button("详情").clicked() {
-                        self.notice_details = true;
-                    }
-                }
-            });
-        });
         let expanded = self.sidebar_open;
         let sidebar_mix = motion::sidebar_mix(&ctx, egui::Id::unique("linko-sidebar"), expanded);
         egui::Panel::left("navigation")
             .exact_size(motion::sidebar_width_for(sidebar_mix))
             .resizable(false)
+            .show_separator_line(true)
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(42, 44, 73))
+                    .fill(chrome_bg)
                     .inner_margin(egui::Margin::symmetric(shell_ui::SIDEBAR_MARGIN, 8)),
             )
             .show(root, |ui| {
-                let rail = &mut ui.style_mut().visuals;
-                *rail = egui::Visuals::dark();
-                rail.override_text_color = Some(egui::Color32::from_rgb(231, 232, 247));
                 ui.add_enabled_ui(!self.pairing_panel.open, |ui| self.sidebar(ui, sidebar_mix));
             });
         if self.page != Page::GestureLab && self.page != Page::GestureRules
@@ -1580,7 +1690,14 @@ impl App {
         let progress = self.page_motion.tick(&ctx);
         let slide = motion::slide_offset(progress, desktop_style::tokens::VIEW_SLIDE_PX);
         let slide = slide.round() as i8;
-        let mut margin = egui::Margin::symmetric(24, 16);
+        let on_canvas = !self.pairing_panel.open
+            && matches!(self.page, Page::Devices | Page::Displays)
+            && self.device_tab != DeviceTab::Permissions;
+        let mut margin = if on_canvas {
+            egui::Margin::same(14)
+        } else {
+            egui::Margin::symmetric(28, 20)
+        };
         margin.left += slide;
         margin.right -= slide;
         egui::CentralPanel::default()
@@ -1599,20 +1716,28 @@ impl App {
                     return;
                 }
                 if matches!(self.page, Page::GestureLab | Page::GestureRules) {
-                    self.subpage_header(ui, "手势", Page::Shortcuts);
+                    self.subpage_header(ui, "手势实验", Page::Settings);
                 }
-                egui::ScrollArea::vertical()
-                    .id_salt(shell_ui::view_key(self.page))
-                    .show(ui, |ui| match self.page {
-                        Page::Home => self.home(ui),
-                        Page::Devices => self.devices(ui),
-                        Page::Displays => self.devices(ui),
-                        Page::Settings => self.settings(ui, &ctx),
-                        Page::GestureLab | Page::GestureRules => self.mouse(ui),
-                        Page::Transfers | Page::Clipboard | Page::Audio => self.collaboration(ui),
-                        Page::Shortcuts => self.shortcuts(ui),
-                    });
+                if on_canvas {
+                    self.devices_with_fallback(ui, sidebar_mix < 0.5);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(shell_ui::view_key(self.page))
+                        .show(ui, |ui| match self.page {
+                            Page::Home => self.home(ui),
+                            Page::Devices | Page::Displays => {
+                                self.devices_with_fallback(ui, sidebar_mix < 0.5)
+                            }
+                            Page::Settings => self.settings(ui, &ctx),
+                            Page::GestureLab | Page::GestureRules => self.mouse(ui),
+                            Page::Transfers | Page::Clipboard | Page::Audio => {
+                                self.collaboration(ui)
+                            }
+                            Page::Shortcuts => self.shortcuts(ui),
+                        });
+                }
             });
+        self.floating_notice_toast(&ctx);
         if self.notice_details {
             egui::Window::new("操作详情")
                 .open(&mut self.notice_details)
@@ -1747,10 +1872,11 @@ const SEGMENT_HEIGHT: f32 = 32.0;
 const SEGMENT_PADDING: f32 = tokens::ICON_SMALL + tokens::SPACE_SM + 2.0 * tokens::SPACE_MD;
 
 /// Settings sections with their icons, in reading order.
-const SETTINGS_SECTIONS: [(SettingsSection, Icon, &str); 3] = [
+const SETTINGS_SECTIONS: [(SettingsSection, Icon, &str); 4] = [
     (SettingsSection::General, Icon::Sliders, "常规"),
-    (SettingsSection::Permissions, Icon::Lock, "系统权限"),
-    (SettingsSection::Advanced, Icon::Log, "诊断与资料"),
+    (SettingsSection::Permissions, Icon::Shield, "权限与安全"),
+    (SettingsSection::Advanced, Icon::Log, "诊断与高级"),
+    (SettingsSection::Experimental, Icon::Gesture, "实验功能"),
 ];
 /// Selectable miniature windows use the same foreground and surface tokens as the app.
 fn motion_switch(ui: &mut egui::Ui, enabled: &mut bool) -> egui::Response {
@@ -1816,17 +1942,29 @@ fn appearance_choices(ui: &mut egui::Ui, current: &mut bool) {
             });
             let painter = ui.painter();
             let ink = tokens::text_color(dark);
-            painter.rect_filled(rect, 8.0, tokens::surface_color(dark));
+            painter.rect_filled(rect, 10.0, tokens::canvas_color(dark));
             let mut rail = rect.shrink(5.0);
-            rail.set_width(width * 0.14);
-            painter.rect_filled(rail, 4.0, egui::Color32::from_rgb(54, 54, 94));
-            let start = rect.min + egui::vec2(width * 0.2, 16.0);
-            let content = egui::Rect::from_min_max(
-                start + egui::vec2(0.0, 30.0),
-                rect.right_bottom() - egui::vec2(12.0, 34.0),
+            rail.set_width(width * 0.24);
+            painter.rect_filled(rail, 6.0, tokens::sidebar_color(dark));
+            painter.rect_stroke(
+                rail,
+                6.0,
+                egui::Stroke::new(0.8, tokens::line_color(dark)),
+                egui::StrokeKind::Inside,
             );
-            painter.rect_filled(content, 5.0, tokens::line_color(dark));
-            for (dy, fraction) in [(0.0, 0.46), (10.0, 0.33)] {
+            let start = rect.min + egui::vec2(width * 0.30, 14.0);
+            let content = egui::Rect::from_min_max(
+                start + egui::vec2(0.0, 24.0),
+                rect.right_bottom() - egui::vec2(12.0, 32.0),
+            );
+            painter.rect_filled(content, 6.0, tokens::surface_color(dark));
+            painter.rect_stroke(
+                content,
+                6.0,
+                egui::Stroke::new(0.8, tokens::line_color(dark)),
+                egui::StrokeKind::Inside,
+            );
+            for (dy, fraction) in [(0.0, 0.38), (9.0, 0.26)] {
                 let row = egui::Rect::from_min_size(
                     start + egui::vec2(0.0, dy),
                     egui::vec2(width * fraction, 4.0),
@@ -2753,8 +2891,9 @@ mod subpage_tests {
         app.navigate_to(Page::Settings);
         settle(&mut app, &ctx);
         for (section, label) in [
-            (SettingsSection::Permissions, "系统权限"),
-            (SettingsSection::Advanced, "诊断与资料"),
+            (SettingsSection::Permissions, "权限与安全"),
+            (SettingsSection::Advanced, "诊断与高级"),
+            (SettingsSection::Experimental, "实验功能"),
             (SettingsSection::General, "常规"),
         ] {
             click_text(&mut app, &ctx, label)?;

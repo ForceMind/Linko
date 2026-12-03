@@ -13,6 +13,7 @@ pub(super) enum Tone {
 
 struct Palette {
     canvas: Color32,
+    sidebar: Color32,
     surface: Color32,
     soft: Color32,
     hover: Color32,
@@ -25,41 +26,43 @@ struct Palette {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            canvas: Color32::from_rgb(23, 27, 34),
-            surface: Color32::from_rgb(31, 37, 46),
-            soft: Color32::from_rgb(39, 47, 59),
-            hover: Color32::from_rgb(48, 60, 83),
-            text: Color32::from_rgb(237, 241, 247),
-            muted: Color32::from_rgb(170, 184, 204),
-            line: Color32::from_rgb(65, 77, 96),
-            accent: Color32::from_rgb(154, 179, 255),
+            canvas: Color32::from_rgb(17, 19, 24),
+            sidebar: Color32::from_rgb(24, 26, 32),
+            surface: Color32::from_rgb(30, 33, 42),
+            soft: Color32::from_rgb(37, 41, 52),
+            hover: Color32::from_rgb(46, 52, 68),
+            text: Color32::from_rgb(241, 243, 248),
+            muted: Color32::from_rgb(148, 158, 178),
+            line: Color32::from_rgb(45, 50, 64),
+            accent: Color32::from_rgb(128, 134, 255),
         }
     } else {
         Palette {
-            canvas: Color32::from_rgb(249, 248, 246),
+            canvas: Color32::from_rgb(250, 251, 253),
+            sidebar: Color32::from_rgb(244, 245, 248),
             surface: Color32::WHITE,
-            soft: Color32::from_rgb(241, 244, 249),
-            hover: Color32::from_rgb(232, 238, 255),
-            text: Color32::from_rgb(32, 37, 45),
-            muted: Color32::from_rgb(95, 111, 133),
-            line: Color32::from_rgb(226, 231, 239),
-            accent: Color32::from_rgb(78, 76, 170),
+            soft: Color32::from_rgb(238, 240, 245),
+            hover: Color32::from_rgb(232, 235, 243),
+            text: Color32::from_rgb(22, 25, 34),
+            muted: Color32::from_rgb(100, 110, 128),
+            line: Color32::from_rgb(226, 230, 238),
+            accent: Color32::from_rgb(84, 88, 240),
         }
     }
 }
 
 fn tone_colors(dark: bool, tone: Tone) -> (Color32, Color32) {
     let (fill, text) = match (dark, tone) {
-        (false, Tone::Neutral) => ((232, 237, 244), (68, 84, 106)),
-        (false, Tone::Good) => ((226, 244, 237), (30, 103, 78)),
-        (false, Tone::Warning) => ((255, 243, 213), (128, 82, 8)),
-        (false, Tone::Danger) => ((253, 233, 235), (160, 44, 60)),
-        (false, Tone::Accent) => ((235, 234, 250), (73, 69, 158)),
-        (true, Tone::Neutral) => ((48, 57, 71), (205, 215, 230)),
-        (true, Tone::Good) => ((29, 63, 53), (145, 222, 186)),
-        (true, Tone::Warning) => ((74, 56, 26), (244, 204, 127)),
-        (true, Tone::Danger) => ((76, 36, 43), (255, 173, 183)),
-        (true, Tone::Accent) => ((44, 58, 91), (177, 197, 255)),
+        (false, Tone::Neutral) => ((236, 239, 244), (78, 89, 107)),
+        (false, Tone::Good) => ((230, 247, 238), (21, 128, 61)),
+        (false, Tone::Warning) => ((254, 243, 220), (180, 83, 9)),
+        (false, Tone::Danger) => ((254, 236, 235), (200, 30, 30)),
+        (false, Tone::Accent) => ((237, 238, 255), (72, 76, 224)),
+        (true, Tone::Neutral) => ((42, 47, 60), (192, 201, 218)),
+        (true, Tone::Good) => ((22, 54, 41), (110, 231, 165)),
+        (true, Tone::Warning) => ((66, 48, 20), (251, 198, 108)),
+        (true, Tone::Danger) => ((68, 28, 34), (252, 165, 165)),
+        (true, Tone::Accent) => ((38, 43, 82), (165, 172, 255)),
     };
     (
         Color32::from_rgb(fill.0, fill.1, fill.2),
@@ -98,7 +101,7 @@ pub(super) fn install(ctx: &egui::Context, dark: bool) {
     visuals.selection.stroke = Stroke::new(
         1.0,
         if dark {
-            Color32::from_rgb(32, 37, 45)
+            Color32::from_rgb(22, 25, 34)
         } else {
             Color32::WHITE
         },
@@ -111,7 +114,7 @@ pub(super) fn install(ctx: &egui::Context, dark: bool) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(9);
+        widget.corner_radius = egui::CornerRadius::same(8);
         widget.fg_stroke = Stroke::new(1.0, colors.text);
         widget.bg_stroke = Stroke::new(1.0, colors.line);
         widget.expansion = 0.0;
@@ -122,41 +125,41 @@ pub(super) fn install(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.weak_bg_fill = colors.surface;
     visuals.widgets.hovered.bg_fill = colors.hover;
     visuals.widgets.hovered.weak_bg_fill = colors.hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, colors.accent);
-    visuals.widgets.active.bg_fill = colors.hover;
-    visuals.widgets.active.weak_bg_fill = colors.hover;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5, colors.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, colors.line);
+    visuals.widgets.active.bg_fill = colors.soft;
+    visuals.widgets.active.weak_bg_fill = colors.soft;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2, colors.accent);
     visuals.widgets.open.bg_fill = colors.hover;
     visuals.widgets.open.weak_bg_fill = colors.hover;
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(12.0, 8.0);
-    style.spacing.button_padding = egui::vec2(14.0, 8.0);
-    style.spacing.interact_size = egui::vec2(36.0, 36.0);
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.interact_size = egui::vec2(32.0, 32.0);
     style.spacing.window_margin = egui::Margin::same(18);
-    style.spacing.menu_margin = egui::Margin::same(8);
+    style.spacing.menu_margin = egui::Margin::same(6);
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(28.0, egui::FontFamily::Name("linko-heading".into())),
+        FontId::new(22.0, egui::FontFamily::Name("linko-heading".into())),
     );
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(15.0));
+        .insert(TextStyle::Body, FontId::proportional(14.0));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(15.0));
+        .insert(TextStyle::Button, FontId::proportional(13.5));
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(13.0));
+        .insert(TextStyle::Small, FontId::proportional(12.0));
     style
         .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(13.0));
+        .insert(TextStyle::Monospace, FontId::monospace(12.5));
     ctx.set_style_of(theme, style);
     ctx.set_theme(theme);
 }
 
 pub(super) fn heading_text(text: impl Into<String>) -> RichText {
     RichText::new(text.into()).font(FontId::new(
-        28.0,
+        22.0,
         egui::FontFamily::Name("linko-heading".into()),
     ))
 }
@@ -170,19 +173,15 @@ pub(super) fn semibold(text: impl Into<String>, size: f32) -> RichText {
 
 pub(super) fn status_text(text: &str, dark: bool, tone: Tone) -> RichText {
     RichText::new(text)
-        .size(14.0)
+        .size(13.5)
         .color(tone_colors(dark, tone).1)
 }
 
 /// Small original dual-screen mark, painted locally without assets or timers.
 pub(super) fn brand_mark(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    let color = if ui.visuals().dark_mode {
-        Color32::from_rgb(177, 166, 255)
-    } else {
-        Color32::from_rgb(101, 84, 232)
-    };
+    let color = palette(ui.visuals().dark_mode).accent;
     let polygons = [
         [
             [54.0, 87.0],
@@ -225,28 +224,50 @@ pub(super) fn card(ui: &egui::Ui) -> egui::Frame {
         .inner_margin(18.0)
         .shadow(egui::epaint::Shadow {
             offset: [0, 2],
-            blur: 14,
+            blur: 10,
             spread: 0,
-            color: Color32::from_black_alpha(if ui.visuals().dark_mode { 18 } else { 8 }),
+            color: Color32::from_black_alpha(if ui.visuals().dark_mode { 24 } else { 7 }),
+        })
+}
+
+/// Floating pill toolbar used above the arrangement canvas.
+pub(super) fn floating_bar(ui: &egui::Ui) -> egui::Frame {
+    let colors = palette(ui.visuals().dark_mode);
+    egui::Frame::NONE
+        .fill(colors.surface)
+        .stroke(Stroke::new(1.0, colors.line))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 3],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(if ui.visuals().dark_mode { 36 } else { 10 }),
         })
 }
 
 /// A stationary dot grid provides a spatial reference during screen placement.
 pub(super) fn canvas_wash(painter: &egui::Painter, rect: egui::Rect, dark: bool) {
     let colors = palette(dark);
-    painter.rect_filled(rect, 9.0, colors.canvas);
+    painter.rect_filled(rect, 14.0, colors.canvas);
+    painter.rect_stroke(
+        rect,
+        14.0,
+        Stroke::new(1.0, colors.line),
+        egui::StrokeKind::Inside,
+    );
     let dots = if dark {
-        Color32::from_rgb(82, 91, 136)
+        Color32::from_rgb(42, 48, 62)
     } else {
-        Color32::from_rgb(180, 184, 231)
+        Color32::from_rgb(214, 219, 229)
     };
-    let step = 20.0_f32.max((rect.area() / 1600.0).sqrt());
+    let step = 22.0_f32.max((rect.area() / 1600.0).sqrt());
     let mut mesh = egui::Mesh::default();
     let mut y = rect.top() + step * 0.5;
-    while y < rect.bottom() {
+    while y < rect.bottom() - 4.0 {
         let mut x = rect.left() + step * 0.5;
-        while x < rect.right() {
-            let dot = egui::Rect::from_center_size(egui::pos2(x, y), egui::Vec2::splat(1.5));
+        while x < rect.right() - 4.0 {
+            let dot = egui::Rect::from_center_size(egui::pos2(x, y), egui::Vec2::splat(1.3));
             mesh.add_colored_rect(dot, dots);
             x += step;
         }
@@ -265,18 +286,18 @@ pub(super) fn pill(ui: &mut egui::Ui, label: &str, tone: Tone) {
     egui::Frame::NONE
         .fill(fill)
         .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(9, 4))
+        .inner_margin(egui::Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(label).size(12.0).color(text)).truncate());
+            ui.add(egui::Label::new(RichText::new(label).size(11.5).color(text)).truncate());
         });
 }
 
 pub(super) fn primary(label: &str) -> egui::Button<'static> {
-    egui::Button::new(semibold(label, 15.0).color(Color32::WHITE))
-        .fill(Color32::from_rgb(78, 76, 170))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(60, 57, 144)))
-        .corner_radius(egui::CornerRadius::same(9))
-        .min_size(egui::vec2(120.0, 38.0))
+    egui::Button::new(semibold(label, 14.0).color(Color32::WHITE))
+        .fill(Color32::from_rgb(84, 88, 240))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(70, 74, 218)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .min_size(egui::vec2(108.0, 36.0))
 }
 
 pub(super) fn selection_colors(ui: &egui::Ui) -> (Color32, Color32) {
@@ -324,8 +345,8 @@ pub(super) mod tokens {
     /// Number of cells in the discrete spinner (M11).
     pub(crate) const SPINNER_CELLS: usize = 8;
 
-    pub(crate) const SIDEBAR_EXPANDED_W: f32 = 240.0;
-    pub(crate) const SIDEBAR_COLLAPSED_W: f32 = 64.0;
+    pub(crate) const SIDEBAR_EXPANDED_W: f32 = 256.0;
+    pub(crate) const SIDEBAR_COLLAPSED_W: f32 = 60.0;
     /// Horizontal travel of a view switch slide, in points.
     pub(crate) const VIEW_SLIDE_PX: f32 = 12.0;
 
@@ -368,6 +389,14 @@ pub(super) mod tokens {
 
     pub(crate) fn surface_color(dark: bool) -> Color32 {
         palette(dark).surface
+    }
+
+    pub(crate) fn sidebar_color(dark: bool) -> Color32 {
+        palette(dark).sidebar
+    }
+
+    pub(crate) fn soft_color(dark: bool) -> Color32 {
+        palette(dark).soft
     }
 
     // The canvas paints its wash through `canvas_wash`; the theme test reads this one.

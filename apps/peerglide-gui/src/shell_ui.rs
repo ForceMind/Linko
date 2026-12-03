@@ -1,6 +1,6 @@
-//! Window shell: title bar with the status capsule and fixed safety controls, the collapsible
-//! device sidebar and the back header of subpages. Presentation only: every action goes
-//! through the existing App methods and their permission, enrollment and worker gates.
+//! Window shell: unified light/dark title bar, Oink-inspired collapsible device sidebar
+//! with inline controls, and clean subpage navigation. Presentation only: every action
+//! goes through the existing App methods and their permission, enrollment and worker gates.
 //! Motion follows the design budget; nothing here schedules a repeating repaint.
 use super::*;
 use desktop_style::{tokens, Tone};
@@ -12,15 +12,12 @@ pub(super) const DISPLAY_VERSION: &str = match option_env!("LINKO_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-/// Horizontal inner margin of the sidebar; the collapsed content column is 48 points wide.
-pub(super) const SIDEBAR_MARGIN: i8 = 8;
-/// Distance from a sidebar row's left edge to its icon center, centered when collapsed.
-const ROW_ICON_X: f32 = 24.0;
-const ROW_HEIGHT: f32 = 48.0;
-const CAPSULE_HEIGHT: f32 = 28.0;
-/// Width around a label: both side paddings, the icon and the icon-to-text gap.
+/// Horizontal inner margin of the sidebar; the collapsed column keeps icons centered.
+pub(super) const SIDEBAR_MARGIN: i8 = 10;
+const ROW_ICON_X: f32 = 20.0;
+const ROW_HEIGHT: f32 = 52.0;
+const CAPSULE_HEIGHT: f32 = 26.0;
 const LABEL_PADDING: f32 = tokens::ICON_SMALL + tokens::SPACE_SM + 2.0 * tokens::SPACE_MD;
-/// Arriving views and capsules never start fully transparent, so content stays readable.
 const MIN_FADE_ALPHA: f32 = 0.35;
 
 impl App {
@@ -28,12 +25,12 @@ impl App {
         matches!(self.page, Page::Devices | Page::Displays)
     }
 
-    /// Title bar: sidebar switch and brand, status capsule, then the fixed safety controls.
+    /// Title bar: sidebar toggle and brand mark, centered status capsule, quiet safety controls.
     pub(super) fn title_bar(&mut self, ui: &mut egui::Ui, window_width: f32) {
         ui.spacing_mut().item_spacing.x = tokens::SPACE_SM;
         let expanded = self.sidebar_open;
         ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 40.0),
+            Vec2::new(ui.available_width(), 34.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 let label = if expanded {
@@ -41,15 +38,15 @@ impl App {
                 } else {
                     "展开侧栏"
                 };
-                let toggle = icon_button(ui, Icon::Sidebar, label, false);
+                let toggle = icon_control(ui, Icon::Sidebar, label, false, false, false);
                 self.record_layout_control("nav_sidebar", &toggle, ui.clip_rect());
                 if toggle.clicked() {
                     self.sidebar_open = !expanded;
                 }
                 desktop_style::brand_mark(ui);
-                ui.label(desktop_style::semibold("屏跃", 17.0));
+                ui.label(desktop_style::semibold("屏跃", 15.5));
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 40.0),
+                    Vec2::new(ui.available_width(), 34.0),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         self.safety_controls(ui);
@@ -61,7 +58,7 @@ impl App {
         );
     }
 
-    /// The capsule always carries its short text; the full title and detail are its hover.
+    /// Status capsule centered in the title bar; full explanation lives in hover text.
     fn status_capsule(&mut self, ui: &mut egui::Ui, free: egui::Rect, window_width: f32) {
         let view = self.workspace_view();
         let ctx = ui.ctx().clone();
@@ -70,10 +67,10 @@ impl App {
             .observe((view.title, view.tone), now, tokens::CAPSULE_SECS);
         let progress = self.capsule_motion.tick(&ctx);
         let (fill, ink) = desktop_style::status_colors(ui.visuals().dark_mode, view.tone);
-        let font = egui::FontId::new(13.0, egui::FontFamily::Name("linko-semibold".into()));
+        let font = egui::FontId::new(12.5, egui::FontFamily::Name("linko-semibold".into()));
         let short = view.short.to_owned();
         let galley = ui.painter().layout_no_wrap(short, font, ink);
-        let width = galley.size().x + LABEL_PADDING;
+        let width = galley.size().x + LABEL_PADDING - 4.0;
         let half = width / 2.0;
         let lowest = free.left() + half;
         let center_x = (window_width / 2.0).clamp(lowest, (free.right() - half).max(lowest));
@@ -103,10 +100,10 @@ impl App {
         }
         let glyph = egui::Rect::from_center_size(
             egui::pos2(
-                rect.left() + tokens::SPACE_MD + tokens::ICON_SMALL / 2.0,
+                rect.left() + tokens::SPACE_MD - 2.0 + tokens::ICON_SMALL / 2.0,
                 rect.center().y,
             ),
-            Vec2::splat(tokens::ICON_SMALL),
+            Vec2::splat(14.0),
         );
         let spinning = view.is_waiting() && self.activity_tick_active();
         paint_capsule_glyph(
@@ -118,22 +115,78 @@ impl App {
             motion::spinner_head_for(ui.ctx(), now),
         );
         let text = egui::pos2(
-            glyph.right() + tokens::SPACE_SM,
+            glyph.right() + 6.0,
             rect.center().y - galley.size().y / 2.0,
         );
         painter.galley(text, galley, ink);
     }
 
-    /// Collapsible device list with inline capability cues, settings sub-nav and add entry.
+    /// Oink-inspired collapsible sidebar: device cards with inline controls, primary action,
+    /// contextual settings navigation, and a minimal bottom action bar.
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui, mix: f32) {
         let alpha = motion::sidebar_label_alpha(mix);
         let expanded = mix >= 0.5;
-        ui.spacing_mut().item_spacing.y = tokens::SPACE_XS;
-        ui.add_space(tokens::SPACE_MD);
+        let dark = ui.visuals().dark_mode;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add_space(6.0);
+
+        if expanded && self.page == Page::Settings {
+            self.sidebar_settings_nav(ui, alpha);
+        } else {
+            self.sidebar_device_list(ui, expanded, alpha, dark);
+        }
+
+        let align = if expanded {
+            egui::Align::LEFT
+        } else {
+            egui::Align::Center
+        };
+        ui.allocate_ui_with_layout(ui.available_size(), egui::Layout::bottom_up(align), |ui| {
+            ui.add_space(2.0);
+            if expanded {
+                ui.horizontal(|ui| {
+                    self.sidebar_footer_actions(ui, true);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let muted = tokens::faded(tokens::muted_color(dark), alpha);
+                        ui.label(
+                            RichText::new(DISPLAY_VERSION)
+                                .size(11.0)
+                                .color(muted),
+                        );
+                    });
+                });
+            } else {
+                self.sidebar_footer_actions(ui, false);
+            }
+            ui.add_space(4.0);
+            let line = tokens::line_color(dark);
+            let (sep, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter()
+                .line_segment([sep.left_center(), sep.right_center()], egui::Stroke::new(1.0, line));
+        });
+    }
+
+    fn sidebar_device_list(&mut self, ui: &mut egui::Ui, expanded: bool, alpha: f32, dark: bool) {
         let registered = self.config.fingerprint.is_some();
+        let muted = tokens::faded(tokens::muted_color(dark), alpha);
+        if expanded {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(desktop_style::semibold("本机", 11.5).color(muted));
+            });
+        }
         let local = desktop_ui::local_device_name();
         let local_selected = self.on_home() && (!self.workspace_peer_selected || !registered);
-        let row = device_row(ui, local, "本机", Tone::Accent, local_selected, alpha);
+        let (_, local_tone) = self.input_short();
+        let local_sub = if self.child.is_some() {
+            self.input_short().0
+        } else if self.worker_permissions.readiness() == worker_permissions::Readiness::Ready {
+            "就绪"
+        } else {
+            "这台电脑"
+        };
+        let row = device_row(ui, local, local_sub, local_tone, local_selected, alpha);
         self.record_layout_control("nav_layout", &row, ui.clip_rect());
         if row.clicked() {
             self.workspace_peer_selected = false;
@@ -148,16 +201,19 @@ impl App {
             self.open_context_menu(ContextMenuTarget::Local, at);
         }
         if expanded {
-            self.sidebar_local_capabilities(ui, alpha);
+            self.sidebar_local_chips(ui, alpha);
         }
+
+        ui.add_space(10.0);
+        if expanded {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(desktop_style::semibold("另一台电脑", 11.5).color(muted));
+            });
+        }
+
         if registered {
-            let (status, tone) = if self.pairing_pending() {
-                ("核验尚未完成", Tone::Warning)
-            } else if self.connected && self.child.is_some() {
-                ("已连接", Tone::Good)
-            } else {
-                ("未连接", Tone::Neutral)
-            };
+            let (status, tone) = self.peer_sidebar_status();
             let name = self.config.peer_name.clone();
             let selected = self.on_home() && self.workspace_peer_selected;
             let peer_row = device_row(ui, &name, status, tone, selected, alpha);
@@ -174,184 +230,288 @@ impl App {
                 self.open_context_menu(ContextMenuTarget::Peer, at);
             }
             if expanded {
-                self.sidebar_peer_capabilities(ui, alpha);
+                self.sidebar_peer_chips(ui, alpha);
             }
+        } else if expanded {
+            ui.add_space(2.0);
+            let card_bg = tokens::surface_color(dark);
+            let line = tokens::line_color(dark);
+            egui::Frame::NONE
+                .fill(card_bg)
+                .stroke(egui::Stroke::new(1.0, line))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("尚未配对其他电脑")
+                            .size(13.0)
+                            .color(tokens::faded(ui.visuals().text_color(), alpha)),
+                    );
+                    ui.label(
+                        RichText::new("同一局域网，输入 8 位配对码即可建立连接。")
+                            .size(11.5)
+                            .color(muted),
+                    );
+                });
         }
-        ui.add_space(tokens::SPACE_SM);
-        let add_label = if registered {
-            "重新核验"
-        } else {
-            "添加电脑"
-        };
-        let add = ui.add_enabled(self.idle_writable(), |ui: &mut egui::Ui| {
-            icon_button(ui, Icon::Plus, add_label, expanded)
-        });
-        if add.clicked() {
-            self.open_setup();
+
+        if expanded && self.on_home() {
+            ui.add_space(10.0);
+            self.sidebar_primary_action(ui, alpha, dark);
         }
-        for (page, icon, label, key) in [
-            (Page::Transfers, Icon::Folder, "共享", "nav_sharing"),
-            (Page::GestureLab, Icon::Gesture, "手势", "nav_gestures"),
-        ] {
-            let selected = view_key(self.page) == view_key(page);
-            let entry = icon_control(ui, icon, label, expanded, selected, false);
-            self.record_layout_control(key, &entry, ui.clip_rect());
-            if entry.clicked() {
-                self.navigate_to(page);
-                if page == Page::GestureLab {
-                    self.mouse_tab = MouseTab::Practice;
-                }
-            }
-        }
-        if expanded && self.page == Page::Settings {
-            self.sidebar_settings_sections(ui, alpha);
-        }
-        let align = if expanded {
-            egui::Align::LEFT
-        } else {
-            egui::Align::Center
-        };
-        ui.allocate_ui_with_layout(ui.available_size(), egui::Layout::bottom_up(align), |ui| {
-            if expanded {
-                let muted = tokens::faded(tokens::muted_color(ui.visuals().dark_mode), alpha);
-                let version = format!("{DISPLAY_VERSION} · 开发预览");
-                ui.label(RichText::new(version).small().color(muted));
-            }
-            ui.separator();
-            if expanded {
-                ui.horizontal(|ui| self.sidebar_entries(ui, true));
-            } else {
-                self.sidebar_entries(ui, false);
-            }
-        });
     }
 
-    fn sidebar_local_capabilities(&mut self, ui: &mut egui::Ui, alpha: f32) {
-        let (input_short, input_tone) = self.input_short();
-        let input_tip = format!("本机键鼠：{}（点击查看下一步）", self.input_label());
+    fn peer_sidebar_status(&self) -> (&'static str, Tone) {
+        if self.pairing_pending() {
+            ("等待确认", Tone::Warning)
+        } else if self.stopping.is_some() {
+            ("正在断开", Tone::Warning)
+        } else if self.connected && self.child.is_some() {
+            if self.input_state == Some(WorkerInputState::ControllingRemote) {
+                ("跨屏控制中", Tone::Accent)
+            } else {
+                ("已连接", Tone::Good)
+            }
+        } else if self.child.is_some() {
+            ("连接中", Tone::Accent)
+        } else {
+            ("未连接", Tone::Neutral)
+        }
+    }
+
+    fn sidebar_local_chips(&mut self, ui: &mut egui::Ui, alpha: f32) {
         let readiness = self.worker_permissions.readiness();
         let (perm_word, perm_tone) = match readiness {
-            worker_permissions::Readiness::Ready => ("就绪", Tone::Good),
-            worker_permissions::Readiness::Checking => ("检查中", Tone::Accent),
-            worker_permissions::Readiness::Unchecked => ("权限", Tone::Accent),
-            _ => ("需处理", Tone::Warning),
+            worker_permissions::Readiness::Ready => ("权限就绪", Tone::Good),
+            worker_permissions::Readiness::Checking => ("检查权限中", Tone::Accent),
+            worker_permissions::Readiness::Unchecked => ("检查权限", Tone::Accent),
+            _ => ("需授权", Tone::Warning),
         };
-        let perm_tip = format!("本机系统权限：{}（点击前往设置）", readiness.detail());
-        let view_action = self.workspace_view().action;
-        ui.horizontal(|ui| {
-            ui.add_space(tokens::SPACE_MD);
-            if capability_chip(ui, Icon::Keyboard, input_short, input_tone, alpha)
-                .on_hover_text(input_tip)
-                .clicked()
-            {
-                self.workspace_peer_selected = false;
-                self.navigate_to(Page::Displays);
-                if matches!(
-                    view_action,
-                    desktop_state::Action::CheckPermissions
-                        | desktop_state::Action::StartInput
-                        | desktop_state::Action::Recovery
-                ) {
-                    self.workspace_action(view_action);
-                }
+        let perm_tip = format!("本机系统权限：{}", readiness.detail());
+
+        let allowed = !self.routed_active && self.config.allow;
+        let (recv_word, recv_tone) = if allowed {
+            ("允许被控", Tone::Accent)
+        } else {
+            ("禁止被控", Tone::Neutral)
+        };
+        let can_toggle_receive = self.idle_writable()
+            && self.config.fingerprint.is_some()
+            && !self.pairing_pending()
+            && !self.routed_active;
+        let recv_tip = if can_toggle_receive {
+            if allowed {
+                "当前允许另一台控制本机（点击切换为禁止）"
+            } else {
+                "当前禁止另一台控制本机（点击切换为允许）"
             }
+        } else if self.config.fingerprint.is_none() {
+            "配对设备后可开启「允许被控」"
+        } else {
+            "会话进行中请停止后再调整接收控制"
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
             if capability_chip(ui, Icon::Shield, perm_word, perm_tone, alpha)
                 .on_hover_text(perm_tip)
                 .clicked()
             {
-                self.connection_details_open = false;
-                self.navigate_to(Page::Settings);
-                self.settings_section = SettingsSection::Permissions;
-            }
-        });
-    }
-
-    fn sidebar_peer_capabilities(&mut self, ui: &mut egui::Ui, alpha: f32) {
-        let (input_word, input_tone) = self.input_short();
-        let input_tip = format!("另一台协同：{}（点击查看操作）", self.input_label());
-        let allowed = !self.routed_active && self.config.allow;
-        let (recv_word, recv_tone) = if allowed {
-            ("可接收", Tone::Accent)
-        } else {
-            ("禁接收", Tone::Neutral)
-        };
-        let recv_tip = if allowed {
-            "本机接收控制：已允许（点击调整）"
-        } else {
-            "本机接收控制：默认关闭（点击调整）"
-        };
-        let view_action = self.workspace_view().action;
-        ui.horizontal(|ui| {
-            ui.add_space(tokens::SPACE_MD);
-            if capability_chip(ui, Icon::Keyboard, input_word, input_tone, alpha)
-                .on_hover_text(input_tip)
-                .clicked()
-            {
-                self.workspace_peer_selected = true;
-                self.navigate_to(Page::Displays);
-                if self.child.is_none()
-                    && matches!(
-                        view_action,
-                        desktop_state::Action::CheckPermissions
-                            | desktop_state::Action::StartInput
-                            | desktop_state::Action::Connect
-                            | desktop_state::Action::Recovery
-                    )
+                if readiness == worker_permissions::Readiness::Unchecked
+                    && self.native_start_available()
                 {
-                    self.workspace_action(view_action);
+                    self.workspace_action(desktop_state::Action::CheckPermissions);
                 } else {
-                    self.connection_details_open = true;
+                    self.connection_details_open = false;
+                    self.navigate_to(Page::Settings);
+                    self.settings_section = SettingsSection::Permissions;
                 }
             }
             if capability_chip(ui, Icon::Lock, recv_word, recv_tone, alpha)
                 .on_hover_text(recv_tip)
                 .clicked()
             {
-                self.workspace_peer_selected = true;
-                self.connection_details_open = false;
-                self.device_tab = DeviceTab::Permissions;
-                self.navigate_to(Page::Displays);
+                if can_toggle_receive {
+                    self.config.allow = !self.config.allow;
+                    self.native_confirmation = false;
+                    self.save();
+                } else if self.config.fingerprint.is_some() {
+                    self.workspace_peer_selected = true;
+                    self.connection_details_open = false;
+                    self.device_tab = DeviceTab::Permissions;
+                    self.navigate_to(Page::Displays);
+                }
             }
         });
     }
 
-    fn sidebar_settings_sections(&mut self, ui: &mut egui::Ui, alpha: f32) {
-        ui.add_space(tokens::SPACE_SM);
+    fn sidebar_peer_chips(&mut self, ui: &mut egui::Ui, alpha: f32) {
+        let edge_word = format!("在{}", edge_label(self.displayed_edge()));
+        let open = self.connection_details_open;
+        let details_tone = if open { Tone::Accent } else { Tone::Neutral };
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let _ = capability_chip(ui, Icon::Device, &edge_word, Tone::Neutral, alpha)
+                .on_hover_text("拖动右侧画布中的屏幕即可调整相对位置");
+            let details = capability_chip_with_id(
+                ui,
+                Some(workspace_ui::context_control_id("details")),
+                Icon::Info,
+                "设备详情",
+                details_tone,
+                alpha,
+            )
+            .on_hover_text(if open {
+                "收起设备详情面板"
+            } else {
+                "查看连接地址、身份指纹与高级选项"
+            });
+            self.record_layout_control("workspace_details", &details, ui.clip_rect());
+            if details.clicked() {
+                self.workspace_peer_selected = true;
+                self.navigate_to(Page::Displays);
+                self.connection_details_open = !open;
+            }
+        });
+    }
+
+    /// Single primary CTA in the expanded sidebar, plus a compact attention note if needed.
+    fn sidebar_primary_action(&mut self, ui: &mut egui::Ui, alpha: f32, dark: bool) {
+        let view = self.workspace_view();
+        if view.action != desktop_state::Action::None {
+            let allowed = self.action_allowed(view.action);
+            let width = ui.available_width();
+            let button = desktop_style::primary(view.action.label()).min_size(Vec2::new(width, 36.0));
+            let response = ui
+                .add_enabled(
+                    allowed && self.dialog.is_none() && self.wizard.is_none(),
+                    button,
+                )
+                .on_hover_text(view.detail);
+            self.record_layout_control("primary_action", &response, ui.clip_rect());
+            if response.clicked() {
+                self.workspace_action(view.action);
+            }
+        } else if self.child.is_some() {
+            let width = ui.available_width();
+            let stop = ui.add_sized(Vec2::new(width, 34.0), egui::Button::new("断开连接"));
+            if stop.clicked() {
+                self.stop();
+            }
+        }
+
+        if let Some(attention) = self.workspace_attention() {
+            ui.add_space(6.0);
+            let (fill, ink) = desktop_style::status_colors(dark, attention.tone);
+            egui::Frame::NONE
+                .fill(tokens::faded(fill, alpha))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        desktop_style::semibold(attention.title, 12.5)
+                            .color(tokens::faded(ink, alpha)),
+                    );
+                    ui.label(
+                        RichText::new(attention.detail)
+                            .size(11.5)
+                            .color(tokens::faded(tokens::muted_color(dark), alpha)),
+                    );
+                });
+        }
+    }
+
+    fn sidebar_settings_nav(&mut self, ui: &mut egui::Ui, alpha: f32) {
+        let back = icon_control(
+            ui,
+            Icon::Arrow(Direction::Left),
+            "返回设备",
+            true,
+            false,
+            false,
+        );
+        self.record_layout_control("nav_layout", &back, ui.clip_rect());
+        if back.clicked() {
+            self.navigate_to(Page::Displays);
+        }
+        ui.add_space(8.0);
         let muted = tokens::faded(tokens::muted_color(ui.visuals().dark_mode), alpha);
-        ui.label(RichText::new("设置分区").small().color(muted));
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(desktop_style::semibold("设置", 11.5).color(muted));
+        });
         for (section, icon, label) in [
             (SettingsSection::General, Icon::Sliders, "常规"),
-            (SettingsSection::Permissions, Icon::Shield, "系统权限"),
-            (SettingsSection::Advanced, Icon::Log, "诊断与资料"),
+            (SettingsSection::Permissions, Icon::Shield, "权限与安全"),
+            (SettingsSection::Advanced, Icon::Log, "诊断与高级"),
+            (SettingsSection::Experimental, Icon::Gesture, "实验功能"),
         ] {
             let selected = self.settings_section == section;
-            if icon_control(ui, icon, label, true, selected, false).clicked() {
+            if sidebar_nav_row(ui, icon, label, selected).clicked() {
                 self.settings_section = section;
             }
         }
     }
 
-    fn sidebar_entries(&mut self, ui: &mut egui::Ui, expanded: bool) {
-        let shortcuts = (Page::Shortcuts, Icon::Keyboard, "快捷键", "nav_shortcuts");
-        let settings = (Page::Settings, Icon::Sliders, "设置", "nav_settings");
-        // Expanded rows read left to right; the collapsed column is laid out from the bottom.
-        let entries = if expanded {
-            [shortcuts, settings]
+    /// Minimal Oink-style bottom bar: Add device, Sharing (files/clipboard), Settings.
+    fn sidebar_footer_actions(&mut self, ui: &mut egui::Ui, expanded: bool) {
+        let registered = self.config.fingerprint.is_some();
+        let add_tip = if registered {
+            "重新配对设备"
         } else {
-            [settings, shortcuts]
+            "添加电脑"
         };
-        for (page, icon, label, key) in entries {
-            let selected = match page {
-                Page::Shortcuts => matches!(self.page, Page::Shortcuts | Page::Home),
-                _ => self.page == page,
-            };
-            let response = icon_control(ui, icon, label, expanded, selected, false);
-            self.record_layout_control(key, &response, ui.clip_rect());
-            if response.clicked() {
-                self.navigate_to(page);
+        let add = ui.add_enabled(self.idle_writable(), |ui: &mut egui::Ui| {
+            icon_control(ui, Icon::Plus, add_tip, false, self.pairing_open, false)
+        });
+        if add.clicked() {
+            self.open_setup();
+        }
+
+        let sharing_selected = matches!(
+            self.page,
+            Page::Transfers | Page::Clipboard | Page::Audio
+        );
+        let sharing = icon_control(
+            ui,
+            Icon::Folder,
+            "共享（文件与剪贴板）",
+            false,
+            sharing_selected,
+            false,
+        );
+        self.record_layout_control("nav_sharing", &sharing, ui.clip_rect());
+        if sharing.clicked() {
+            if sharing_selected {
+                self.navigate_to(Page::Displays);
+            } else {
+                self.navigate_to(Page::Transfers);
+            }
+        }
+
+        let settings_selected = self.page == Page::Settings;
+        let settings = icon_control(
+            ui,
+            Icon::Sliders,
+            if settings_selected { "返回设备" } else { "设置" },
+            false,
+            settings_selected,
+            false,
+        );
+        self.record_layout_control("nav_settings", &settings, ui.clip_rect());
+        if settings.clicked() {
+            if settings_selected {
+                self.navigate_to(Page::Displays);
+            } else {
+                self.navigate_to(Page::Settings);
                 self.device_tab = DeviceTab::Device;
             }
         }
+        let _ = expanded;
     }
 
     /// Back arrow and title of a subpage. The arrow returns to `back`.
@@ -360,9 +520,10 @@ impl App {
             if icon_button(ui, Icon::Arrow(Direction::Left), "返回", true).clicked() {
                 self.navigate_to(back);
             }
+            ui.add_space(4.0);
             ui.heading(desktop_style::heading_text(title));
         });
-        ui.add_space(tokens::SPACE_LG);
+        ui.add_space(14.0);
     }
 }
 
@@ -392,6 +553,38 @@ pub(super) fn icon_button(
     show_label: bool,
 ) -> egui::Response {
     icon_control(ui, icon, label, show_label, false, true)
+}
+
+fn sidebar_nav_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if ui.is_rect_visible(rect) {
+        paint_control_surface(ui, &response, rect, selected, false);
+        let ink = if selected {
+            desktop_style::selection_colors(ui).1
+        } else {
+            ui.visuals().text_color()
+        };
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(15.0),
+        );
+        icon.paint(ui.painter(), icon_rect, ink);
+        let font = if selected {
+            egui::FontId::new(13.5, egui::FontFamily::Name("linko-semibold".into()))
+        } else {
+            egui::FontId::proportional(13.5)
+        };
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+        ui.painter().galley(
+            egui::pos2(icon_rect.right() + 9.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            ink,
+        );
+    }
+    response
 }
 
 fn icon_control(
@@ -456,14 +649,31 @@ fn capability_chip(
     tone: Tone,
     alpha: f32,
 ) -> egui::Response {
+    capability_chip_with_id(ui, None, icon, label, tone, alpha)
+}
+
+fn capability_chip_with_id(
+    ui: &mut egui::Ui,
+    fixed_id: Option<egui::Id>,
+    icon: Icon,
+    label: &str,
+    tone: Tone,
+    alpha: f32,
+) -> egui::Response {
     let (fill, ink) = desktop_style::status_colors(ui.visuals().dark_mode, tone);
     let ink = tokens::faded(ink, alpha);
     let fill = tokens::faded(fill, alpha);
     let font = egui::FontId::proportional(11.5);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
-    let width = galley.size().x + tokens::ICON_SMALL + 2.0 * tokens::SPACE_SM + 4.0;
+    let width = galley.size().x + 12.0 + 18.0;
     let height = 22.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
+    let (rect, response) = if let Some(id) = fixed_id {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+        let response = ui.interact(rect, id, egui::Sense::click());
+        (rect, response)
+    } else {
+        ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click())
+    };
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
@@ -474,11 +684,8 @@ fn capability_chip(
         );
         let bg = mix(fill, ui.visuals().widgets.hovered.weak_bg_fill, hover);
         ui.painter().rect_filled(rect, height / 2.0, bg);
-        let icon_center = egui::pos2(
-            rect.left() + tokens::SPACE_SM + tokens::ICON_SMALL * 0.4,
-            rect.center().y,
-        );
-        let icon_rect = egui::Rect::from_center_size(icon_center, Vec2::splat(13.0));
+        let icon_center = egui::pos2(rect.left() + 12.0, rect.center().y);
+        let icon_rect = egui::Rect::from_center_size(icon_center, Vec2::splat(12.0));
         icon.paint(ui.painter(), icon_rect, ink);
         let text = egui::pos2(
             icon_rect.right() + 4.0,
@@ -489,7 +696,8 @@ fn capability_chip(
     response
 }
 
-/// One sidebar device: icon with a status badge, then name and status once labels show.
+/// One Oink-style sidebar device card: crisp elevated surface when selected, OS/device icon
+/// with a cut-out status dot, device name and concise status.
 fn device_row(
     ui: &mut egui::Ui,
     name: &str,
@@ -505,37 +713,72 @@ fn device_row(
         egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{name} · {status}"))
     });
     if ui.is_rect_visible(rect) {
-        paint_control_surface(ui, &response, rect, selected, false);
         let dark = ui.visuals().dark_mode;
+        let hovered = response.hovered() && enabled;
+        let hover = motion::hover_mix(ui.ctx(), response.id.with("hover"), hovered);
+        let select = motion::select_mix(ui.ctx(), response.id.with("select"), selected);
+        let rest = egui::Color32::TRANSPARENT;
+        let selected_bg = tokens::surface_color(dark);
+        let hover_bg = tokens::soft_color(dark);
+        let fill = mix(mix(rest, hover_bg, hover), selected_bg, select);
+        let painter = ui.painter();
+        painter.rect_filled(rect, 11.0, fill);
+        if selected {
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                11.0,
+                egui::Stroke::new(1.0, tokens::line_color(dark)),
+                egui::StrokeKind::Inside,
+            );
+        } else if response.has_focus() {
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                11.0,
+                egui::Stroke::new(1.5, tokens::accent_color(dark)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         let ink = if selected {
-            desktop_style::selection_colors(ui).1
+            tokens::accent_color(dark)
         } else {
             ui.visuals().text_color()
         };
         let icon_center = egui::pos2(rect.left() + ROW_ICON_X, rect.center().y);
         let icon_rect = egui::Rect::from_center_size(icon_center, Vec2::splat(tokens::ICON_MEDIUM));
-        let painter = ui.painter();
         Icon::Device.paint(painter, icon_rect, ink);
-        // Badge with a cut-out ring in the panel color, so it stays legible over the icon.
-        let badge = icon_rect.right_bottom() + egui::vec2(-2.0, -3.0);
-        painter.circle_filled(badge, 4.5, ui.visuals().panel_fill);
+
+        let badge = icon_rect.right_bottom() + egui::vec2(-1.0, -2.0);
+        let cut = if selected {
+            selected_bg
+        } else {
+            tokens::sidebar_color(dark)
+        };
+        painter.circle_filled(badge, 4.5, cut);
         painter.circle_filled(badge, 3.0, desktop_style::status_colors(dark, tone).1);
+
         if label_alpha > 0.0 {
             let mut labels = painter.with_clip_rect(rect.intersect(ui.clip_rect()));
             labels.multiply_opacity(label_alpha);
-            let mut title: String = name.chars().take(16).collect();
-            if name.chars().nth(16).is_some() {
+            let mut title: String = name.chars().take(15).collect();
+            if name.chars().nth(15).is_some() {
                 title.push('…');
             }
-            let font = egui::FontId::new(14.0, egui::FontFamily::Name("linko-semibold".into()));
-            let title = labels.layout_no_wrap(title, font, ink);
+            let title_ink = ui.visuals().text_color();
+            let font = egui::FontId::new(13.5, egui::FontFamily::Name("linko-semibold".into()));
+            let title = labels.layout_no_wrap(title, font, title_ink);
             let muted = tokens::muted_color(dark);
-            let small = egui::FontId::proportional(12.0);
-            let status = labels.layout_no_wrap(status.to_owned(), small, muted);
-            let x = icon_rect.right() + tokens::SPACE_MD;
+            let small = egui::FontId::proportional(11.5);
+            let status_ink = if matches!(tone, Tone::Good | Tone::Warning | Tone::Danger | Tone::Accent) {
+                desktop_style::status_colors(dark, tone).1
+            } else {
+                muted
+            };
+            let status = labels.layout_no_wrap(status.to_owned(), small, status_ink);
+            let x = icon_rect.right() + 11.0;
             let title_top = rect.center().y - title.size().y;
-            labels.galley(egui::pos2(x, title_top), title, ink);
-            labels.galley(egui::pos2(x, rect.center().y + 1.0), status, muted);
+            labels.galley(egui::pos2(x, title_top), title, title_ink);
+            labels.galley(egui::pos2(x, rect.center().y + 2.0), status, status_ink);
         }
     }
     response.on_hover_text(format!("{name}\n{status}"))
@@ -572,21 +815,14 @@ fn paint_control_surface(
     let stroke = if response.has_focus() {
         egui::Stroke::new(1.5, accent)
     } else if framed {
-        egui::Stroke::new(1.0, mix(tokens::line_color(dark), accent, hover))
+        egui::Stroke::new(1.0, mix(tokens::line_color(dark), accent, hover * 0.6))
     } else {
         egui::Stroke::NONE
     };
     painter.rect_stroke(rect.shrink(0.5), radius, stroke, egui::StrokeKind::Inside);
-    if selected && !framed {
-        let marker = egui::Rect::from_min_size(
-            rect.min + egui::vec2(0.0, tokens::SPACE_SM),
-            egui::vec2(3.0, rect.height() - 2.0 * tokens::SPACE_SM),
-        );
-        painter.rect_filled(marker, 1.5, tokens::faded(accent, select));
-    }
 }
 
-/// Shape per tone, so color is never the only cue (spec 4.3). Waiting states spin only
+/// Shape per tone, so color is never the only cue. Waiting states spin only
 /// while an existing activity beat repaints the window.
 fn paint_capsule_glyph(
     painter: &egui::Painter,
@@ -662,8 +898,7 @@ mod tests {
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
         let original = app.config.clone();
-        assert!(!app.sidebar_open);
-        app.sidebar_open = true;
+        assert!(app.sidebar_open);
         let ctx = crate::tests::ui_context();
         app.theme(&ctx);
         let mut time = 0.0;
