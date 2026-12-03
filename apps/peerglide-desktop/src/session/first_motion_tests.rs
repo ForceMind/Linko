@@ -76,17 +76,9 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
             // A hosted desktop has one native capture owner. Run the two workers
             // in sequence and relay the source's exact first datagram to the target.
             let packet = if native {
-                exercise(
-                    &peers,
-                    source_dials,
-                    edge,
-                    native,
-                    None,
-                    end,
-                    source,
-                )
-                .await
-                .context("source session")?
+                exercise(&peers, source_dials, edge, native, None, end, source)
+                    .await
+                    .context("source session")?
             } else {
                 encode(&Motion {
                     lease: 1,
@@ -318,8 +310,10 @@ async fn exercise(
             if end == End::PacketLoss {
                 let error = result.expect_err("a silent connection loss must report a timeout");
                 ensure!(
-                    matches!(worker.close_reason(), Some(quinn::ConnectionError::TimedOut))
-                        && crate::reconnect::retryable(&error),
+                    matches!(
+                        worker.close_reason(),
+                        Some(quinn::ConnectionError::TimedOut)
+                    ) && crate::reconnect::retryable(&error),
                     "session did not preserve a retryable timeout: {error:#}"
                 );
             } else {
