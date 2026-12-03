@@ -2449,7 +2449,9 @@ mod tests {
             .context("experimental settings section absent")?;
         output.drop_without_applying_deltas();
         click(&mut app, &ctx, exp);
-        assert!(app.page == Page::Settings && app.settings_section == SettingsSection::Experimental);
+        assert!(
+            app.page == Page::Settings && app.settings_section == SettingsSection::Experimental
+        );
         for (page, label) in [
             (Page::GestureLab, "打开手势练习画布"),
             (Page::Settings, "返回"),
