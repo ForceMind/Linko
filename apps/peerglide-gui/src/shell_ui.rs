@@ -203,7 +203,7 @@ impl App {
         if expanded {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                ui.label(desktop_style::semibold("另一台电脑", 11.5).color(muted));
+                ui.label(desktop_style::semibold("已配对设备", 11.5).color(muted));
             });
         }
 

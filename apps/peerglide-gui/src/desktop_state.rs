@@ -481,7 +481,7 @@ mod tests {
             s.mode = Some(SessionMode::Native);
             let view = present(s);
             assert_eq!(view.action, Action::StartInput);
-            assert_eq!(view.title, "设备已记住，尚未连接");
+            assert_eq!(view.title, "设备已就绪，尚未连接");
             let mut s = snapshot();
             s.running = true;
             s.input = Some(input);
@@ -548,7 +548,7 @@ mod tests {
     fn connection_failure_is_visible_without_opening_technical_diagnostics() {
         let mut s = snapshot();
         s.failed = true;
-        assert_eq!(present(s).title, "上次连接没有完成");
+        assert_eq!(present(s).title, "上次连接未成功");
         let mut s = snapshot();
         s.failed = true;
         s.running = true;
@@ -591,7 +591,7 @@ mod tests {
             let mut s = snapshot();
             s.readiness = readiness;
             s.failed = true;
-            assert_eq!(present(s).title, "上次连接没有完成");
+            assert_eq!(present(s).title, "上次连接未成功");
             let mut s = snapshot();
             s.readiness = readiness;
             s.running = true;

@@ -2227,7 +2227,7 @@ mod tests {
             time += FRAME_SECS;
             let rested = timed_frame(&mut app, &ctx, time, vec![]);
             let shown = painted(&rested, HEADING);
-            let metadata = painted(&rested, "系统");
+            let metadata = painted(&rested, "登记");
             rested.drop_without_applying_deltas();
             assert_eq!(shown, open, "drawer end state");
             assert_eq!(metadata, open, "device metadata belongs inside the drawer");
@@ -2441,8 +2441,16 @@ mod tests {
 
         click_key(&mut app, "nav_settings")?;
         assert!(app.page == Page::Settings);
+        let output = frame(&mut app, &ctx, vec![]);
+        let exp = output
+            .shapes
+            .iter()
+            .find_map(|s| text_center(&s.shape, "实验功能"))
+            .context("experimental settings section absent")?;
+        output.drop_without_applying_deltas();
+        click(&mut app, &ctx, exp);
+        assert!(app.page == Page::Settings && app.settings_section == SettingsSection::Experimental);
         for (page, label) in [
-            (Page::Settings, "实验功能"),
             (Page::GestureLab, "打开手势练习画布"),
             (Page::Settings, "返回"),
             (Page::GestureRules, "管理规则与应用"),

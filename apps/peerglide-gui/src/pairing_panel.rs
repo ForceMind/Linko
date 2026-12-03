@@ -1636,7 +1636,11 @@ mod tests {
                         },
                         |root| app.desktop(root),
                     );
-                    let labels = ["准备这台电脑", "关闭", "先创建本机安全身份，协同仍关闭。"];
+                    let labels = [
+                        "准备这台电脑",
+                        "关闭",
+                        "首次配对需先为本机生成安全凭证，跨屏控制保持关闭。",
+                    ];
                     let controls: Vec<_> = labels
                         .into_iter()
                         .map(|label| {
