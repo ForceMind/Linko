@@ -4,7 +4,8 @@
 //! warps it or changes any cursor image or user setting. Callers run outside
 //! native input callbacks. A disconnect the OS rejected changed nothing and is
 //! not owed. A reconnect that fails stays owed, so every later local transition
-//! retries it; that failure is reported but never ends the session.
+//! retries it. At capture exit the last reconnect must succeed before the session
+//! can confirm that local control was restored.
 
 /// One native association request. `true` means the OS reported success.
 pub(crate) trait CursorBackend {
@@ -47,10 +48,15 @@ impl FreezeState {
 
     pub(crate) fn finish_capture(
         &mut self,
-        _gate: &super::CaptureGate,
+        gate: &super::CaptureGate,
         backend: &mut impl CursorBackend,
     ) {
-        self.release(backend);
+        if !self.release(backend) {
+            // This loop can no longer retry. Keep the debt for process-exit
+            // cleanup and propagate the failed restore through shutdown_poll.
+            eprintln!("Source cursor association is still unconfirmed at capture shutdown.");
+            gate.source_lost();
+        }
     }
 
     #[cfg(test)]
