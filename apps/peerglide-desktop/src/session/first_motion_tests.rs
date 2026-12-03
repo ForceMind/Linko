@@ -55,14 +55,29 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
     // restricted to GitHub-hosted desktops whose read-only precheck passes.
     let native = hosted_native_ready()?;
     let peers = Peers::new()?;
+    let mut dialer_status = crate::InputReporter::new(false);
+    let mut listener_status = crate::InputReporter::new(false);
     for close_active in [true, false] {
         for (source_dials, edge) in [(true, Edge::Right), (false, Edge::Left)] {
+            let (source, target) = if source_dials {
+                (&mut dialer_status, &mut listener_status)
+            } else {
+                (&mut listener_status, &mut dialer_status)
+            };
             // A hosted desktop has one native capture owner. Run the two workers
             // in sequence and relay the source's exact first datagram to the target.
             let packet = if native {
-                exercise(&peers, source_dials, edge, native, None, close_active)
-                    .await
-                    .context("source session")?
+                exercise(
+                    &peers,
+                    source_dials,
+                    edge,
+                    native,
+                    None,
+                    close_active,
+                    source,
+                )
+                .await
+                .context("source session")?
             } else {
                 encode(&Motion {
                     lease: 1,
@@ -71,10 +86,17 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
                     y: 0.75,
                 })?
             };
-            let incoming = Some(packet);
-            exercise(&peers, source_dials, edge, native, incoming, close_active)
-                .await
-                .context("target session")?;
+            exercise(
+                &peers,
+                source_dials,
+                edge,
+                native,
+                Some(packet),
+                close_active,
+                target,
+            )
+            .await
+            .context("target session")?;
         }
     }
     Ok(())
@@ -122,6 +144,7 @@ async fn exercise(
     native: bool,
     packet: Option<Vec<u8>>,
     close_active: bool,
+    reporter: &mut crate::InputReporter,
 ) -> Result<Vec<u8>> {
     let outbound = packet.is_none();
     let diagnostics = Arc::new(InputDiagnostics::default());
@@ -184,7 +207,6 @@ async fn exercise(
         let session = async {
             let (mut tx, mut rx) = control_stream(&worker, worker_dials).await?;
             let peer = crate::exchange_hello(&mut tx, &mut rx, capabilities.clone()).await?;
-            let mut reporter = crate::InputReporter::new(false);
             run_with_diagnostics(
                 worker,
                 tx,
@@ -197,7 +219,7 @@ async fn exercise(
                     peer,
                 },
                 stopped,
-                &mut reporter,
+                reporter,
                 SessionControls {
                     diagnostics: Some(&diagnostics),
                     source_capture,

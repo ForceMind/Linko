@@ -16,6 +16,8 @@ PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按�
 
 键鼠控制断开时，Mac 捕获线程在退出前最后一次请求系统重新关联光标。若系统继续拒绝，工作器报告“恢复未确认”，保留进程退出时的恢复重试。回归用例 `capture_exit_only_confirms_a_restored_source_cursor` 模拟系统先拒绝、最后一次成功或仍然失败两种结果。真机断开后光标能否实际移动、按住的键和鼠标按钮能否恢复，留待 #3/C06 双机验收。
 
+对方在键鼠租约有效时正常关闭 QUIC 连接，旧工作器会在收尾时向已关闭的连接写入 `Release`，把正常关闭报告为错误，阻断已启用的可信重连。Windows 和 macOS 的 [复现记录](https://github.com/ForceMind/Linko/actions/runs/47039374824) 均出现关闭码 0 和写入失败。修复先确认本机清理结果，再按会话错误及连接关闭原因处理。回归 `first_motion_after_grant_in_both_connection_roles` 复用同一对固定身份，在重连后分别取权。具备原生权限时，测试依次运行发送和接收会话，把合成触边后发出的首个数据报原样交给接收端，并回读系统光标位置。Windows ↔ macOS 物理跨屏仍属 #3/C06。
+
 在仓库根目录，使用已有 stable Rust（GUI 最低 1.95）和 Python 3：
 
 ```sh

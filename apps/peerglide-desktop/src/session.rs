@@ -1254,6 +1254,10 @@ pub(super) async fn run_with_diagnostics(
     // queued Release is not an acknowledgement of the peer's native effects.
     let mut notification = Ok(());
     for lease in [receiving, sending, acquiring].into_iter().flatten() {
+        if let Some(reason) = c.close_reason() {
+            notification = notification.and(connection_end(reason));
+            break;
+        }
         if let Err(error) = send(
             &mut tx,
             &Message::Release {
@@ -1264,7 +1268,13 @@ pub(super) async fn run_with_diagnostics(
         .await
         {
             if native && notification.is_ok() {
-                notification = Err(error);
+                // The peer can close between the check and the Release write.
+                notification = match error.downcast_ref::<quinn::WriteError>() {
+                    Some(quinn::WriteError::ConnectionLost(reason)) => {
+                        connection_end(reason.clone())
+                    }
+                    _ => Err(error),
+                };
             }
         }
     }
@@ -1288,16 +1298,9 @@ pub(super) async fn run_with_diagnostics(
     input_status.finish(clean);
     cleanup?;
     shutdown?;
-    // A failed remote notification must not turn an unavailable local
-    // snapshot into a generic network retry or bypass a fresh-layout check.
-    if result
-        .as_ref()
-        .is_err_and(|error| error.is::<DisplayLayoutEnd>())
-    {
-        return result;
-    }
-    notification?;
-    result
+    // A failed final notification cannot replace the original session error,
+    // including a malformed frame or a layout change that requires a fresh check.
+    result.and(notification)
 }
 
 fn captured_route(event: Captured) -> Option<CaptureRoute> {
