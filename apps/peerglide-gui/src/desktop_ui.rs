@@ -1282,7 +1282,9 @@ impl App {
                                     ready && self.child.is_none(),
                                     egui::Button::new("开启并诊断"),
                                 )
-                                .on_hover_text("统计 120 秒输入链路状态，便于排查问题，不记录按键内容")
+                                .on_hover_text(
+                                    "统计 120 秒输入链路状态，便于排查问题，不记录按键内容",
+                                )
                                 .clicked();
                         if start || diagnose {
                             let result = if diagnose {
@@ -1584,7 +1586,10 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(desktop_style::tokens::surface_color(dark))
-                    .stroke(egui::Stroke::new(1.0, desktop_style::tokens::line_color(dark)))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        desktop_style::tokens::line_color(dark),
+                    ))
                     .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .shadow(egui::epaint::Shadow {

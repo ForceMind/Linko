@@ -226,7 +226,11 @@ pub(super) fn present(s: Snapshot) -> View {
             } else {
                 "设备已就绪，尚未连接"
             },
-            if s.failed { "连接失败" } else { "未连接" },
+            if s.failed {
+                "连接失败"
+            } else {
+                "未连接"
+            },
             if s.native_supported && s.readiness != Readiness::Ready {
                 s.readiness.detail()
             } else if s.failed {

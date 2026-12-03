@@ -114,10 +114,7 @@ impl App {
             spinning,
             motion::spinner_head_for(ui.ctx(), now),
         );
-        let text = egui::pos2(
-            glyph.right() + 6.0,
-            rect.center().y - galley.size().y / 2.0,
-        );
+        let text = egui::pos2(glyph.right() + 6.0, rect.center().y - galley.size().y / 2.0);
         painter.galley(text, galley, ink);
     }
 
@@ -148,11 +145,7 @@ impl App {
                     self.sidebar_footer_actions(ui, true);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let muted = tokens::faded(tokens::muted_color(dark), alpha);
-                        ui.label(
-                            RichText::new(DISPLAY_VERSION)
-                                .size(11.0)
-                                .color(muted),
-                        );
+                        ui.label(RichText::new(DISPLAY_VERSION).size(11.0).color(muted));
                     });
                 });
             } else {
@@ -162,8 +155,10 @@ impl App {
             let line = tokens::line_color(dark);
             let (sep, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-            ui.painter()
-                .line_segment([sep.left_center(), sep.right_center()], egui::Stroke::new(1.0, line));
+            ui.painter().line_segment(
+                [sep.left_center(), sep.right_center()],
+                egui::Stroke::new(1.0, line),
+            );
         });
     }
 
@@ -384,7 +379,8 @@ impl App {
         if view.action != desktop_state::Action::None {
             let allowed = self.action_allowed(view.action);
             let width = ui.available_width();
-            let button = desktop_style::primary(view.action.label()).min_size(Vec2::new(width, 36.0));
+            let button =
+                desktop_style::primary(view.action.label()).min_size(Vec2::new(width, 36.0));
             let response = ui
                 .add_enabled(
                     allowed && self.dialog.is_none() && self.wizard.is_none(),
@@ -472,10 +468,7 @@ impl App {
             self.open_setup();
         }
 
-        let sharing_selected = matches!(
-            self.page,
-            Page::Transfers | Page::Clipboard | Page::Audio
-        );
+        let sharing_selected = matches!(self.page, Page::Transfers | Page::Clipboard | Page::Audio);
         let sharing = icon_control(
             ui,
             Icon::Folder,
@@ -497,7 +490,11 @@ impl App {
         let settings = icon_control(
             ui,
             Icon::Sliders,
-            if settings_selected { "返回设备" } else { "设置" },
+            if settings_selected {
+                "返回设备"
+            } else {
+                "设置"
+            },
             false,
             settings_selected,
             false,
@@ -579,7 +576,10 @@ fn sidebar_nav_row(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -
         };
         let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
         ui.painter().galley(
-            egui::pos2(icon_rect.right() + 9.0, rect.center().y - galley.size().y / 2.0),
+            egui::pos2(
+                icon_rect.right() + 9.0,
+                rect.center().y - galley.size().y / 2.0,
+            ),
             galley,
             ink,
         );
@@ -769,7 +769,10 @@ fn device_row(
             let title = labels.layout_no_wrap(title, font, title_ink);
             let muted = tokens::muted_color(dark);
             let small = egui::FontId::proportional(11.5);
-            let status_ink = if matches!(tone, Tone::Good | Tone::Warning | Tone::Danger | Tone::Accent) {
+            let status_ink = if matches!(
+                tone,
+                Tone::Good | Tone::Warning | Tone::Danger | Tone::Accent
+            ) {
                 desktop_style::status_colors(dark, tone).1
             } else {
                 muted

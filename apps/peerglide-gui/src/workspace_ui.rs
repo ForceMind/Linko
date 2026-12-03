@@ -110,13 +110,8 @@ impl App {
                                 .size(12.0)
                                 .color(muted),
                         );
-                        if toolbar_button(
-                            ui,
-                            "zoom-in",
-                            Icon::Plus,
-                            "放大视图",
-                            idle && zoom < 1.0,
-                        ) {
+                        if toolbar_button(ui, "zoom-in", Icon::Plus, "放大视图", idle && zoom < 1.0)
+                        {
                             self.workspace_zoom = (zoom + 0.2).min(1.0);
                         }
                         if toolbar_button(ui, "zoom-fit", Icon::Fit, "适配视图", idle) {
@@ -442,8 +437,14 @@ impl App {
         }
         if show_canvas_primary {
             let cta_rect = egui::Rect::from_min_max(
-                egui::pos2(canvas.left() + 16.0, (canvas.bottom() - 78.0).max(canvas.top() + 60.0)),
-                egui::pos2(canvas.right() - 16.0, (canvas.bottom() - 36.0).max(canvas.top() + 100.0)),
+                egui::pos2(
+                    canvas.left() + 16.0,
+                    (canvas.bottom() - 78.0).max(canvas.top() + 60.0),
+                ),
+                egui::pos2(
+                    canvas.right() - 16.0,
+                    (canvas.bottom() - 36.0).max(canvas.top() + 100.0),
+                ),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(cta_rect), |ui| {
                 ui.vertical_centered(|ui| self.context_primary(ui));
@@ -451,9 +452,9 @@ impl App {
         }
         let muted = tokens::muted_color(self.config.dark);
         let note = self.workspace_direction_note();
-        let galley = ui
-            .painter()
-            .layout_no_wrap(note.to_owned(), egui::FontId::proportional(12.0), muted);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(note.to_owned(), egui::FontId::proportional(12.0), muted);
         let pos = egui::pos2(
             canvas.center().x - galley.size().x / 2.0,
             canvas.bottom() - galley.size().y - 12.0,
@@ -2488,7 +2489,9 @@ mod tests {
                 .with_context(|| format!("sharing tab absent: {label}"))?;
             output.drop_without_applying_deltas();
             click(&mut app, &ctx, at);
-            assert!(app.page == page && app.child.is_none() && !app.config.native && !app.config.allow);
+            assert!(
+                app.page == page && app.child.is_none() && !app.config.native && !app.config.allow
+            );
         }
 
         app.native_confirmation = true;

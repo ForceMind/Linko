@@ -440,7 +440,9 @@ impl Panel {
         let width = ui.available_width().min(540.0);
         let room = ui.available_height();
         let top_gap = ((room - height - 110.0) * 0.35).clamp(6.0, 42.0);
-        let body_height = (height + 16.0).min((room - top_gap - 140.0).max(120.0)).max(1.0);
+        let body_height = (height + 16.0)
+            .min((room - top_gap - 140.0).max(120.0))
+            .max(1.0);
         let footer_width = if phase == Phase::Verified {
             300.0
         } else {
