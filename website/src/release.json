@@ -1,22 +1,22 @@
 {
-  "version": "2026.12.1-1440",
-  "sourceCommit": "91c17be3016ea0322f2e5d0eb374945124f6f111",
+  "version": "2026.12.3-1358",
+  "sourceCommit": "a482936cb557f005b62787a32777776d0b7884ea",
   "releaseStatus": "experimental",
   "requiresGitHubLogin": false,
   "downloads": [
     {
       "platform": "macos",
-      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.12.1-1440/Linko-2026.12.1-1440-darwin-arm64.dmg",
-      "sha256": "36ae0a5d4e43841386b53b0135c0ef735482cc1060c81c821278c2f1c091e488",
+      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.12.3-1358/Linko-2026.12.3-1358-darwin-arm64.dmg",
+      "sha256": "a2b47202a815b13feb0115cfe5c45462d65d5efbaea6e26d5528d6f44eacb73f",
       "checksumScope": "Installer file",
-      "bytes": 50064288
+      "bytes": 50009614
     },
     {
       "platform": "windows",
-      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.12.1-1440/Linko-2026.12.1-1440-windows-amd64-setup.exe",
-      "sha256": "164ff3aeb73048e2ce037ae989c20faaa767dc05b40b1efb3fbb23efd3a92dd5",
+      "url": "https://github.com/ForceMind/Linko/releases/download/v2026.12.3-1358/Linko-2026.12.3-1358-windows-amd64-setup.exe",
+      "sha256": "306f68881a613524513739cb82af493fdb9c7289be47168881de521467e46d9e",
       "checksumScope": "Installer file",
-      "bytes": 35611682
+      "bytes": 35615492
     }
   ]
 }
