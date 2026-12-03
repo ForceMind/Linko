@@ -12,14 +12,14 @@ const EDGES: [(&str, Direction); 4] = [
     ("bottom", Direction::Down),
 ];
 /// Side of the square toolbar buttons and height of the direction buttons, in points.
-const CANVAS_BUTTON_SIDE: f32 = 32.0;
+const CANVAS_BUTTON_SIDE: f32 = 28.0;
 /// Opacity of the screens while the layout cannot be edited.
 const LOCKED_OPACITY: f32 = 0.68;
 /// Radius of a screen status badge at full size, in points.
 const BADGE_RADIUS: f32 = 10.0;
 /// Height of the canvas chips and their distance from the canvas corner, in points.
 const CHIP_HEIGHT: f32 = 24.0;
-const CHIP_INSET: f32 = 10.0;
+const CHIP_INSET: f32 = 14.0;
 /// Design width that two side-by-side screens are scaled into. A drop only commits outside
 /// the local screen plus 10 points (`dropped_edge`), so the screens must leave a real drop
 /// zone beside it: at 530 a 920 point window kept about 33 points, now about 79.
@@ -32,10 +32,8 @@ const REBOUND_MIN_PX: f32 = 0.5;
 const SNAP_RADIUS: f32 = 28.0;
 /// Segments of the filled half of the pending badge.
 const HALF_DISC_STEPS: usize = 12;
-/// Shown under the direction buttons while the layout is locked without a session.
+/// Shown while the layout is locked.
 const LOCKED_NOTE: &str = "当前位置已锁定，暂不能调整方向。";
-/// Hover text of the sketch chip; the canvas is never measured display geometry.
-const SKETCH_HINT: &str = "仅表示两台主屏的相对方向，不代表真实尺寸。";
 /// Height of a context column status row and width of its label, in points.
 const CONTEXT_ROW_HEIGHT: f32 = 28.0;
 const CONTEXT_LABEL_W: f32 = 60.0;
@@ -43,73 +41,94 @@ const CONTEXT_LABEL_W: f32 = 60.0;
 const STOP_WORD: &str = "断开";
 
 impl App {
-    /// Home view: the screen canvas with a compact action bar. The device list lives
-    /// in the sidebar, so the former device and layout pages share this one view; the
-    /// layout tab that pairing and setup still select opens this same canvas.
-    pub(super) fn device_workspace(&mut self, ui: &mut egui::Ui) {
+    /// Home view: pure full-height screen canvas with a floating Oink-style pill toolbar.
+    /// Device list, quick toggles and primary action live in the left sidebar.
+    pub(super) fn device_workspace(&mut self, ui: &mut egui::Ui, show_canvas_primary: bool) {
         if self.device_tab == DeviceTab::Permissions {
             let back = Icon::Arrow(Direction::Left);
-            if shell_ui::icon_button(ui, back, "返回首页", true).clicked() {
+            if shell_ui::icon_button(ui, back, "返回画布", true).clicked() {
                 self.device_tab = DeviceTab::Device;
             }
             ui.add_space(12.0);
             card(ui).show(ui, |ui| self.device_permissions(ui));
             return;
         }
-        ui.horizontal_wrapped(|ui| self.workspace_zoom_controls(ui));
-        self.workspace_canvas(ui);
-        ui.horizontal_wrapped(|ui| {
-            self.workspace_direction_controls(ui);
-            ui.small(self.workspace_direction_note());
-        });
         self.layout_hint_row(ui);
-        self.workspace_device_detail(ui);
+        self.workspace_canvas(ui, show_canvas_primary);
+        self.details_drawer(ui);
     }
 
-    /// Icon-only zoom and layout history buttons; each keeps its name for assistive use.
-    fn workspace_zoom_controls(&mut self, ui: &mut egui::Ui) {
-        let idle = self.screen_drag.is_none();
-        let zoom = self.workspace_zoom;
-        if toolbar_button(ui, "zoom-out", Icon::Minus, "缩小视图", idle && zoom > 0.6) {
-            self.workspace_zoom = (zoom - 0.2).max(0.6);
-        }
-        ui.label(format!("{:.0}%", self.workspace_zoom * 100.0));
-        if toolbar_button(ui, "zoom-in", Icon::Plus, "放大视图", idle && zoom < 1.0) {
-            self.workspace_zoom = (zoom + 0.2).min(1.0);
-        }
-        if toolbar_button(ui, "zoom-fit", Icon::Fit, "适配视图", idle) {
-            self.workspace_zoom = 1.0;
-        }
-        if self.config.fingerprint.is_some() {
-            ui.separator();
-            let editable = self.layout_editable() && idle;
-            if toolbar_button(
-                ui,
-                "layout-undo",
-                Icon::Arrow(Direction::Left),
-                "撤销布局 (Ctrl+Z)",
-                editable && !self.layout_undo.is_empty(),
-            ) {
-                self.undo_edge();
-            }
-            if toolbar_button(
-                ui,
-                "layout-redo",
-                Icon::Arrow(Direction::Right),
-                "重做布局 (Ctrl+Y)",
-                editable && !self.layout_redo.is_empty(),
-            ) {
-                self.redo_edge();
-            }
-        }
+    /// Compact floating toolbar centered at the top of the canvas.
+    fn floating_canvas_toolbar(&mut self, ui: &mut egui::Ui, canvas: egui::Rect) {
+        let bar_rect = egui::Rect::from_min_max(
+            egui::pos2(canvas.left() + 12.0, canvas.top() + 12.0),
+            egui::pos2(canvas.right() - 12.0, canvas.top() + 54.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+            ui.vertical_centered(|ui| {
+                desktop_style::floating_bar(ui).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.horizontal(|ui| {
+                        self.workspace_direction_controls(ui);
+                        let idle = self.screen_drag.is_none();
+                        if self.config.fingerprint.is_some() {
+                            toolbar_divider(ui);
+                            let editable = self.layout_editable() && idle;
+                            if toolbar_button(
+                                ui,
+                                "layout-undo",
+                                Icon::Arrow(Direction::Left),
+                                "撤销布局 (Ctrl+Z)",
+                                editable && !self.layout_undo.is_empty(),
+                            ) {
+                                self.undo_edge();
+                            }
+                            if toolbar_button(
+                                ui,
+                                "layout-redo",
+                                Icon::Arrow(Direction::Right),
+                                "重做布局 (Ctrl+Y)",
+                                editable && !self.layout_redo.is_empty(),
+                            ) {
+                                self.redo_edge();
+                            }
+                        }
+                        toolbar_divider(ui);
+                        let zoom = self.workspace_zoom;
+                        if toolbar_button(
+                            ui,
+                            "zoom-out",
+                            Icon::Minus,
+                            "缩小视图",
+                            idle && zoom > 0.6,
+                        ) {
+                            self.workspace_zoom = (zoom - 0.2).max(0.6);
+                        }
+                        let muted = tokens::muted_color(ui.visuals().dark_mode);
+                        ui.label(
+                            RichText::new(format!("{:.0}%", self.workspace_zoom * 100.0))
+                                .size(12.0)
+                                .color(muted),
+                        );
+                        if toolbar_button(ui, "zoom-in", Icon::Plus, "放大视图", idle && zoom < 1.0)
+                        {
+                            self.workspace_zoom = (zoom + 0.2).min(1.0);
+                        }
+                        if toolbar_button(ui, "zoom-fit", Icon::Fit, "适配视图", idle) {
+                            self.workspace_zoom = 1.0;
+                        }
+                    });
+                });
+            });
+        });
     }
 
-    /// Four arrow buttons with their short direction word. They go through `try_set_edge`
-    /// exactly like a drop, and are disabled whenever the layout is locked or being dragged.
+    /// Four arrow buttons with their short direction word inside the floating toolbar.
     fn workspace_direction_controls(&mut self, ui: &mut egui::Ui) {
         let editable = self.layout_editable() && self.screen_drag.is_none();
         ui.add_enabled_ui(editable, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 for (side, direction) in EDGES {
                     let word = edge_label(side);
                     let name = format!("另一台在本机{word}");
@@ -124,15 +143,16 @@ impl App {
         });
     }
 
-    /// One line under the direction buttons. The locked sentence keeps the former layout
-    /// page's explanation visible, not only in a hover.
+    /// Quiet single-line caption centered along the bottom edge of the canvas.
     fn workspace_direction_note(&self) -> &'static str {
         if self.child.is_some() {
-            "连接中可在本机控制时调整方向；新布局等待工作进程确认。"
+            "拖动屏幕或点击上方方向按钮可实时调整位置"
         } else if self.config.fingerprint.is_some() && !self.layout_editable() {
             LOCKED_NOTE
+        } else if self.config.fingerprint.is_some() {
+            "拖动屏幕或使用方向键调整两台电脑的相对位置"
         } else {
-            "两台主屏的相对方向；另一端需设置相反方向。"
+            "添加另一台电脑后，可在此拖动摆放屏幕相对位置"
         }
     }
 
@@ -191,21 +211,22 @@ impl App {
         (badge, label)
     }
 
-    fn workspace_canvas(&mut self, ui: &mut egui::Ui) {
+    fn workspace_canvas(&mut self, ui: &mut egui::Ui, show_canvas_primary: bool) {
         let registered = self.config.fingerprint.is_some();
-        // The remaining viewport already accounts for any recovery banner above the canvas.
-        let footer_height = if self.workspace_attention().is_some() {
-            176.0
-        } else {
-            124.0
-        };
         let visible_height = ui.clip_rect().bottom() - ui.cursor().min.y;
-        let height = (visible_height - footer_height).clamp(180.0, 600.0);
+        let height = visible_height.clamp(220.0, 900.0);
         let (canvas, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), height),
             egui::Sense::hover(),
         );
-        let area = canvas.shrink(20.0);
+        let bottom_pad = if show_canvas_primary { 88.0 } else { 42.0 };
+        let area = egui::Rect::from_min_max(
+            egui::pos2(canvas.left() + 20.0, canvas.top() + 60.0),
+            egui::pos2(
+                canvas.right() - 20.0,
+                (canvas.bottom() - bottom_pad).max(canvas.top() + 140.0),
+            ),
+        );
         let zoom = self.workspace_zoom;
         let (local, peer) = workspace_rects(area, self.displayed_edge(), registered, zoom);
         let (focused, down, events) =
@@ -293,13 +314,13 @@ impl App {
                 let ink = desktop_style::status_colors(self.config.dark, Tone::Good).1;
                 egui::Stroke::new(2.5, ink)
             } else {
-                ui.visuals().widgets.noninteractive.bg_stroke
+                egui::Stroke::new(1.5, tokens::line_color(self.config.dark))
             };
             devices.line_segment([shown_local.center(), shown_peer.center()], stroke);
             if snapped.is_some() {
                 devices.rect_stroke(
                     shown_peer.expand(2.0),
-                    8.0,
+                    10.0,
                     stroke,
                     egui::StrokeKind::Outside,
                 );
@@ -379,8 +400,10 @@ impl App {
                 peer.center() - egui::vec2(0.0, peer.height() * 0.13),
                 Vec2::new(peer.width() * 0.92, peer.width() * 0.54),
             );
-            let ink = tokens::accent_color(self.config.dark).gamma_multiply(0.58);
-            let stroke = egui::Stroke::new(1.5, ink);
+            let accent = tokens::accent_color(self.config.dark);
+            let fill = tokens::faded(tokens::surface_color(self.config.dark), 0.72);
+            devices.rect_filled(add, 10.0, fill);
+            let stroke = egui::Stroke::new(1.5, accent.gamma_multiply(0.55));
             let outline = [
                 add.left_top(),
                 add.right_top(),
@@ -405,61 +428,38 @@ impl App {
             });
         }
         ctx.data_mut(|data| data.insert_temp(motion_id, state));
-        let corner = Vec2::splat(CHIP_INSET);
-        let sketch = canvas.left_top() + corner;
-        canvas_chip(
-            ui,
-            sketch,
-            egui::Align2::LEFT_TOP,
-            None,
-            "示意",
-            SKETCH_HINT,
-        );
+
+        self.floating_canvas_toolbar(ui, canvas);
         if locked {
             let at = canvas.right_top() + egui::vec2(-CHIP_INSET, CHIP_INSET);
             let lock = Some(Icon::Lock);
             canvas_chip(ui, at, egui::Align2::RIGHT_TOP, lock, "已锁定", LOCKED_NOTE);
         }
-    }
-
-    /// Keep the main action and details entry in view without reserving columns below the canvas.
-    fn workspace_device_detail(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            self.context_primary(ui);
-            let open = self.connection_details_open;
-            let label = if open {
-                "收起连接详情"
-            } else {
-                "连接与身份详情"
-            };
-            let response = canvas_button(
-                ui,
-                context_control_id("details"),
-                Icon::Info,
-                label,
-                Some("设备详情"),
-                open,
+        if show_canvas_primary {
+            let cta_rect = egui::Rect::from_min_max(
+                egui::pos2(
+                    canvas.left() + 16.0,
+                    (canvas.bottom() - 78.0).max(canvas.top() + 60.0),
+                ),
+                egui::pos2(
+                    canvas.right() - 16.0,
+                    (canvas.bottom() - 36.0).max(canvas.top() + 100.0),
+                ),
             );
-            self.record_layout_control("workspace_details", &response, ui.clip_rect());
-            if response.clicked() {
-                self.connection_details_open = !open;
-            }
-            if ui.button("文件与剪贴板").clicked() {
-                self.connection_details_open = false;
-                self.navigate_to(Page::Transfers);
-            }
-        });
-        if let Some(view) = self.workspace_attention() {
-            ui.label(desktop_style::status_text(
-                view.title,
-                self.config.dark,
-                view.tone,
-            ));
-            ui.label(view.detail);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cta_rect), |ui| {
+                ui.vertical_centered(|ui| self.context_primary(ui));
+            });
         }
-        self.details_drawer(ui);
+        let muted = tokens::muted_color(self.config.dark);
+        let note = self.workspace_direction_note();
+        let galley =
+            ui.painter()
+                .layout_no_wrap(note.to_owned(), egui::FontId::proportional(12.0), muted);
+        let pos = egui::pos2(
+            canvas.center().x - galley.size().x / 2.0,
+            canvas.bottom() - galley.size().y - 12.0,
+        );
+        ui.painter().galley(pos, galley, muted);
     }
 
     /// Connection, input, receive control and local permission rows.
@@ -584,8 +584,8 @@ impl App {
         }
     }
 
-    /// Reserve room beside the canvas for states whose explanation needs to stay visible.
-    fn workspace_attention(&self) -> Option<desktop_state::View> {
+    /// States whose explanation needs to stay visible in the sidebar.
+    pub(super) fn workspace_attention(&self) -> Option<desktop_state::View> {
         let view = self.workspace_view();
         let needs_attention = matches!(view.tone, Tone::Warning | Tone::Danger)
             || view.action == desktop_state::Action::None
@@ -595,19 +595,10 @@ impl App {
         needs_attention.then_some(view)
     }
 
-    /// The primary action remains guarded by the current workspace and session state.
+    /// Fallback primary action when the sidebar is collapsed.
     fn context_primary(&mut self, ui: &mut egui::Ui) {
         let view = self.workspace_view();
-        let allowed = match view.action {
-            desktop_state::Action::AddDevice | desktop_state::Action::Connect => {
-                self.idle_writable()
-            }
-            desktop_state::Action::CheckPermissions | desktop_state::Action::StartInput => {
-                self.native_start_available()
-            }
-            desktop_state::Action::Recovery => true,
-            desktop_state::Action::None => false,
-        };
+        let allowed = self.action_allowed(view.action);
         if view.action != desktop_state::Action::None {
             let response = ui
                 .add_enabled(
@@ -1050,7 +1041,7 @@ fn value_glyph(painter: &egui::Painter, rect: egui::Rect, ink: egui::Color32, to
 }
 
 /// Fixed id of a context column control or row, for tests, assistive tools and motion.
-fn context_control_id(key: &str) -> egui::Id {
+pub(super) fn context_control_id(key: &str) -> egui::Id {
     egui::Id::unique(("linko-context", key))
 }
 
@@ -1322,6 +1313,15 @@ fn released_center(
     Some(center)
 }
 
+fn toolbar_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 16.0), egui::Sense::hover());
+    let color = tokens::line_color(ui.visuals().dark_mode);
+    ui.painter().line_segment(
+        [rect.center_top(), rect.center_bottom()],
+        egui::Stroke::new(1.0, color),
+    );
+}
+
 /// Icon-only toolbar button with a fixed id. Returns true when clicked.
 fn toolbar_button(
     ui: &mut egui::Ui,
@@ -1335,8 +1335,7 @@ fn toolbar_button(
     shown.inner.clicked()
 }
 
-/// Framed canvas button: an icon, optionally a short word, and `name` as its accessible
-/// name and hover text. Hover and selection fade with M1 and M2; focus shows a 2px ring.
+/// Sleek canvas toolbar button: transparent at rest inside floating pill, soft hover & pill selection.
 fn canvas_button(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -1354,11 +1353,15 @@ fn canvas_button(
         ui.visuals().text_color()
     };
     let galley = text.map(|text| {
-        let font = egui::FontId::proportional(13.0);
+        let font = if selected {
+            egui::FontId::new(12.5, egui::FontFamily::Name("linko-semibold".into()))
+        } else {
+            egui::FontId::proportional(12.5)
+        };
         ui.painter().layout_no_wrap(text.to_owned(), font, ink)
     });
     let width = match &galley {
-        Some(galley) => galley.size().x + tokens::ICON_SMALL + 3.0 * tokens::SPACE_SM,
+        Some(galley) => galley.size().x + 14.0 + 18.0,
         None => CANVAS_BUTTON_SIDE,
     };
     let size = Vec2::new(width, CANVAS_BUTTON_SIDE);
@@ -1367,10 +1370,10 @@ fn canvas_button(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     if ui.is_rect_visible(rect) {
         paint_canvas_button(ui, &response, selected);
-        let icon_size = Vec2::splat(tokens::ICON_SMALL);
+        let icon_size = Vec2::splat(14.0);
         let icon_rect = if galley.is_some() {
-            let left = rect.left() + tokens::SPACE_SM;
-            let top = rect.center().y - tokens::ICON_SMALL / 2.0;
+            let left = rect.left() + 7.0;
+            let top = rect.center().y - 7.0;
             egui::Rect::from_min_size(egui::pos2(left, top), icon_size)
         } else {
             egui::Rect::from_center_size(rect.center(), icon_size)
@@ -1378,7 +1381,7 @@ fn canvas_button(
         icon.paint(ui.painter(), icon_rect, ink);
         if let Some(galley) = galley {
             let text_at = egui::pos2(
-                icon_rect.right() + tokens::SPACE_SM,
+                icon_rect.right() + 5.0,
                 rect.center().y - galley.size().y / 2.0,
             );
             ui.painter().galley(text_at, galley, ink);
@@ -1394,23 +1397,22 @@ fn paint_canvas_button(ui: &egui::Ui, response: &egui::Response, selected: bool)
     let hover = motion::hover_mix(ctx, response.id.with("hover"), hovered);
     let select = motion::select_mix(ctx, response.id.with("select"), selected);
     let widgets = &ui.visuals().widgets;
-    let radius = f32::from(tokens::RADIUS_CONTROL);
+    let radius = f32::from(tokens::RADIUS_CHIP);
     let rect = response.rect;
     let painter = ui.painter();
-    painter.rect_filled(rect, radius, widgets.inactive.weak_bg_fill);
     let hovered_fill = tokens::faded(widgets.hovered.weak_bg_fill, hover);
     painter.rect_filled(rect, radius, hovered_fill);
     let selected_fill = tokens::faded(desktop_style::selection_colors(ui).0, select);
     painter.rect_filled(rect, radius, selected_fill);
-    let accent = tokens::accent_color(dark);
-    let stroke = if response.has_focus() {
-        egui::Stroke::new(2.0, accent)
-    } else if selected {
-        egui::Stroke::new(1.0, tokens::faded(accent, select))
-    } else {
-        egui::Stroke::new(1.0, tokens::line_color(dark))
-    };
-    painter.rect_stroke(rect.shrink(0.5), radius, stroke, egui::StrokeKind::Inside);
+    if response.has_focus() {
+        let accent = tokens::accent_color(dark);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            egui::Stroke::new(1.8, accent),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// Paint one illustrated screen and its name. `ring` is the M2 selection amount and
@@ -1647,7 +1649,6 @@ mod tests {
                 Vec2::new(1180.0, 820.0),
                 Vec2::new(1280.0, 800.0),
             ] {
-                // Read the details control by ID inside the pass.
                 let mut details = None;
                 let output = ctx.run_ui(
                     egui::RawInput {
@@ -1659,30 +1660,15 @@ mod tests {
                         details = root.ctx().read_response(context_control_id("details"));
                     },
                 );
-                let controls: Vec<_> = [
-                    "设备详情",
-                    "文件与剪贴板",
-                    "两台主屏的相对方向；另一端需设置相反方向。",
-                ]
-                .into_iter()
-                .map(|label| {
-                    let bounds = output
-                        .shapes
-                        .iter()
-                        .find_map(|s| text_rect(&s.shape, label).map(|r| (s.clip_rect, r)));
-                    (label, bounds)
-                })
-                .collect();
-                // The topmost occurrence of the short status is the title bar capsule.
                 let capsule = output
                     .shapes
                     .iter()
                     .filter_map(|s| text_rect(&s.shape, short))
                     .min_by(|a, b| a.min.y.total_cmp(&b.min.y));
-                let stop = output
+                let recover = output
                     .shapes
                     .iter()
-                    .find_map(|s| text_rect(&s.shape, "停止协同"));
+                    .find_map(|s| text_rect(&s.shape, "恢复本机"));
                 let toolbar = output
                     .shapes
                     .iter()
@@ -1704,43 +1690,32 @@ mod tests {
                 }
                 output.drop_without_applying_deltas();
                 let capsule = capsule.context("title bar status capsule absent")?;
-                let stop = stop.context("stop control absent")?;
-                let toolbar = toolbar.context("canvas toolbar absent")?;
+                let recover = recover.context("recovery control absent")?;
+                let toolbar = toolbar.context("floating canvas toolbar absent")?;
                 assert!(
-                    capsule.min.x >= 0.0 && capsule.max.x < stop.min.x,
+                    capsule.min.x >= 0.0 && capsule.max.x < recover.min.x,
                     "status capsule collides with the safety controls at {size:?}"
                 );
                 assert!(
-                    capsule.max.y <= 52.0,
+                    capsule.max.y <= 46.0,
                     "status capsule left the bounded title bar row at {size:?}"
                 );
                 assert!(
-                    (52.0..=120.0).contains(&toolbar.min.y),
-                    "workspace canvas was pushed below the shared title bar"
+                    (46.0..=120.0).contains(&toolbar.min.y),
+                    "floating canvas toolbar was pushed out of the top canvas band"
                 );
-                for (label, bounds) in controls {
-                    let (clip, rect) = bounds
-                        .with_context(|| format!("{label} absent at {size:?}, paired={paired}"))?;
-                    assert!(clip.contains_rect(rect), "{label} clipped at {size:?}");
+                if paired {
+                    let details = details.context("details chip absent when paired")?;
+                    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                     assert!(
-                        egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(rect),
-                        "{label} left the first viewport at {size:?}"
+                        details.interact_rect == details.rect,
+                        "details chip clipped at {size:?}"
+                    );
+                    assert!(
+                        viewport.contains_rect(details.rect),
+                        "details chip left the first viewport at {size:?}"
                     );
                 }
-                let details = details.context("details switch absent")?;
-                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                assert!(
-                    details.interact_rect == details.rect,
-                    "details switch clipped at {size:?}"
-                );
-                assert!(
-                    viewport.contains_rect(details.rect),
-                    "details switch left the first viewport at {size:?}"
-                );
-                assert!(
-                    details.rect.center().y - toolbar.center().y >= size.y * 0.65,
-                    "the canvas and its direction controls should dominate the first viewport"
-                );
                 assert!(app.child.is_none() && !app.config.native && !app.config.allow);
             }
         }
@@ -1895,14 +1870,14 @@ mod tests {
         let output = timed_frame(app, ctx, time, events);
         output.drop_without_applying_deltas();
     }
-    /// Center of the first painted `label`; at 920 points the sidebar hides names, so the
-    /// first occurrence is the canvas screen.
+    /// Center of the canvas screen `label`, skipping sidebar occurrences on the left.
     fn label_at(app: &mut App, ctx: &egui::Context, time: f64, label: &str) -> Result<egui::Pos2> {
         let output = timed_frame(app, ctx, time, vec![]);
         let at = output
             .shapes
             .iter()
-            .find_map(|paint| text_center(&paint.shape, label));
+            .filter_map(|paint| text_center(&paint.shape, label))
+            .find(|pos| pos.x >= desktop_style::tokens::SIDEBAR_EXPANDED_W);
         output.drop_without_applying_deltas();
         at.context("canvas screen label absent")
     }
@@ -2201,6 +2176,7 @@ mod tests {
         const HEADING: &str = "连接与身份详情";
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
+        app.config.fingerprint = Some("drawer-presentation-only".into());
         let original = app.config.clone();
         let ctx = crate::tests::ui_context();
         app.theme(&ctx);
@@ -2251,7 +2227,7 @@ mod tests {
             time += FRAME_SECS;
             let rested = timed_frame(&mut app, &ctx, time, vec![]);
             let shown = painted(&rested, HEADING);
-            let metadata = painted(&rested, "系统");
+            let metadata = painted(&rested, "登记");
             rested.drop_without_applying_deltas();
             assert_eq!(shown, open, "drawer end state");
             assert_eq!(metadata, open, "device metadata belongs inside the drawer");
@@ -2415,8 +2391,6 @@ mod tests {
             "nav_sidebar",
             "nav_layout",
             "nav_sharing",
-            "nav_gestures",
-            "nav_shortcuts",
             "nav_settings",
             "add_device",
             "primary_action",
@@ -2449,52 +2423,58 @@ mod tests {
         let mut app = App::load(fixture.path.clone());
         let ctx = crate::tests::ui_context();
         app.theme(&ctx);
-        // Exercise the labelled, expanded rail; compact controls retain these accessible names.
         app.sidebar_open = true;
-        // Sidebar entries, subpage back arrows and in-page links, in the order a person
-        // could click them; together they reach every page of the shell.
+        // Click Settings in the footer via layout geometry, then exercise every subpage.
+        app.layout_report = Some(fixture.path.join("nav-check.json"));
+        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.path.join("nav-check.json"))?)?;
+        let click_key = |app: &mut App, key: &str| -> Result<()> {
+            let rect = report["controls"][key]
+                .as_array()
+                .with_context(|| format!("missing control {key}"))?;
+            let x = rect[0].as_f64().unwrap() as f32 + rect[2].as_f64().unwrap() as f32 * 0.5;
+            let y = rect[1].as_f64().unwrap() as f32 + rect[3].as_f64().unwrap() as f32 * 0.5;
+            click(app, &ctx, egui::pos2(x, y));
+            Ok(())
+        };
+
+        click_key(&mut app, "nav_settings")?;
+        assert!(app.page == Page::Settings);
+        let output = frame(&mut app, &ctx, vec![]);
+        let exp = output
+            .shapes
+            .iter()
+            .find_map(|s| text_center(&s.shape, "实验功能"))
+            .context("experimental settings section absent")?;
+        output.drop_without_applying_deltas();
+        click(&mut app, &ctx, exp);
+        assert!(
+            app.page == Page::Settings && app.settings_section == SettingsSection::Experimental
+        );
         for (page, label) in [
-            (Page::Settings, "设置"),
-            (Page::Displays, "返回"),
-            (Page::Shortcuts, "快捷键"),
-            (Page::Home, "查看协作总览"),
-            (Page::Shortcuts, "返回"),
-            (Page::GestureLab, "手势实验室"),
-            (Page::Shortcuts, "返回"),
-            (Page::GestureRules, "规则与应用"),
-            (Page::Shortcuts, "返回"),
-            (Page::Displays, "返回"),
-            (Page::Transfers, "文件与剪贴板"),
-            (Page::Clipboard, "剪贴板"),
-            (Page::Audio, "音频"),
-            (Page::Transfers, "文件传输"),
-            (Page::Displays, "返回"),
-            (Page::Settings, "设置"),
-            (Page::Displays, desktop_ui::local_device_name()),
+            (Page::GestureLab, "打开手势练习画布"),
+            (Page::Settings, "返回"),
+            (Page::GestureRules, "管理规则与应用"),
+            (Page::Settings, "返回"),
+            (Page::Displays, "返回设备"),
         ] {
             let output = frame(&mut app, &ctx, vec![]);
             let at = output
                 .shapes
                 .iter()
                 .find_map(|s| text_center(&s.shape, label));
-            let safety_controls: Vec<_> = ["停止协同", "紧急恢复本机"]
-                .into_iter()
-                .map(|safety_label| {
-                    output
-                        .shapes
-                        .iter()
-                        .find_map(|s| text_center(&s.shape, safety_label))
-                })
-                .collect();
+            let recover = output
+                .shapes
+                .iter()
+                .find_map(|s| text_center(&s.shape, "恢复本机"));
             output.drop_without_applying_deltas();
             let at = at.with_context(|| format!("navigation entry absent: {label}"))?;
-            for control in safety_controls {
-                let center = control.context("fixed safety control absent")?;
-                assert!(
-                    center.y <= 52.0,
-                    "safety toolbar grew beyond its bounded row"
-                );
-            }
+            let center = recover.context("fixed safety control absent")?;
+            assert!(
+                center.y <= 46.0,
+                "safety toolbar grew beyond its bounded row"
+            );
             app.native_confirmation = true;
             click(&mut app, &ctx, at);
             assert!(app.page == page && !app.native_confirmation && app.screen_drag.is_none());
@@ -2502,6 +2482,28 @@ mod tests {
             assert!(!app.data_job_active());
             assert!(!app.config.native && !app.config.allow && !app.pairing_open);
         }
+
+        click_key(&mut app, "nav_sharing")?;
+        assert!(app.page == Page::Transfers);
+        for (page, label) in [
+            (Page::Clipboard, "剪贴板"),
+            (Page::Audio, "音频"),
+            (Page::Transfers, "文件传输"),
+            (Page::Displays, "返回"),
+        ] {
+            let output = frame(&mut app, &ctx, vec![]);
+            let at = output
+                .shapes
+                .iter()
+                .find_map(|s| text_center(&s.shape, label))
+                .with_context(|| format!("sharing tab absent: {label}"))?;
+            output.drop_without_applying_deltas();
+            click(&mut app, &ctx, at);
+            assert!(
+                app.page == page && app.child.is_none() && !app.config.native && !app.config.allow
+            );
+        }
+
         app.native_confirmation = true;
         app.dialog = Some(Dialog::NativeStart);
         app.screen_drag = Some((Vec2::ZERO, egui::Pos2::ZERO, egui::Rect::EVERYTHING));
