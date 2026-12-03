@@ -54,24 +54,76 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
     // The workspace test runs on every platform. Real capture and injection are
     // restricted to GitHub-hosted desktops whose read-only precheck passes.
     let native = hosted_native_ready()?;
-    for (source_dials, edge) in [(true, Edge::Right), (false, Edge::Left)] {
-        exercise(source_dials, edge, native, false)
-            .await
-            .with_context(|| format!("source dials={source_dials}, native={native}"))?;
-        if native {
-            exercise(source_dials, edge, true, true)
+    let peers = Peers::new()?;
+    for close_active in [true, false] {
+        for (source_dials, edge) in [(true, Edge::Right), (false, Edge::Left)] {
+            // A hosted desktop has one native capture owner. Run the two workers
+            // in sequence and relay the source's exact first datagram to the target.
+            let packet = if native {
+                exercise(&peers, source_dials, edge, native, None, close_active)
+                    .await
+                    .context("source session")?
+            } else {
+                encode(&Motion {
+                    lease: 1,
+                    sequence: 1,
+                    x: 0.5,
+                    y: 0.75,
+                })?
+            };
+            let incoming = Some(packet);
+            exercise(&peers, source_dials, edge, native, incoming, close_active)
                 .await
-                .with_context(|| format!("native source dials={source_dials}"))?;
+                .context("target session")?;
         }
     }
     Ok(())
 }
 
-async fn exercise(source_dials: bool, edge: Edge, native: bool, outbound: bool) -> Result<()> {
-    let a = transport::Identity::generate()?;
-    let b = transport::Identity::generate()?;
-    let listener = transport::endpoint("127.0.0.1:0".parse()?, &a, &b.certificate)?;
-    let dialer = transport::endpoint("127.0.0.1:0".parse()?, &b, &a.certificate)?;
+struct Peers {
+    listener: quinn::Endpoint,
+    dialer: quinn::Endpoint,
+    listener_id: transport::Identity,
+    dialer_id: transport::Identity,
+}
+
+impl Peers {
+    fn new() -> Result<Self> {
+        let listener_id = transport::Identity::generate()?;
+        let dialer_id = transport::Identity::generate()?;
+        let bind = "127.0.0.1:0".parse()?;
+        let listener = transport::endpoint(bind, &listener_id, &dialer_id.certificate)?;
+        let dialer = transport::endpoint(bind, &dialer_id, &listener_id.certificate)?;
+        Ok(Self {
+            listener,
+            dialer,
+            listener_id,
+            dialer_id,
+        })
+    }
+
+    async fn connect(&self) -> Result<(quinn::Connection, quinn::Connection)> {
+        let dial = self
+            .dialer
+            .connect(self.listener.local_addr()?, "peerglide.local")?;
+        let incoming = self.listener.accept().await.context("listener closed")?;
+        let accept = incoming.accept()?;
+        let (connected, accepted) = tokio::try_join!(dial, accept)?;
+        transport::verify_peer(&connected, &self.listener_id.certificate)?;
+        transport::verify_peer(&accepted, &self.dialer_id.certificate)?;
+        Ok((connected, accepted))
+    }
+}
+
+async fn exercise(
+    peers: &Peers,
+    source_dials: bool,
+    edge: Edge,
+    native: bool,
+    packet: Option<Vec<u8>>,
+    close_active: bool,
+) -> Result<Vec<u8>> {
+    let outbound = packet.is_none();
     let diagnostics = Arc::new(InputDiagnostics::default());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let (publish, events) = mpsc::channel(1);
@@ -79,20 +131,7 @@ async fn exercise(source_dials: bool, edge: Edge, native: bool, outbound: bool) 
     let source_capture = outbound.then_some(SourceCapture { events, installed });
     let capabilities = InputCapabilities::new(&[], true, 0, false).map_err(anyhow::Error::msg)?;
     let trial = async {
-        let (connected, accepted) = tokio::try_join!(
-            async {
-                Ok::<_, anyhow::Error>(
-                    dialer
-                        .connect(listener.local_addr()?, "peerglide.local")?
-                        .await?,
-                )
-            },
-            async {
-                Ok::<_, anyhow::Error>(listener.accept().await.context("listener closed")?.await?)
-            }
-        )?;
-        transport::verify_peer(&connected, &a.certificate)?;
-        transport::verify_peer(&accepted, &b.certificate)?;
+        let (connected, accepted) = peers.connect().await?;
         let worker_dials = source_dials == outbound;
         let (worker, counterpart) = if worker_dials {
             (connected, accepted)
@@ -103,15 +142,43 @@ async fn exercise(source_dials: bool, edge: Edge, native: bool, outbound: bool) 
             let result = async {
                 let (mut tx, mut rx) = control_stream(&counterpart, !worker_dials).await?;
                 crate::exchange_hello(&mut tx, &mut rx, capabilities.clone()).await?;
-                if outbound {
-                    let gate = gate.await.context("wait for native capture installation")?;
-                    probe_source(&counterpart, &mut tx, &mut rx, edge, gate, publish).await
+                let packet = if let Some(packet) = packet {
+                    let lease = probe(
+                        &counterpart,
+                        &mut tx,
+                        &mut rx,
+                        edge,
+                        native,
+                        &diagnostics,
+                        &packet,
+                    )
+                    .await?;
+                    if !close_active {
+                        release_receive(&mut tx, &mut rx, lease).await?;
+                    }
+                    packet
                 } else {
-                    probe(&counterpart, &mut tx, &mut rx, edge, native, &diagnostics).await
+                    let gate = gate.await.context("wait for native capture installation")?;
+                    probe_source(
+                        &counterpart,
+                        &mut tx,
+                        &mut rx,
+                        edge,
+                        gate,
+                        publish,
+                        close_active,
+                    )
+                    .await?
+                };
+                if close_active {
+                    counterpart.close(0u8.into(), b"peer exited with active lease");
                 }
+                Ok::<_, anyhow::Error>(packet)
             }
             .await;
-            let _ = stop.send(true);
+            if !close_active || result.is_err() {
+                let _ = stop.send(true);
+            }
             result
         };
         let session = async {
@@ -137,21 +204,26 @@ async fn exercise(source_dials: bool, edge: Edge, native: bool, outbound: bool) 
                     ..SessionControls::default()
                 },
             )
-            .await
+            .await?;
+            if native {
+                ensure!(
+                    reporter.last == Some(crate::WorkerInputState::Local),
+                    "previous native ownership was not recovered"
+                );
+            }
+            Ok::<_, anyhow::Error>(())
         };
         let (session_result, peer_result) = tokio::join!(session, scripted_peer);
         session_result.context("control session stopped with an error")?;
-        peer_result?;
-        Ok::<_, anyhow::Error>(())
+        peer_result
     };
     let result = tokio::time::timeout(Duration::from_secs(10), trial).await;
     let summary = diagnostics.snapshot(Phase::End);
     writeln!(
         std::io::stdout().lock(),
-        "first motion source_dials={source_dials} native={native} outbound={outbound} {summary}"
+        "first motion source_dials={source_dials} native={native} outbound={outbound} close_active={close_active} {summary}"
     )?;
-    result.context("control session deadline")??;
-    Ok(())
+    result.context("control session deadline")?
 }
 
 async fn control_stream(
@@ -172,7 +244,8 @@ async fn probe_source(
     edge: Edge,
     gate: CaptureGate,
     events: mpsc::Sender<Captured>,
-) -> Result<()> {
+    close_active: bool,
+) -> Result<Vec<u8>> {
     let layout = monitor_layout(true).context("read source display layout")?;
     let bounds = layout
         .displays()
@@ -185,6 +258,7 @@ async fn probe_source(
     let right = edge == Edge::Right;
     let boundary_x = if right { width - 1.0 } else { 0.0 };
     let overshoot_x = if right { width + 5.0 } else { -5.0 };
+    let mut first_packet = None;
     for (round, edge_x) in [boundary_x, overshoot_x].into_iter().enumerate() {
         let local = match gate.route() {
             Some(route @ CaptureRoute::Local(_)) => route,
@@ -265,6 +339,12 @@ async fn probe_source(
                 && motion.y == 0.5,
             "first movement did not match the granted route"
         );
+        if first_packet.is_none() {
+            first_packet = Some(bytes.to_vec());
+        }
+        if close_active {
+            break;
+        }
         send(
             tx,
             &Message::Release {
@@ -298,7 +378,7 @@ async fn probe_source(
         .await
         .context("source did not acknowledge the released round")??;
     }
-    Ok(())
+    first_packet.context("no granted motion packet")
 }
 
 async fn probe(
@@ -308,8 +388,10 @@ async fn probe(
     edge: Edge,
     native: bool,
     diagnostics: &InputDiagnostics,
-) -> Result<()> {
-    const LEASE: u64 = 1;
+    packet: &[u8],
+) -> Result<u64> {
+    let first: Motion = decode(packet).map_err(anyhow::Error::msg)?;
+    let lease = first.lease;
     send(tx, &Message::Ping { lease: 0 })
         .await
         .context("send readiness ping")?;
@@ -320,7 +402,7 @@ async fn probe(
     send(
         tx,
         &Message::Acquire {
-            lease: LEASE,
+            lease,
             edge,
             along: 0.25,
         },
@@ -329,15 +411,9 @@ async fn probe(
     .context("send Acquire")?;
     let grant = transport::receive(rx).await.context("wait for Granted")?;
     ensure!(
-        matches!(grant, Message::Granted { lease: LEASE }),
+        matches!(grant, Message::Granted { lease: granted } if granted == lease),
         "receiver did not grant the lease"
     );
-    let first = Motion {
-        lease: LEASE,
-        sequence: 1,
-        x: 0.5,
-        y: 0.75,
-    };
     let expected = if native {
         let layout = monitor_layout(native).context("read native display layout")?;
         let bounds = layout
@@ -354,7 +430,7 @@ async fn probe(
         None
     };
     connection
-        .send_datagram(encode(&first)?.into())
+        .send_datagram(packet.to_vec().into())
         .context("send first motion")?;
     tokio::time::timeout(Duration::from_millis(800), async {
         loop {
@@ -377,10 +453,18 @@ async fn probe(
     })
     .await
     .context("first motion did not reach pointer application or native cursor")?;
+    Ok(lease)
+}
+
+async fn release_receive(
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    lease: u64,
+) -> Result<()> {
     send(
         tx,
         &Message::Release {
-            lease: LEASE,
+            lease,
             cursor: None,
         },
     )
