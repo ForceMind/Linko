@@ -1,4 +1,5 @@
 //! Local display geometry in the platform's oriented desktop coordinates.
+use crate::ReceivePoint;
 use peerglide_protocol::Edge;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -103,6 +104,39 @@ pub struct EdgeAnchor {
     pub fraction: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Revision {
+    instance: u64,
+    generation: u64,
+}
+
+/// One receiver-selected display in an exact local topology revision.
+#[derive(Clone, Copy)]
+pub struct PlacementTarget {
+    revision: Revision,
+    display: Display,
+    desktop: Bounds,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl PlacementTarget {
+    pub(crate) fn display(self) -> Display {
+        self.display
+    }
+
+    pub(crate) fn desktop(self) -> Bounds {
+        self.desktop
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub desktop_x: f64,
+    pub desktop_y: f64,
+    /// Win32 absolute coordinates when the virtual desktop flag is used.
+    pub virtual_absolute: [i32; 2],
+}
+
 /// A validated native snapshot owned by one local layout controller. An update
 /// only invalidates anchors when the effective layout or display metrics change.
 pub struct Layout {
@@ -150,6 +184,68 @@ impl Layout {
         self.primary
     }
 
+    /// Process-local identity of this layout owner and its current geometry.
+    pub fn local_epoch(&self) -> (u64, u64) {
+        (self.instance, self.generation)
+    }
+
+    /// Compare native snapshots independently of their local anchor owners.
+    pub fn same_configuration(&self, other: &Self) -> bool {
+        self.primary == other.primary && self.displays == other.displays
+    }
+
+    /// A local CLI may select the currently visible geometry without exposing
+    /// or persisting a native monitor handle. Mirrored origins are ambiguous.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn placement_at_origin(&self, x: f64, y: f64) -> Option<PlacementTarget> {
+        let mut displays = self
+            .displays
+            .iter()
+            .filter(|display| display.bounds.left == x && display.bounds.top == y);
+        let first = displays.next()?;
+        if displays.next().is_some() {
+            return None;
+        }
+        self.placement_target(first.id)
+    }
+
+    pub fn placement_target(&self, id: DisplayId) -> Option<PlacementTarget> {
+        let display = *self.displays.iter().find(|display| display.id == id)?;
+        let bounds = display.bounds;
+        let desktop = self.displays.iter().fold(bounds, |outer, display| Bounds {
+            left: outer.left.min(display.bounds.left),
+            top: outer.top.min(display.bounds.top),
+            right: outer.right.max(display.bounds.right),
+            bottom: outer.bottom.max(display.bounds.bottom),
+        });
+        (desktop.valid() && bounds.right - bounds.left >= 1.0 && bounds.bottom - bounds.top >= 1.0)
+            .then_some(PlacementTarget {
+                revision: self.revision(),
+                display,
+                desktop,
+            })
+    }
+
+    /// Translate a v5 position within the selected display. The previous
+    /// snapshot cannot be used after topology changes or with another owner.
+    pub fn place(&self, target: PlacementTarget, point: ReceivePoint) -> Option<Placement> {
+        if target.revision != self.revision() || !point.valid() {
+            return None;
+        }
+        let bounds = target.display.bounds;
+        let x = bounds.left + point.x * (bounds.right - bounds.left - 1.0);
+        let y = bounds.top + point.y * (bounds.bottom - bounds.top - 1.0);
+        let desktop = target.desktop;
+        bounds.contains(x, y).then(|| Placement {
+            desktop_x: x,
+            desktop_y: y,
+            virtual_absolute: [
+                absolute(x, desktop.left, desktop.right),
+                absolute(y, desktop.top, desktop.bottom),
+            ],
+        })
+    }
+
     /// Prefer the primary when regions overlap, then the lowest display ID.
     pub fn display_at(&self, x: f64, y: f64) -> Option<DisplayId> {
         self.displays
@@ -167,25 +263,89 @@ impl Layout {
         }
         let id = self.display_at(x, y)?;
         let display = self.displays.iter().find(|display| display.id == id)?;
-        if display.bounds.distance(edge, x, y) > width
-            || self.displays.iter().any(|other| {
-                other.id != id && other.bounds.covers_outside(display.bounds, edge, x, y)
-            })
-        {
+        if display.bounds.distance(edge, x, y) > width {
+            return None;
+        }
+        self.exposed_anchor(display, edge, x, y)
+    }
+
+    /// Attribute an unclipped native position to a single exposed edge.
+    /// An on-screen point, a tied nearest display, or a diagonal corner has
+    /// no overshoot anchor.
+    pub fn overshot_edge_at(&self, x: f64, y: f64) -> Option<EdgeAnchor> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let mut nearest = None;
+        let mut nearest_distance = f64::INFINITY;
+        for display in &self.displays {
+            let bounds = display.bounds;
+            if bounds.contains(x, y) {
+                return None;
+            }
+            let dx = x - x.clamp(bounds.left, bounds.right);
+            let dy = y - y.clamp(bounds.top, bounds.bottom);
+            let distance = dx * dx + dy * dy;
+            if distance < nearest_distance {
+                nearest = Some(display);
+                nearest_distance = distance;
+            } else if distance == nearest_distance {
+                nearest = None;
+            }
+        }
+        let display = nearest?;
+        let bounds = display.bounds;
+        let (edge, x, y) = if in_span(y, bounds.top, bounds.bottom) {
+            if x < bounds.left {
+                (Edge::Left, bounds.left, y)
+            } else {
+                (Edge::Right, bounds.right, y)
+            }
+        } else if in_span(x, bounds.left, bounds.right) {
+            if y < bounds.top {
+                (Edge::Top, x, bounds.top)
+            } else {
+                (Edge::Bottom, x, bounds.bottom)
+            }
+        } else {
+            return None;
+        };
+        self.exposed_anchor(display, edge, x, y)
+    }
+
+    fn exposed_anchor(&self, display: &Display, edge: Edge, x: f64, y: f64) -> Option<EdgeAnchor> {
+        if self.displays.iter().any(|other| {
+            other.id != display.id && other.bounds.covers_outside(display.bounds, edge, x, y)
+        }) {
             return None;
         }
         Some(EdgeAnchor {
             instance: self.instance,
             generation: self.generation,
-            display: id,
+            display: display.id,
             edge,
             fraction: display.bounds.along(edge, x, y).clamp(0.0, 1.0),
         })
     }
 
+    pub(super) fn revision(&self) -> Revision {
+        Revision {
+            instance: self.instance,
+            generation: self.generation,
+        }
+    }
+
     pub fn anchor_is_current(&self, anchor: EdgeAnchor) -> bool {
         anchor.instance == self.instance && anchor.generation == self.generation
     }
+}
+
+fn absolute(value: f64, start: f64, end: f64) -> i32 {
+    let range = end - start - 1.0;
+    if range <= 0.0 {
+        return 0;
+    }
+    (((value - start) / range).clamp(0.0, 1.0) * 65535.0).round() as i32
 }
 
 fn next_instance() -> Result<u64, LayoutError> {
@@ -253,6 +413,53 @@ mod tests {
     }
 
     #[test]
+    fn native_origin_requires_one_current_display() {
+        let primary = display(1, [0.0, 0.0, 1920.0, 1080.0], 1.0);
+        let left = display(2, [-1080.0, 0.0, 0.0, 1920.0], 1.5);
+        let mirror = display(3, [-1080.0, 0.0, 0.0, 1920.0], 1.0);
+        let mut layout = Layout::new(primary.id, vec![primary, left]).unwrap();
+        assert!(layout.placement_at_origin(-1080.0, 0.0).is_some());
+        assert!(layout.placement_at_origin(10.0, 10.0).is_none());
+        layout
+            .replace(primary.id, vec![primary, left, mirror])
+            .unwrap();
+        assert!(layout.placement_at_origin(-1080.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn place_on_a_negative_display_rejects_a_stale_revision() {
+        let primary = display(1, [0.0, 0.0, 1920.0, 1080.0], 1.0);
+        let mut left = display(2, [-1080.0, -200.0, 0.0, 1720.0], 1.5);
+        left.rotation = Rotation::Clockwise90;
+        let mut layout = Layout::new(primary.id, vec![primary, left]).unwrap();
+        let target = layout.placement_target(left.id).unwrap();
+        let start = ReceivePoint { x: 0.0, y: 0.0 };
+        let end = ReceivePoint { x: 1.0, y: 1.0 };
+        let first = layout.place(target, start).unwrap();
+        assert_eq!((first.desktop_x, first.desktop_y), (-1080.0, -200.0));
+        assert_eq!(first.virtual_absolute, [0, 0]);
+        let last = layout.place(target, end).unwrap();
+        assert_eq!((last.desktop_x, last.desktop_y), (-1.0, 1719.0));
+        assert_eq!(last.virtual_absolute[1], 65535);
+        assert!(last.virtual_absolute[0] < 32768);
+        assert!(layout
+            .place(
+                target,
+                ReceivePoint {
+                    x: f64::NAN,
+                    y: 0.0
+                }
+            )
+            .is_none());
+        let other = Layout::new(primary.id, vec![primary, left]).unwrap();
+        assert!(other.place(target, start).is_none());
+        left.scale = 2.0;
+        assert!(layout.replace(primary.id, vec![primary, left]).unwrap());
+        assert!(layout.place(target, start).is_none());
+        assert!(layout.placement_target(DisplayId(3)).is_none());
+    }
+
+    #[test]
     fn touching_monitor_blocks_only_the_shared_edge_span() {
         let primary = display(3, [0.0, 0.0, 100.0, 100.0], 1.0);
         let left = display(1, [-80.0, -20.0, 0.0, 50.0], 2.0);
@@ -271,6 +478,29 @@ mod tests {
         assert!(layout.edge_at(Edge::Bottom, 80.0, 99.5, 2.0).is_some());
         assert!(layout.edge_at(Edge::Top, 1.0, 0.5, 2.0).is_some());
         assert!(layout.edge_at(Edge::Top, 1.0, f64::NAN, 2.0).is_none());
+    }
+
+    #[test]
+    fn overshoot_uses_the_unique_display_and_keeps_the_along_edge_fraction() {
+        let left = display(1, [-200.0, -150.0, -100.0, -50.0], 2.0);
+        let right = display(2, [-90.0, -150.0, 10.0, -50.0], 1.0);
+        let layout = Layout::new(right.id, vec![left, right]).unwrap();
+        for (x, y, edge, fraction) in [
+            (-205.0, -125.0, Edge::Left, 0.25),
+            (-150.0, -155.0, Edge::Top, 0.5),
+            (-100.0, -125.0, Edge::Right, 0.25),
+            (-99.0, -125.0, Edge::Right, 0.25),
+            (-175.0, -50.0, Edge::Bottom, 0.25),
+        ] {
+            let anchor = layout.overshot_edge_at(x, y).unwrap();
+            assert_eq!(anchor.display, left.id);
+            assert_eq!(anchor.edge, edge);
+            assert_eq!(anchor.fraction, fraction);
+        }
+        assert!(layout.overshot_edge_at(-95.0, -125.0).is_none());
+        assert!(layout.overshot_edge_at(-90.0, -125.0).is_none());
+        assert!(layout.overshot_edge_at(-205.0, -155.0).is_none());
+        assert!(layout.overshot_edge_at(f64::NAN, -125.0).is_none());
     }
 
     #[test]

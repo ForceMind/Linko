@@ -1,0 +1,612 @@
+use super::{monitor_layout, run_with_diagnostics, send, transport, Policy, SessionControls};
+use anyhow::{ensure, Context, Result};
+use peerglide_platform::context::{PermissionStatus, SecureInput};
+use peerglide_platform::input_diagnostics::{InputDiagnostics, Phase};
+use peerglide_platform::{now_ms, CaptureGate, CaptureRoute, Captured};
+use peerglide_protocol::{decode, encode, Edge, InputCapabilities, Message, Motion};
+use std::{
+    io::Write,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+
+pub(crate) struct SourceCapture {
+    pub(super) events: mpsc::Receiver<Captured>,
+    pub(super) installed: oneshot::Sender<CaptureGate>,
+}
+
+fn hosted_native_ready() -> Result<bool> {
+    let hosted = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+    if !hosted {
+        return Ok(false);
+    }
+    if cfg!(windows) {
+        return Ok(true);
+    }
+    if cfg!(target_os = "macos") {
+        let report = peerglide_platform::context::permissions();
+        let has_layout = monitor_layout(true).is_some();
+        let ready = report.accessibility == PermissionStatus::Granted
+            && report.input_monitoring == PermissionStatus::Granted
+            && report.secure_input == SecureInput::Inactive
+            && has_layout;
+        writeln!(
+            std::io::stdout().lock(),
+            "macos hosted precheck: accessibility={} input_monitoring={} input_desktop={} secure_input={} layout={} native_ready={}",
+            report.accessibility.code(),
+            report.input_monitoring.code(),
+            report.input_desktop.code(),
+            report.secure_input.code(),
+            has_layout,
+            ready
+        )?;
+        if !ready {
+            writeln!(
+                std::io::stdout().lock(),
+                "macos hosted coverage gap: native event tap and injection skipped because OS permissions or display session are unavailable"
+            )?;
+        }
+        return Ok(ready);
+    }
+    Ok(false)
+}
+
+#[tokio::test]
+async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
+    // The workspace test runs on every platform. Real capture and injection are
+    // restricted to GitHub-hosted desktops whose read-only precheck passes.
+    let native = hosted_native_ready()?;
+    let peers = Peers::new()?;
+    let mut dialer_status = crate::InputReporter::new(false);
+    let mut listener_status = crate::InputReporter::new(false);
+    for end in [End::PeerClose, End::PacketLoss, End::Release] {
+        for (source_dials, edge) in [(true, Edge::Right), (false, Edge::Left)] {
+            let (source, target) = if source_dials {
+                (&mut dialer_status, &mut listener_status)
+            } else {
+                (&mut listener_status, &mut dialer_status)
+            };
+            // A hosted desktop has one native capture owner. Run the two workers
+            // in sequence and relay the source's exact first datagram to the target.
+            let packet = if native {
+                exercise(&peers, source_dials, edge, native, None, end, source)
+                    .await
+                    .context("source session")?
+            } else {
+                encode(&Motion {
+                    lease: 1,
+                    sequence: 1,
+                    x: 0.5,
+                    y: 0.75,
+                })?
+            };
+            exercise(
+                &peers,
+                source_dials,
+                edge,
+                native,
+                Some(packet),
+                end,
+                target,
+            )
+            .await
+            .context("target session")?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    PeerClose,
+    PacketLoss,
+    Release,
+}
+
+// Keep receiving after the cut so the test models silent loss in both
+// directions without closing either endpoint or eliciting an ICMP error.
+struct Relay {
+    address: SocketAddr,
+    blocked: Arc<AtomicBool>,
+    _task: super::Abort,
+}
+
+impl Relay {
+    async fn start(dialer: SocketAddr, listener: SocketAddr) -> Result<Self> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let address = socket.local_addr()?;
+        let blocked = Arc::new(AtomicBool::new(false));
+        let cut = Arc::clone(&blocked);
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0; 65_536];
+            while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
+                if cut.load(Ordering::Acquire) {
+                    continue;
+                }
+                let to = if from == dialer {
+                    listener
+                } else if from == listener {
+                    dialer
+                } else {
+                    continue;
+                };
+                if socket.send_to(&buffer[..len], to).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            address,
+            blocked,
+            _task: super::Abort(task),
+        })
+    }
+}
+
+struct Peers {
+    listener: quinn::Endpoint,
+    dialer: quinn::Endpoint,
+    listener_id: transport::Identity,
+    dialer_id: transport::Identity,
+}
+
+impl Peers {
+    fn new() -> Result<Self> {
+        let listener_id = transport::Identity::generate()?;
+        let dialer_id = transport::Identity::generate()?;
+        let bind = "127.0.0.1:0".parse()?;
+        let listener = transport::endpoint(bind, &listener_id, &dialer_id.certificate)?;
+        let dialer = transport::endpoint(bind, &dialer_id, &listener_id.certificate)?;
+        Ok(Self {
+            listener,
+            dialer,
+            listener_id,
+            dialer_id,
+        })
+    }
+
+    async fn connect(&self, address: SocketAddr) -> Result<(quinn::Connection, quinn::Connection)> {
+        let dial = self.dialer.connect(address, "peerglide.local")?;
+        let incoming = self.listener.accept().await.context("listener closed")?;
+        let accept = incoming.accept()?;
+        let (connected, accepted) = tokio::try_join!(dial, accept)?;
+        transport::verify_peer(&connected, &self.listener_id.certificate)?;
+        transport::verify_peer(&accepted, &self.dialer_id.certificate)?;
+        Ok((connected, accepted))
+    }
+}
+
+async fn exercise(
+    peers: &Peers,
+    source_dials: bool,
+    edge: Edge,
+    native: bool,
+    packet: Option<Vec<u8>>,
+    end: End,
+    reporter: &mut crate::InputReporter,
+) -> Result<Vec<u8>> {
+    let outbound = packet.is_none();
+    let diagnostics = Arc::new(InputDiagnostics::default());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (publish, events) = mpsc::channel(1);
+    let (installed, gate) = oneshot::channel();
+    let source_capture = native.then_some(SourceCapture { events, installed });
+    let capabilities = InputCapabilities::new(&[], true, 0, false).map_err(anyhow::Error::msg)?;
+    let trial = async {
+        let address = peers.listener.local_addr()?;
+        let relay = if end == End::PacketLoss {
+            Some(Relay::start(peers.dialer.local_addr()?, address).await?)
+        } else {
+            None
+        };
+        let address = relay.as_ref().map_or(address, |relay| relay.address);
+        let (connected, accepted) = peers.connect(address).await?;
+        let worker_dials = source_dials == outbound;
+        let (worker, counterpart) = if worker_dials {
+            (connected, accepted)
+        } else {
+            (accepted, connected)
+        };
+        let scripted_peer = async {
+            let result = async {
+                let (mut tx, mut rx) = control_stream(&counterpart, !worker_dials).await?;
+                crate::exchange_hello(&mut tx, &mut rx, capabilities.clone()).await?;
+                let gate = if native {
+                    Some(gate.await.context("wait for native capture installation")?)
+                } else {
+                    None
+                };
+                let packet = if let Some(packet) = packet {
+                    let lease = probe(
+                        &counterpart,
+                        &mut tx,
+                        &mut rx,
+                        edge,
+                        native,
+                        &diagnostics,
+                        &packet,
+                    )
+                    .await?;
+                    if end == End::Release {
+                        release_receive(&mut tx, &mut rx, lease).await?;
+                    }
+                    packet
+                } else {
+                    probe_source(
+                        &counterpart,
+                        &mut tx,
+                        &mut rx,
+                        edge,
+                        gate.as_ref().context("missing source capture")?,
+                        publish,
+                        end != End::Release,
+                    )
+                    .await?
+                };
+                match end {
+                    End::PeerClose => {
+                        counterpart.close(0u8.into(), b"peer exited with active lease");
+                    }
+                    End::PacketLoss => {
+                        let relay = relay.as_ref().context("missing packet relay")?;
+                        if let Some(gate) = &gate {
+                            ensure!(
+                                matches!(
+                                    gate.route(),
+                                    Some(CaptureRoute::Remote(_) | CaptureRoute::Receiving(_))
+                                ),
+                                "expected native control to be active before the cut"
+                            );
+                        }
+                        relay.blocked.store(true, Ordering::Release);
+                        if let Some(gate) = &gate {
+                            observe_local_while_disconnected(gate, &counterpart).await?;
+                        }
+                        ensure!(
+                            matches!(counterpart.closed().await, quinn::ConnectionError::TimedOut),
+                            "scripted peer did not time out after packet loss"
+                        );
+                    }
+                    End::Release => {}
+                }
+                Ok::<_, anyhow::Error>(packet)
+            }
+            .await;
+            if end == End::Release || result.is_err() {
+                let _ = stop.send(true);
+            }
+            result
+        };
+        let session = async {
+            let (mut tx, mut rx) = control_stream(&worker, worker_dials).await?;
+            let peer = crate::exchange_hello(&mut tx, &mut rx, capabilities.clone()).await?;
+            let result = run_with_diagnostics(
+                worker.clone(),
+                tx,
+                rx,
+                Policy {
+                    allow: true,
+                    native,
+                    edge: if outbound { edge } else { edge.opposite() },
+                    local: capabilities.clone(),
+                    peer,
+                },
+                stopped,
+                reporter,
+                SessionControls {
+                    diagnostics: Some(&diagnostics),
+                    source_capture,
+                    ..SessionControls::default()
+                },
+            )
+            .await;
+            if end == End::PacketLoss {
+                let error = result.expect_err("a silent connection loss must report a timeout");
+                ensure!(
+                    matches!(
+                        worker.close_reason(),
+                        Some(quinn::ConnectionError::TimedOut)
+                    ) && crate::reconnect::retryable(&error),
+                    "session did not preserve a retryable timeout: {error:#}"
+                );
+            } else {
+                result?;
+            }
+            if native {
+                ensure!(
+                    reporter.last == Some(crate::WorkerInputState::Local),
+                    "previous native ownership was not recovered"
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (session_result, peer_result) = tokio::join!(session, scripted_peer);
+        session_result.context("control session stopped with an error")?;
+        peer_result
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), trial).await;
+    let summary = diagnostics.snapshot(Phase::End);
+    writeln!(
+        std::io::stdout().lock(),
+        "first motion source_dials={source_dials} native={native} outbound={outbound} end={end:?} {summary}"
+    )?;
+    result.context("control session deadline")?
+}
+
+async fn observe_local_while_disconnected(
+    gate: &CaptureGate,
+    connection: &quinn::Connection,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            ensure!(
+                connection.close_reason().is_none(),
+                "QUIC closed before the native route returned to Local"
+            );
+            if matches!(gate.route(), Some(CaptureRoute::Local(_))) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("native route did not return to Local after packet loss")?
+}
+
+async fn control_stream(
+    connection: &quinn::Connection,
+    dialed: bool,
+) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+    if dialed {
+        Ok(connection.open_bi().await?)
+    } else {
+        Ok(connection.accept_bi().await?)
+    }
+}
+
+async fn probe_source(
+    connection: &quinn::Connection,
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    edge: Edge,
+    gate: &CaptureGate,
+    events: mpsc::Sender<Captured>,
+    close_active: bool,
+) -> Result<Vec<u8>> {
+    let layout = monitor_layout(true).context("read source display layout")?;
+    let bounds = layout
+        .displays()
+        .iter()
+        .find(|display| display.id == layout.primary())
+        .context("find source primary display")?
+        .bounds;
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    let right = edge == Edge::Right;
+    let boundary_x = if right { width - 1.0 } else { 0.0 };
+    let overshoot_x = if right { width + 5.0 } else { -5.0 };
+    let mut first_packet = None;
+    for (round, edge_x) in [boundary_x, overshoot_x].into_iter().enumerate() {
+        let local = match gate.route() {
+            Some(route @ CaptureRoute::Local(_)) => route,
+            _ => anyhow::bail!("source capture did not start Local"),
+        };
+        if round == 0 {
+            // EdgeGate starts with a zero timestamp. Keep the first edge sample
+            // out of the initial dwell interval without using up Acquire budget.
+            tokio::time::sleep(Duration::from_millis(300u64.saturating_sub(now_ms()))).await;
+        } else {
+            events
+                .send(Captured::Position {
+                    x: width * 0.5,
+                    y: (height - 1.0) * 0.5,
+                    width,
+                    height,
+                    route: local,
+                    primary: None,
+                })
+                .await
+                .context("submit interior position to rearm EdgeGate")?;
+            tokio::time::sleep(Duration::from_millis(320)).await;
+        }
+        events
+            .send(Captured::Position {
+                x: edge_x,
+                y: (height - 1.0) * 0.5,
+                width,
+                height,
+                route: local,
+                primary: None,
+            })
+            .await
+            .context("submit source edge position")?;
+        let acquire = tokio::time::timeout(Duration::from_secs(2), transport::receive(rx))
+            .await
+            .context("edge did not produce Acquire")??;
+        let Message::Acquire {
+            lease,
+            edge: requested,
+            along,
+        } = acquire
+        else {
+            anyhow::bail!("expected Acquire after the edge position");
+        };
+        ensure!(
+            requested == edge && along == 0.5,
+            "unexpected Acquire route"
+        );
+        ensure!(gate.is_current(local), "source committed before Granted");
+        send(tx, &Message::Granted { lease })
+            .await
+            .context("send Granted to source")?;
+        let route = tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                if let Some(route @ CaptureRoute::Remote(_)) = gate.route() {
+                    break route;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .context("source capture remained Local after Granted")?;
+        let dx = if right { width * 0.1 } else { -width * 0.1 };
+        events
+            .send(Captured::Motion { dx, dy: 0.0, route })
+            .await
+            .context("submit first routed capture motion")?;
+        let bytes = tokio::time::timeout(Duration::from_millis(500), connection.read_datagram())
+            .await
+            .context("committed source did not send its first movement")??;
+        let motion: Motion = decode(&bytes).map_err(anyhow::Error::msg)?;
+        let expected_x = if right { 0.102 } else { 0.898 };
+        ensure!(
+            motion.lease == lease
+                && motion.sequence == 1
+                && (motion.x - expected_x).abs() < 1e-6
+                && motion.y == 0.5,
+            "first movement did not match the granted route"
+        );
+        if first_packet.is_none() {
+            first_packet = Some(bytes.to_vec());
+        }
+        if close_active {
+            break;
+        }
+        send(
+            tx,
+            &Message::Release {
+                lease,
+                cursor: None,
+            },
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                if matches!(gate.route(), Some(CaptureRoute::Local(_))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .context("peer Release did not restore local capture")?;
+        // A heartbeat queued before Release can still precede the next
+        // Acquire on the reliable stream. Fence the round before rearming.
+        send(tx, &Message::Ping { lease: 0 }).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match transport::receive(rx).await? {
+                    Message::Pong { lease: 0 } => return Ok(()),
+                    Message::Ping { lease: previous } if previous == lease => {}
+                    _ => anyhow::bail!("unexpected frame while fencing the released lease"),
+                }
+            }
+        })
+        .await
+        .context("source did not acknowledge the released round")??;
+    }
+    first_packet.context("no granted motion packet")
+}
+
+async fn probe(
+    connection: &quinn::Connection,
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    edge: Edge,
+    native: bool,
+    diagnostics: &InputDiagnostics,
+    packet: &[u8],
+) -> Result<u64> {
+    let first: Motion = decode(packet).map_err(anyhow::Error::msg)?;
+    let lease = first.lease;
+    send(tx, &Message::Ping { lease: 0 })
+        .await
+        .context("send readiness ping")?;
+    ensure!(
+        matches!(transport::receive(rx).await?, Message::Pong { lease: 0 }),
+        "receiver did not answer readiness ping"
+    );
+    send(
+        tx,
+        &Message::Acquire {
+            lease,
+            edge,
+            along: 0.25,
+        },
+    )
+    .await
+    .context("send Acquire")?;
+    let grant = transport::receive(rx).await.context("wait for Granted")?;
+    ensure!(
+        matches!(grant, Message::Granted { lease: granted } if granted == lease),
+        "receiver did not grant the lease"
+    );
+    let expected = if native {
+        let layout = monitor_layout(native).context("read native display layout")?;
+        let bounds = layout
+            .displays()
+            .iter()
+            .find(|display| display.id == layout.primary())
+            .context("find primary display for native cursor readback")?
+            .bounds;
+        Some([
+            bounds.left + first.x * (bounds.right - bounds.left),
+            bounds.top + first.y * (bounds.bottom - bounds.top),
+        ])
+    } else {
+        None
+    };
+    connection
+        .send_datagram(packet.to_vec().into())
+        .context("send first motion")?;
+    tokio::time::timeout(Duration::from_millis(800), async {
+        loop {
+            let snapshot = diagnostics.snapshot(Phase::Sample).to_string();
+            if snapshot
+                .split_ascii_whitespace()
+                .any(|field| field == "apply=1")
+            {
+                let moved = expected.is_none_or(|point| {
+                    peerglide_platform::cursor_position().is_some_and(|current| {
+                        (current[0] - point[0]).abs() <= 4.0 && (current[1] - point[1]).abs() <= 4.0
+                    })
+                });
+                if moved {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("first motion did not reach pointer application or native cursor")?;
+    Ok(lease)
+}
+
+async fn release_receive(
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    lease: u64,
+) -> Result<()> {
+    send(
+        tx,
+        &Message::Release {
+            lease,
+            cursor: None,
+        },
+    )
+    .await?;
+    send(tx, &Message::Ping { lease: 0 }).await?;
+    ensure!(
+        matches!(transport::receive(rx).await?, Message::Pong { lease: 0 }),
+        "receiver did not process Release"
+    );
+    Ok(())
+}

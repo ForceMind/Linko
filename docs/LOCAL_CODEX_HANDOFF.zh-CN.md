@@ -8,6 +8,18 @@ run 41587053713，合并为 d8b6c54239da741e64a706fa087fa0f9a0fa7509，源码树
 
 ## 1. 先运行安全预检
 
+PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按住保护。本轮调整启动采样和回调中的重复键归属，诊断计数、软件回归范围与双机验收边界见 [验证记录](VALIDATION.md#pr-180按住普通键与跨屏准入)。
+
+文件页当前任务显示的续传编号在新任务成功启动时清空。回归从完成续传的发送端转到接收端，覆盖新监听地址输入错误和成功启动两条路径，见 [PR #180 的 Actions](https://github.com/ForceMind/Linko/pull/180/checks)。
+
+剪贴板页在创建新共享工作器后清理上一笔本机处理结果和待拖放内容。发送或监听地址输入无效时，用户可以改正地址，也可以在原授权有效期内继续拖放。Windows 和 macOS 的回归使用回环地址及内存夹具。
+
+键鼠控制断开时，Mac 捕获线程在退出前最后一次请求系统重新关联光标。若系统继续拒绝，工作器报告“恢复未确认”，保留进程退出时的恢复重试。回归用例 `capture_exit_only_confirms_a_restored_source_cursor` 模拟系统先拒绝、最后一次成功或仍然失败两种结果。真机断开后光标能否实际移动、按住的键和鼠标按钮能否恢复，留待 #3/C06 双机验收。
+
+对方在键鼠租约有效时正常关闭 QUIC 连接，旧工作器会在收尾时向已关闭的连接写入 `Release`，把正常关闭报告为错误，阻断已启用的可信重连。Windows 和 macOS 的 [复现记录](https://github.com/ForceMind/Linko/actions/runs/47039374824) 均出现关闭码 0 和写入失败。修复先确认本机清理结果，再按会话错误及连接关闭原因处理。回归 `first_motion_after_grant_in_both_connection_roles` 复用同一对固定身份，在重连后分别取权。具备原生权限时，测试依次运行发送和接收会话，把合成触边后发出的首个数据报原样交给接收端，并回读系统光标位置。Windows ↔ macOS 物理跨屏仍属 #3/C06。
+
+异常掉线回归在活跃租约期间丢弃回环连接的双向 UDP 数据包，检查原生捕获路由先回到本机、QUIC 随后超时并进入允许重连的错误类别。继续使用原配对身份，复测两个方向的取权和首移。进程冒烟另外强制结束监听进程，检查原客户端重新认证固定身份。进程冒烟使用 NoNative，原生注入由断网回归覆盖，实际按键及按钮释放留待 #3/C06。
+
 在仓库根目录，使用已有 stable Rust（GUI 最低 1.95）和 Python 3：
 
 ```sh
@@ -1677,3 +1689,9 @@ KVM-DIAG/2 expired cap=97 zero=27 filtered=1257 full=0 deq=97 stale=0 no_lease=0
 从 `617158f` 起新建 `kvm-023-input-diagnostics-v3`，计划快进推送到 `kvm-023-native-validation` 更新 PR95。只加聚合计数，不改输入行为、协议或生命周期；详见 VALIDATION“KVM-DIAG/3”节。改动文件：`platform/input_diagnostics.rs`、`receive_driver.rs`、`lib.rs`、`windows.rs`、`desktop/session.rs`、`gui/main.rs`。本机缺 Rust，未编译；必须等精确提交 CI。
 
 下一步不变：用同一份新包两端同步 120 秒窗口物理短测，复制两端摘要。解读顺序写在 VALIDATION。旧 f8cce5d 冻结包仍是 `/2`，其摘要与新 GUI 不兼容；新候选需两端同包，权限需实际 GUI 托管 worker 复查，不要先要求重配对。Windows→Mac 滚轮失效是本轮用户新增现象：代码路径读不出缺陷，等 `wh_*`／`scr_*` 计数再定位。
+
+## PR #180：启动按键清理与触边诊断
+
+以 `roadmap-integration` 上 [PR #180](https://github.com/ForceMind/Linko/pull/180) 的实际 head 为准。官网公开候选仍是 `2026.11.30-1712`，本轮只生成 Actions 候选。基线 `34bef61` 已切换到 HID 状态采样并添加启动按键清理。本轮让被忽略的 macOS 伴随事件保留待清理标记，由已有捕获线程在采样表明松开后恢复准入。真实按住、配对按下与松开、紧急恢复和单一捕获生命周期沿用现有规则。
+
+Windows 若再报 `edge_hit=0`，先看新版摘要里的 `edge_no_layout`、`edge_geometry`、`edge_covered`、`edge_rearm`，字段解释和软件验证见 [VALIDATION.md](VALIDATION.md)。这些计数来自会话线程。只有实际摘要出现相应拒绝，才能据此决定是否改越界策略。用户最后统一做双机验收。
