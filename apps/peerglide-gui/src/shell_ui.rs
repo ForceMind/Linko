@@ -127,38 +127,43 @@ impl App {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.add_space(6.0);
 
-        if expanded && self.page == Page::Settings {
-            self.sidebar_settings_nav(ui, alpha);
-        } else {
-            self.sidebar_device_list(ui, expanded, alpha, dark);
-        }
+        ui.push_id("sidebar-body", |ui| {
+            if expanded && self.page == Page::Settings {
+                self.sidebar_settings_nav(ui, alpha);
+            } else {
+                self.sidebar_device_list(ui, expanded, alpha, dark);
+            }
+        });
 
         let align = if expanded {
             egui::Align::LEFT
         } else {
             egui::Align::Center
         };
-        ui.allocate_ui_with_layout(ui.available_size(), egui::Layout::bottom_up(align), |ui| {
-            ui.add_space(2.0);
-            if expanded {
-                ui.horizontal(|ui| {
-                    self.sidebar_footer_actions(ui, true);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let muted = tokens::faded(tokens::muted_color(dark), alpha);
-                        ui.label(RichText::new(DISPLAY_VERSION).size(11.0).color(muted));
+        ui.push_id("sidebar-footer", |ui| {
+            let layout = egui::Layout::bottom_up(align);
+            ui.allocate_ui_with_layout(ui.available_size(), layout, |ui| {
+                ui.add_space(2.0);
+                if expanded {
+                    ui.horizontal(|ui| {
+                        self.sidebar_footer_actions(ui, true);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let muted = tokens::faded(tokens::muted_color(dark), alpha);
+                            ui.label(RichText::new(DISPLAY_VERSION).size(11.0).color(muted));
+                        });
                     });
-                });
-            } else {
-                self.sidebar_footer_actions(ui, false);
-            }
-            ui.add_space(4.0);
-            let line = tokens::line_color(dark);
-            let (sep, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-            ui.painter().line_segment(
-                [sep.left_center(), sep.right_center()],
-                egui::Stroke::new(1.0, line),
-            );
+                } else {
+                    self.sidebar_footer_actions(ui, false);
+                }
+                ui.add_space(4.0);
+                let line = tokens::line_color(dark);
+                let sep_size = Vec2::new(ui.available_width(), 1.0);
+                let (sep, _) = ui.allocate_exact_size(sep_size, egui::Sense::hover());
+                ui.painter().line_segment(
+                    [sep.left_center(), sep.right_center()],
+                    egui::Stroke::new(1.0, line),
+                );
+            });
         });
     }
 
