@@ -4,7 +4,16 @@ use peerglide_platform::context::{PermissionStatus, SecureInput};
 use peerglide_platform::input_diagnostics::{InputDiagnostics, Phase};
 use peerglide_platform::{now_ms, CaptureGate, CaptureRoute, Captured};
 use peerglide_protocol::{decode, encode, Edge, InputCapabilities, Message, Motion};
-use std::{io::Write, sync::Arc, time::Duration};
+use std::{
+    io::Write,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) struct SourceCapture {
@@ -57,7 +66,7 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
     let peers = Peers::new()?;
     let mut dialer_status = crate::InputReporter::new(false);
     let mut listener_status = crate::InputReporter::new(false);
-    for close_active in [true, false] {
+    for end in [End::PeerClose, End::PacketLoss, End::Release] {
         for (source_dials, edge) in [(true, Edge::Right), (false, Edge::Left)] {
             let (source, target) = if source_dials {
                 (&mut dialer_status, &mut listener_status)
@@ -73,7 +82,7 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
                     edge,
                     native,
                     None,
-                    close_active,
+                    end,
                     source,
                 )
                 .await
@@ -92,7 +101,7 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
                 edge,
                 native,
                 Some(packet),
-                close_active,
+                end,
                 target,
             )
             .await
@@ -100,6 +109,53 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    PeerClose,
+    PacketLoss,
+    Release,
+}
+
+// Keep receiving after the cut so the test models silent loss in both
+// directions without closing either endpoint or eliciting an ICMP error.
+struct Relay {
+    address: SocketAddr,
+    blocked: Arc<AtomicBool>,
+    _task: super::Abort,
+}
+
+impl Relay {
+    async fn start(dialer: SocketAddr, listener: SocketAddr) -> Result<Self> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let address = socket.local_addr()?;
+        let blocked = Arc::new(AtomicBool::new(false));
+        let cut = Arc::clone(&blocked);
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0; 65_536];
+            while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
+                if cut.load(Ordering::Acquire) {
+                    continue;
+                }
+                let to = if from == dialer {
+                    listener
+                } else if from == listener {
+                    dialer
+                } else {
+                    continue;
+                };
+                if socket.send_to(&buffer[..len], to).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            address,
+            blocked,
+            _task: super::Abort(task),
+        })
+    }
 }
 
 struct Peers {
@@ -124,10 +180,8 @@ impl Peers {
         })
     }
 
-    async fn connect(&self) -> Result<(quinn::Connection, quinn::Connection)> {
-        let dial = self
-            .dialer
-            .connect(self.listener.local_addr()?, "peerglide.local")?;
+    async fn connect(&self, address: SocketAddr) -> Result<(quinn::Connection, quinn::Connection)> {
+        let dial = self.dialer.connect(address, "peerglide.local")?;
         let incoming = self.listener.accept().await.context("listener closed")?;
         let accept = incoming.accept()?;
         let (connected, accepted) = tokio::try_join!(dial, accept)?;
@@ -143,7 +197,7 @@ async fn exercise(
     edge: Edge,
     native: bool,
     packet: Option<Vec<u8>>,
-    close_active: bool,
+    end: End,
     reporter: &mut crate::InputReporter,
 ) -> Result<Vec<u8>> {
     let outbound = packet.is_none();
@@ -151,10 +205,17 @@ async fn exercise(
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let (publish, events) = mpsc::channel(1);
     let (installed, gate) = oneshot::channel();
-    let source_capture = outbound.then_some(SourceCapture { events, installed });
+    let source_capture = native.then_some(SourceCapture { events, installed });
     let capabilities = InputCapabilities::new(&[], true, 0, false).map_err(anyhow::Error::msg)?;
     let trial = async {
-        let (connected, accepted) = peers.connect().await?;
+        let address = peers.listener.local_addr()?;
+        let relay = if end == End::PacketLoss {
+            Some(Relay::start(peers.dialer.local_addr()?, address).await?)
+        } else {
+            None
+        };
+        let address = relay.as_ref().map_or(address, |relay| relay.address);
+        let (connected, accepted) = peers.connect(address).await?;
         let worker_dials = source_dials == outbound;
         let (worker, counterpart) = if worker_dials {
             (connected, accepted)
@@ -165,6 +226,11 @@ async fn exercise(
             let result = async {
                 let (mut tx, mut rx) = control_stream(&counterpart, !worker_dials).await?;
                 crate::exchange_hello(&mut tx, &mut rx, capabilities.clone()).await?;
+                let gate = if native {
+                    Some(gate.await.context("wait for native capture installation")?)
+                } else {
+                    None
+                };
                 let packet = if let Some(packet) = packet {
                     let lease = probe(
                         &counterpart,
@@ -176,30 +242,52 @@ async fn exercise(
                         &packet,
                     )
                     .await?;
-                    if !close_active {
+                    if end == End::Release {
                         release_receive(&mut tx, &mut rx, lease).await?;
                     }
                     packet
                 } else {
-                    let gate = gate.await.context("wait for native capture installation")?;
                     probe_source(
                         &counterpart,
                         &mut tx,
                         &mut rx,
                         edge,
-                        gate,
+                        gate.as_ref().context("missing source capture")?,
                         publish,
-                        close_active,
+                        end != End::Release,
                     )
                     .await?
                 };
-                if close_active {
-                    counterpart.close(0u8.into(), b"peer exited with active lease");
+                match end {
+                    End::PeerClose => {
+                        counterpart.close(0u8.into(), b"peer exited with active lease");
+                    }
+                    End::PacketLoss => {
+                        let relay = relay.as_ref().context("missing packet relay")?;
+                        if let Some(gate) = &gate {
+                            ensure!(
+                                matches!(
+                                    gate.route(),
+                                    Some(CaptureRoute::Remote(_) | CaptureRoute::Receiving(_))
+                                ),
+                                "expected native control to be active before the cut"
+                            );
+                        }
+                        relay.blocked.store(true, Ordering::Release);
+                        if let Some(gate) = &gate {
+                            observe_local_while_disconnected(gate, &counterpart).await?;
+                        }
+                        ensure!(
+                            matches!(counterpart.closed().await, quinn::ConnectionError::TimedOut),
+                            "scripted peer did not time out after packet loss"
+                        );
+                    }
+                    End::Release => {}
                 }
                 Ok::<_, anyhow::Error>(packet)
             }
             .await;
-            if !close_active || result.is_err() {
+            if end == End::Release || result.is_err() {
                 let _ = stop.send(true);
             }
             result
@@ -207,8 +295,8 @@ async fn exercise(
         let session = async {
             let (mut tx, mut rx) = control_stream(&worker, worker_dials).await?;
             let peer = crate::exchange_hello(&mut tx, &mut rx, capabilities.clone()).await?;
-            run_with_diagnostics(
-                worker,
+            let result = run_with_diagnostics(
+                worker.clone(),
                 tx,
                 rx,
                 Policy {
@@ -226,7 +314,17 @@ async fn exercise(
                     ..SessionControls::default()
                 },
             )
-            .await?;
+            .await;
+            if end == End::PacketLoss {
+                let error = result.expect_err("a silent connection loss must report a timeout");
+                ensure!(
+                    matches!(worker.close_reason(), Some(quinn::ConnectionError::TimedOut))
+                        && crate::reconnect::retryable(&error),
+                    "session did not preserve a retryable timeout: {error:#}"
+                );
+            } else {
+                result?;
+            }
             if native {
                 ensure!(
                     reporter.last == Some(crate::WorkerInputState::Local),
@@ -243,9 +341,29 @@ async fn exercise(
     let summary = diagnostics.snapshot(Phase::End);
     writeln!(
         std::io::stdout().lock(),
-        "first motion source_dials={source_dials} native={native} outbound={outbound} close_active={close_active} {summary}"
+        "first motion source_dials={source_dials} native={native} outbound={outbound} end={end:?} {summary}"
     )?;
     result.context("control session deadline")?
+}
+
+async fn observe_local_while_disconnected(
+    gate: &CaptureGate,
+    connection: &quinn::Connection,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            ensure!(
+                connection.close_reason().is_none(),
+                "QUIC closed before the native route returned to Local"
+            );
+            if matches!(gate.route(), Some(CaptureRoute::Local(_))) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("native route did not return to Local after packet loss")?
 }
 
 async fn control_stream(
@@ -264,7 +382,7 @@ async fn probe_source(
     tx: &mut quinn::SendStream,
     rx: &mut quinn::RecvStream,
     edge: Edge,
-    gate: CaptureGate,
+    gate: &CaptureGate,
     events: mpsc::Sender<Captured>,
     close_active: bool,
 ) -> Result<Vec<u8>> {
