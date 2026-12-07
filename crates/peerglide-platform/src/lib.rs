@@ -3346,6 +3346,43 @@ mod fresh_escape_tests {
     }
 
     #[tokio::test]
+    async fn zero_relative_motion_does_not_revoke_receive() {
+        let mut rig = Rig::new();
+        let epoch = rig.begin().await;
+        let route = CaptureRoute::Receiving(epoch);
+
+        for _ in 0..32 {
+            assert!(rig.state.movement(
+                Captured::Motion {
+                    dx: 0.0,
+                    dy: 0.0,
+                    route,
+                },
+                route,
+            ));
+        }
+        assert_eq!(
+            rig.driver.snapshot(epoch),
+            ReceiveSnapshot::Active,
+            "zero-displacement notifications requested local takeover"
+        );
+        rig.pump();
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Active);
+
+        assert!(rig.state.movement(
+            Captured::Motion {
+                dx: -1.0,
+                dy: 0.0,
+                route,
+            },
+            route,
+        ));
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Draining);
+        rig.pump();
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Retired);
+    }
+
+    #[tokio::test]
     async fn local_takeover_counts_first_trigger_without_counting_software_recovery() {
         use input_diagnostics::{InputDiagnostics, LeaseCount, Phase};
 
