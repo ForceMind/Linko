@@ -66,6 +66,7 @@ mod implementation {
     #[cfg(windows)]
     use crate::input_diagnostics::{InputDiagnostics, ReceiveCommand};
     use crate::now_ms;
+    use crate::shared_keyboard::{self, KeyOwners, Keys, LocalKey};
     use std::{
         cell::Cell,
         marker::PhantomData,
@@ -541,6 +542,18 @@ mod implementation {
         /// Include every suppressed modifier domain (old source Remote as well as
         /// new receiver Consumed), not only the current Receiving pair table.
         fn consumed_modifiers_held(&self) -> bool;
+        fn shared_keyboard(&self) -> bool {
+            false
+        }
+        fn pop_shared_key(&mut self) -> Option<LocalKey> {
+            None
+        }
+        fn shared_keys_pending(&self) -> bool {
+            false
+        }
+        /// The native loop is outside callbacks. It has drained physical client
+        /// transitions and fenced earlier effects before handing held keys back.
+        fn transfer_shared_keys(&mut self, _epoch: CaptureEpoch, _retained: &Keys) {}
         fn pointer(&mut self, point: ReceivePoint) -> Result<(), NativeFailure>;
         fn input(&mut self, event: Input) -> Result<(), NativeFailure>;
         fn leave_receiving(&mut self, epoch: CaptureEpoch) -> Result<(), NativeFailure>;
@@ -634,8 +647,13 @@ mod implementation {
                 Input::Scroll { .. } => (),
             }
         }
-        fn empty(&self) -> bool {
-            self.keys.iter().all(|word| *word == 0) && self.buttons == 0
+        fn releases_owed(&self, retained: &Keys) -> bool {
+            self.buttons != 0
+                || self
+                    .keys
+                    .iter()
+                    .zip(retained)
+                    .any(|(held, keep)| held & !keep != 0)
         }
         fn attempts(&self, event: Input) -> u8 {
             match event {
@@ -651,7 +669,7 @@ mod implementation {
                 Input::Scroll { .. } => (),
             }
         }
-        fn next_up(&self) -> Option<Input> {
+        fn next_up(&self, retained: &Keys) -> Option<Input> {
             // Release ordinary keys/buttons before modifiers. Never release-all or
             // invent an Up from the Core ledger or global/hardware key snapshots.
             (4..=0x73)
@@ -662,13 +680,17 @@ mod implementation {
                     down: false,
                 }))
                 .chain((0xe0..=0xe7).map(|usage| Input::Key { usage, down: false }))
-                .find(|event| self.held(*event) && self.attempts(*event) < RETRIES)
+                .find(|event| {
+                    let keep = matches!(event, Input::Key { usage, .. } if shared_keyboard::held(retained, *usage));
+                    !keep && self.held(*event) && self.attempts(*event) < RETRIES
+                })
         }
     }
     struct Active {
         epoch: CaptureEpoch,
         heartbeat_at: u64,
         ledger: Ledger,
+        keyboard: Option<KeyOwners>,
         draining: bool,
         protected: bool,
         detached: bool,
@@ -935,6 +957,9 @@ mod implementation {
                                         epoch,
                                         heartbeat_at: now,
                                         ledger: Ledger::default(),
+                                        keyboard: backend
+                                            .shared_keyboard()
+                                            .then(KeyOwners::default),
                                         draining: false,
                                         protected: true,
                                         detached: false,
@@ -1008,7 +1033,10 @@ mod implementation {
                 ) && self
                     .active
                     .as_ref()
-                    .is_none_or(|active| !active.ledger.held(event))
+                    .is_none_or(|active| match (event, &active.keyboard) {
+                        (Input::Key { usage, .. }, Some(keys)) => !keys.remote_held(usage),
+                        _ => !active.ledger.held(event),
+                    })
             }) {
                 return Err(ReceiveError::Invalid);
             }
@@ -1024,42 +1052,94 @@ mod implementation {
                     self.retire_epoch(epoch);
                     return Err(ReceiveError::Stale);
                 }
-                let down = matches!(
-                    event,
-                    Input::Key { down: true, .. } | Input::Button { down: true, .. }
-                );
-                let previously_held = self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.ledger.held(event));
-                // The single Native owner records a possible Down before its SDK
-                // attempt, covering partial failure or a lost/canceled async reply.
-                if down {
-                    if let Some(active) = &mut self.active {
-                        active.ledger.mark(event, true);
-                    }
-                }
-                if let Err(error) = backend.input(event) {
-                    if down && !previously_held && error == NativeFailure::BeforeSubmission {
-                        if let Some(active) = &mut self.active {
-                            active.ledger.mark(event, false);
-                        }
-                    }
-                    self.fail();
-                    self.retire();
-                    return Err(ReceiveError::Native(error));
-                }
-                if !down {
-                    if let Some(active) = &mut self.active {
-                        active.ledger.mark(event, false);
-                    }
-                }
+                self.submit_input(backend, event, false)?;
             }
             Ok(Reply::Ack(ReceiveAck::Submitted))
         }
+        fn submit_input(
+            &mut self,
+            backend: &mut impl ReceiveBackend,
+            event: Input,
+            local: bool,
+        ) -> Result<(), ReceiveError> {
+            let active = self.active.as_mut().ok_or(ReceiveError::Stale)?;
+            if let (Input::Key { usage, down }, Some(keys)) = (event, active.keyboard.as_mut()) {
+                if !keys.transition(local, usage, down) {
+                    return Ok(());
+                }
+                if !down && !active.ledger.held(event) {
+                    return Ok(());
+                }
+            }
+            let down = matches!(
+                event,
+                Input::Key { down: true, .. } | Input::Button { down: true, .. }
+            );
+            let previously_held = active.ledger.held(event);
+            // Mark a possible Down before invoking an asynchronous or
+            // uncertain SDK effect, for the original recovery path.
+            if down {
+                active.ledger.mark(event, true);
+            }
+            if let Err(error) = backend.input(event) {
+                if down && !previously_held && error == NativeFailure::BeforeSubmission {
+                    active.ledger.mark(event, false);
+                }
+                self.fail();
+                self.retire();
+                return Err(ReceiveError::Native(error));
+            }
+            if !down {
+                active.ledger.mark(event, false);
+            }
+            Ok(())
+        }
+
+        fn drain_local_keys(&mut self, backend: &mut impl ReceiveBackend) -> bool {
+            let Some(active) = self.active.as_ref() else {
+                return false;
+            };
+            if !active.protected
+                || active.detached
+                || active.keyboard.is_none()
+                || self.control.shared.phase.load(Ordering::Acquire) == FAILED
+            {
+                return false;
+            }
+            let epoch = active.epoch;
+            for _ in 0..BUDGET {
+                if !backend.source_alive() || !backend.is_current(epoch) {
+                    break;
+                }
+                let Some(key) = backend.pop_shared_key() else {
+                    return false;
+                };
+                if key.epoch == epoch
+                    && self
+                        .submit_input(
+                            backend,
+                            Input::Key {
+                                usage: key.usage,
+                                down: key.down,
+                            },
+                            true,
+                        )
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            backend.shared_keys_pending()
+        }
+
         fn cleanup(&mut self, backend: &mut impl ReceiveBackend) -> bool {
             if self.control.shared.phase.load(Ordering::Acquire) != DRAINING {
                 return false;
+            }
+            // Finish all consumed physical transitions before deciding which
+            // local pairs can survive retirement. No new shared Down is admitted.
+            if backend.shared_keys_pending() {
+                return true;
             }
             self.reclaim(backend);
             for _ in 0..BUDGET {
@@ -1075,7 +1155,8 @@ mod implementation {
                     self.priority(backend, clock);
                     return false;
                 }
-                let Some(event) = active.ledger.next_up() else {
+                let retained = active.keyboard.as_ref().map_or(&[0; 4], KeyOwners::local);
+                let Some(event) = active.ledger.next_up(retained) else {
                     break;
                 };
                 let result = backend.input(event);
@@ -1093,8 +1174,9 @@ mod implementation {
             let Some(active) = &self.active else {
                 return false;
             };
-            if !active.ledger.empty() {
-                if active.ledger.next_up().is_none() {
+            let retained = active.keyboard.as_ref().map_or(&[0; 4], KeyOwners::local);
+            if active.ledger.releases_owed(retained) {
+                if active.ledger.next_up(retained).is_none() {
                     self.fail();
                     self.control.shared.phase.store(FAILED, Ordering::Release);
                     return false;
@@ -1128,10 +1210,24 @@ mod implementation {
             if backend.consumed_modifiers_held() {
                 return false;
             }
+            if backend.shared_keys_pending() {
+                return true;
+            }
+            let retained = self.active.as_ref().and_then(|active| {
+                let local = active.keyboard.as_ref()?.local();
+                // A local key with no admitted Down is intentionally still
+                // consumed until its physical Up. Do not invent release debt.
+                Some(std::array::from_fn(|index| {
+                    local[index] & active.ledger.keys[index]
+                }))
+            });
             if backend.leave_receiving(epoch).is_err() {
                 self.fail();
                 self.control.shared.phase.store(FAILED, Ordering::Release);
                 return false;
+            }
+            if let Some(retained) = retained {
+                backend.transfer_shared_keys(epoch, &retained);
             }
             if self.poisoned {
                 if let Some(active) = &mut self.active {
@@ -1182,6 +1278,7 @@ mod implementation {
                 self.control.request_stop();
             }
             self.priority(backend, now);
+            let local_pending = self.drain_local_keys(backend);
             let mut handled = 0;
             while handled < BUDGET {
                 let clock = backend.now_ms().max(now);
@@ -1210,7 +1307,7 @@ mod implementation {
                 self.fail();
                 self.retire();
             }
-            self.cleanup(backend) || handled == BUDGET
+            self.cleanup(backend) || local_pending || handled == BUDGET
         }
     }
     impl Drop for ReceiveEngine {
@@ -1293,6 +1390,9 @@ mod implementation {
             async_failed: bool,
             async_up_failures: usize,
             failed_releases: Vec<Input>,
+            shared_keyboard: bool,
+            physical: std::collections::VecDeque<LocalKey>,
+            retained: Option<Keys>,
             #[cfg(windows)]
             scroll_injection: Option<ScrollInjection>,
         }
@@ -1320,6 +1420,9 @@ mod implementation {
                     async_failed: false,
                     async_up_failures: 0,
                     failed_releases: Vec::new(),
+                    shared_keyboard: false,
+                    physical: std::collections::VecDeque::new(),
+                    retained: None,
                     #[cfg(windows)]
                     scroll_injection: None,
                 }
@@ -1356,6 +1459,19 @@ mod implementation {
             }
             fn consumed_modifiers_held(&self) -> bool {
                 self.modifiers
+            }
+            fn shared_keyboard(&self) -> bool {
+                self.shared_keyboard
+            }
+            fn pop_shared_key(&mut self) -> Option<LocalKey> {
+                self.physical.pop_front()
+            }
+            fn shared_keys_pending(&self) -> bool {
+                !self.physical.is_empty()
+            }
+            fn transfer_shared_keys(&mut self, _epoch: CaptureEpoch, retained: &Keys) {
+                assert!(!self.pending && self.physical.is_empty());
+                self.retained = Some(*retained);
             }
             fn pointer(&mut self, _point: ReceivePoint) -> Result<(), NativeFailure> {
                 self.effects.push(Effect::Pointer);
@@ -1534,6 +1650,113 @@ mod implementation {
         }
         fn point() -> ReceivePoint {
             ReceivePoint { x: 0.5, y: 0.5 }
+        }
+
+        #[test]
+        fn shared_keyboard_retires_remote_ownership_while_preserving_the_local_hold() {
+            let (mut driver, mut engine, mut backend, _) = setup(8);
+            backend.shared_keyboard = true;
+            let epoch = begin(&mut driver, &mut engine, &mut backend, 10);
+            let usage = 0xe1;
+            backend.physical.push_back(LocalKey {
+                epoch,
+                usage,
+                down: true,
+            });
+            pump(&mut engine, &mut backend, 11);
+            assert_eq!(
+                input(
+                    &mut driver,
+                    &mut engine,
+                    &mut backend,
+                    epoch,
+                    Input::Key { usage, down: true },
+                    12
+                ),
+                Ok(ReceiveAck::Submitted)
+            );
+            assert_eq!(
+                backend
+                    .effects
+                    .iter()
+                    .filter(|effect| **effect == Effect::Key(usage, true))
+                    .count(),
+                1
+            );
+
+            engine.control().request_recovery(epoch);
+            pump(&mut engine, &mut backend, 13);
+            assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Retired);
+            assert!(!backend.effects.contains(&Effect::Key(usage, false)));
+            assert!(shared_keyboard::held(&backend.retained.unwrap(), usage));
+        }
+
+        #[test]
+        fn physical_up_queued_during_retirement_is_delivered_before_ending_the_epoch() {
+            for delayed_up in [false, true] {
+                let (mut driver, mut engine, mut backend, _) = setup(8);
+                backend.shared_keyboard = true;
+                let epoch = begin(&mut driver, &mut engine, &mut backend, 10);
+                let usage = 0xe1;
+                input(
+                    &mut driver,
+                    &mut engine,
+                    &mut backend,
+                    epoch,
+                    Input::Key { usage, down: true },
+                    11,
+                )
+                .unwrap();
+                backend.physical.push_back(LocalKey {
+                    epoch,
+                    usage,
+                    down: true,
+                });
+                pump(&mut engine, &mut backend, 12);
+                backend.pending = delayed_up;
+                if !delayed_up {
+                    backend.physical.push_back(LocalKey {
+                        epoch,
+                        usage,
+                        down: false,
+                    });
+                    pump(&mut engine, &mut backend, 13);
+                    assert!(!backend.effects.contains(&Effect::Key(usage, false)));
+                }
+                engine.control().request_recovery(epoch);
+                pump(&mut engine, &mut backend, 14);
+                if delayed_up {
+                    assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Draining);
+                    backend.physical.push_back(LocalKey {
+                        epoch,
+                        usage,
+                        down: false,
+                    });
+                    pump(&mut engine, &mut backend, 15);
+                    assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Draining);
+                    backend.pending = false;
+                    pump(&mut engine, &mut backend, 16);
+                }
+                assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Retired);
+                assert_eq!(
+                    backend
+                        .effects
+                        .iter()
+                        .filter(|effect| **effect == Effect::Key(usage, false))
+                        .count(),
+                    1
+                );
+                assert!(!shared_keyboard::held(&backend.retained.unwrap(), usage));
+                let release = backend
+                    .effects
+                    .iter()
+                    .position(|effect| *effect == Effect::Key(usage, false));
+                let leave = backend
+                    .effects
+                    .iter()
+                    .position(|effect| *effect == Effect::Leave);
+                assert!(release.unwrap() < leave.unwrap());
+            }
         }
         fn enqueue(
             driver: &mut ReceiveDriver,

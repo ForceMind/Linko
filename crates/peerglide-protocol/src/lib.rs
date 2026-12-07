@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 pub mod audio;
+pub mod input_hello;
 pub mod pairing_worker;
 pub mod peer_diagnostics;
 pub mod route_plan;
