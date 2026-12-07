@@ -15,8 +15,8 @@ fn hosted_mac_background_cursor_hides_preserves_focus_and_restores_after_exit() 
         return;
     }
 
-    let driver = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/run_mac_background_cursor.py");
+    let driver =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run_mac_background_cursor.py");
     let output = Command::new("python3")
         .arg(driver)
         .output()
