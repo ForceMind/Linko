@@ -513,12 +513,15 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                 let route = callback.route;
                 match w as u32 {
                     WM_MOUSEMOVE => {
-                        let event = if route.remote() {
-                            let mut p = POINT { x: 0, y: 0 };
-                            GetCursorPos(&mut p);
+                        let receiving = matches!(route, CaptureRoute::Receiving(_));
+                        let mut cursor = POINT { x: 0, y: 0 };
+                        // WH_MOUSE_LL supplies the proposed absolute position. A
+                        // duplicate is identifiable only with a known current point.
+                        let known = (route.remote() || receiving) && GetCursorPos(&mut cursor) != 0;
+                        let event = if route.remote() || (receiving && known) {
                             Captured::Motion {
-                                dx: (e.pt.x - p.x) as f64,
-                                dy: (e.pt.y - p.y) as f64,
+                                dx: f64::from(e.pt.x) - f64::from(cursor.x),
+                                dy: f64::from(e.pt.y) - f64::from(cursor.y),
                                 route,
                             }
                         } else {

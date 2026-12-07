@@ -2680,6 +2680,18 @@ mod hook_tests {
         let (mut s, mut rx) = state(8);
         let epoch = activate(&s);
         let route = CaptureRoute::Remote(epoch);
+        for _ in 0..32 {
+            assert!(s.movement(
+                Captured::Motion {
+                    dx: 0.0,
+                    dy: 0.0,
+                    route,
+                },
+                route
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(s.gate.is_current(route));
         assert!(s.movement(
             Captured::Motion {
                 dx: 1.0,

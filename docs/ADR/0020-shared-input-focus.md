@@ -28,6 +28,16 @@ Windows/macOS 实机用公开版 `2026.12.7-1516` 可以双向控制。用户观
 
 Mac 现有后台冻结请求在 Actions 托管桌面曾返回成功。真机光标仍会跟随，接口返回值不能证明光标外观或真实鼠标活动。Mac 接管方案需要单独的原生设计、生命周期回收和真实双机验证。参考 Oink 的输入焦点和光标所有权机制，Linko 沿用现有授权及恢复契约。
 
+## Mac 后台光标所有权方案待确认
+
+在 PR #180 的 [macOS 托管桌面探针](https://github.com/ForceMind/Linko/actions/runs/47802878651/job/146573210799) 中，`CGDisplayHideCursor` 返回 0，`CGCursorIsVisible` 仍报告可见。匹配的 `CGDisplayShowCursor` 返回 0。Apple 将指针关联和隐藏接口主要用于前台应用。现有后台 worker 取得成功返回也无法据此确认已经隐藏或冻结真实指针。[Apple Quartz 指针文档](https://developer.apple.com/library/archive/documentation/GraphicsImaging/Conceptual/QuartzDisplayServicesConceptual/Articles/MouseCursor.html)
+
+参考 Oink 固定提交的透明 AppKit 面板、后台光标所有权和冻结回执。Linko 的候选方案由 Mac worker 主线程管理非激活面板和光标所有权，现有 CGEvent tap 继续负责输入。主线程处理面板定位和资源回收，捕获回调只验证输入来源与代次、更新现有门控并入队。独立实现，不移入参考项目文件。[Oink 光标所有权实现](https://github.com/oinkvm/oink/blob/3ca82127e61f9d7106a70574a82cc63566d7a572/crates/oink-input/src/macos/cursor_owner.rs)
+
+- 只在已获两端授权、目标屏幕仍在且接收端准备完成时请求后台光标所有权。准备和撤回必须携带当前接管代次，过期回执无效。可选 CGS 符号在启动时解析并限制在本进程拥有的面板和连接上。缺少符号、准备超时或恢复不明确时，共享原生接管保持关闭，沿现有本机恢复路径清理。
+- 建立透明面板时保持其他前台应用的焦点。可见光标、鼠标与光标关联、面板与接管票据分别登记恢复责任。常规回程、急停、断网、权限撤销、屏幕消失和退出都须按实际取得的资源逐项恢复。恢复未确认时拒绝再次接管。沿用现有原生生命周期和 v5 协议。
+- 首个实现阶段只交付托管 macOS 原生生命周期原型。Actions 覆盖不支持能力、合法激活、晚到回执、正反向恢复和连续多次切换。真机 #3/C06 另验后台应用、实际光标、连续控制、多屏与热插拔。本节方案经确认后再接入 AppKit 面板及私有 CGS，当前候选尚未启用。
+
 ## 验收
 
 | 场景 | Actions 原型证据 | 原生与实机证据 |

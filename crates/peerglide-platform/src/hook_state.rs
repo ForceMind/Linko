@@ -318,12 +318,17 @@ impl HookState {
     pub(super) fn movement(&mut self, event: Captured, route: CaptureRoute) -> bool {
         use input_diagnostics::Count;
         let remote_motion = matches!(event, Captured::Motion { .. });
-        if let (Some(diagnostics), Captured::Motion { dx, dy, .. }) =
-            (self.gate.0.diagnostics.get(), event)
-        {
-            diagnostics.increment(Count::Captured);
-            if dx == 0.0 && dy == 0.0 {
-                diagnostics.increment(Count::ZeroDelta);
+        if let Captured::Motion { dx, dy, .. } = event {
+            let zero = dx == 0.0 && dy == 0.0;
+            if let Some(diagnostics) = self.gate.0.diagnostics.get().filter(|_| route.remote()) {
+                diagnostics.increment(Count::Captured);
+                if zero {
+                    diagnostics.increment(Count::ZeroDelta);
+                }
+            }
+            // A no-op must neither request takeover nor occupy the source queue.
+            if zero {
+                return true;
             }
         }
         if matches!(route, CaptureRoute::Receiving(_)) {

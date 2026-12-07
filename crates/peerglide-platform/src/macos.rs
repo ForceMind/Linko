@@ -588,7 +588,7 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                 };
             }
             5..=7 | 27 => {
-                let captured = if route.remote() {
+                let captured = if route.remote() || matches!(route, CaptureRoute::Receiving(_)) {
                     Captured::Motion {
                         dx: CGEventGetDoubleValueField(event, 4),
                         dy: CGEventGetDoubleValueField(event, 5),
@@ -1205,48 +1205,6 @@ mod tests {
         }
     }
     #[test]
-    fn hosted_background_cursor_visibility_probe() {
-        use std::io::Write;
-
-        if std::env::var_os("GITHUB_ACTIONS").is_none() {
-            return;
-        }
-
-        extern "C" {
-            fn CGCursorIsVisible() -> u32;
-            fn CGDisplayHideCursor(display: u32) -> i32;
-            fn CGDisplayShowCursor(display: u32) -> i32;
-        }
-
-        let _cursor = SOURCE_CURSOR
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        // Query and restore on the same hosted desktop. Use direct stdout so the
-        // existing workspace test logs include this observation even on success.
-        let (before, hide, hidden, show, after) = unsafe {
-            let display = CGMainDisplayID();
-            let before = CGCursorIsVisible() != 0;
-            if before {
-                let hide = CGDisplayHideCursor(display);
-                let hidden = CGCursorIsVisible() == 0;
-                let show = (hide == 0).then(|| CGDisplayShowCursor(display));
-                (before, Some(hide), hidden, show, CGCursorIsVisible() != 0)
-            } else {
-                (before, None, true, None, before)
-            }
-        };
-        writeln!(
-            std::io::stdout().lock(),
-            "Linko Quartz cursor probe: visible_before={before} hide={hide:?} hidden_after_hide={hidden} show={show:?} visible_after_restore={after}"
-        )
-        .unwrap();
-        assert!(
-            show.is_none_or(|code| code == 0),
-            "Quartz show must balance a successful hide"
-        );
-    }
-
-    #[test]
     fn key_positions_roundtrip() {
         for &(u, c) in KEYS {
             assert_eq!(to_code(u), Some(c));
@@ -1606,6 +1564,11 @@ mod tests {
         assert!(events.try_recv().is_err());
         assert_eq!(filtered_count(&diagnostics), 2);
 
+        for _ in 0..64 {
+            assert!(mouse_moved(edge, (0, 0), false));
+        }
+        assert!(events.try_recv().is_err());
+        assert_eq!(gate.route(), Some(CaptureRoute::Remote(epoch)));
         assert!(mouse_moved(Point { x: 0.0, y: 10.0 }, (-12, 3), false));
         let Captured::Motion { dx, dy, route } = events.try_recv().unwrap() else {
             panic!("expected remote motion after the handoff");
