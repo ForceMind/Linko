@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use peerglide_platform::context::{PermissionStatus, SecureInput};
 use peerglide_platform::input_diagnostics::{InputDiagnostics, Phase};
 use peerglide_platform::{now_ms, CaptureGate, CaptureRoute, Captured};
-use peerglide_protocol::{decode, encode, Edge, InputCapabilities, Message, Motion};
+use peerglide_protocol::{decode, encode, Edge, Input, InputCapabilities, Message, Motion};
 use std::{
     io::Write,
     net::SocketAddr,
@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
+
+const F13_USAGE: u16 = 0x68;
+const MIDDLE_BUTTON: u8 = 3;
 
 pub(crate) struct SourceCapture {
     pub(super) events: mpsc::Receiver<Captured>,
@@ -193,12 +196,15 @@ async fn exercise(
     reporter: &mut crate::InputReporter,
 ) -> Result<Vec<u8>> {
     let outbound = packet.is_none();
+    let check_holds = end == End::PacketLoss && native && !outbound;
     let diagnostics = Arc::new(InputDiagnostics::default());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let (publish, events) = mpsc::channel(1);
     let (installed, gate) = oneshot::channel();
     let source_capture = native.then_some(SourceCapture { events, installed });
-    let capabilities = InputCapabilities::new(&[], true, 0, false).map_err(anyhow::Error::msg)?;
+    let buttons = 1 << (MIDDLE_BUTTON - 1);
+    let capabilities =
+        InputCapabilities::new(&[F13_USAGE], true, buttons, false).map_err(anyhow::Error::msg)?;
     let trial = async {
         let address = peers.listener.local_addr()?;
         let relay = if end == End::PacketLoss {
@@ -224,7 +230,7 @@ async fn exercise(
                     None
                 };
                 let packet = if let Some(packet) = packet {
-                    let lease = probe(
+                    let first = probe(
                         &counterpart,
                         &mut tx,
                         &mut rx,
@@ -234,8 +240,10 @@ async fn exercise(
                         &packet,
                     )
                     .await?;
-                    if end == End::Release {
-                        release_receive(&mut tx, &mut rx, lease).await?;
+                    if check_holds {
+                        press_inputs_before_cut(&mut tx, first).await?;
+                    } else if end == End::Release {
+                        release_receive(&mut tx, &mut rx, first.lease).await?;
                     }
                     packet
                 } else {
@@ -267,7 +275,13 @@ async fn exercise(
                         }
                         relay.blocked.store(true, Ordering::Release);
                         if let Some(gate) = &gate {
-                            observe_local_while_disconnected(gate, &counterpart).await?;
+                            observe_local_while_disconnected(gate, &worker, check_holds).await?;
+                            if check_holds {
+                                writeln!(
+                                    std::io::stdout().lock(),
+                                    "native receive recovered after packet loss: source_dials={source_dials} key_released=true button_released=true"
+                                )?;
+                            }
                         }
                         ensure!(
                             matches!(counterpart.closed().await, quinn::ConnectionError::TimedOut),
@@ -287,7 +301,7 @@ async fn exercise(
         let session = async {
             let (mut tx, mut rx) = control_stream(&worker, worker_dials).await?;
             let peer = crate::exchange_hello(&mut tx, &mut rx, capabilities.clone()).await?;
-            let result = run_with_diagnostics(
+            run_with_diagnostics(
                 worker.clone(),
                 tx,
                 rx,
@@ -306,30 +320,31 @@ async fn exercise(
                     ..SessionControls::default()
                 },
             )
-            .await;
-            if end == End::PacketLoss {
-                let error = result.expect_err("a silent connection loss must report a timeout");
-                ensure!(
-                    matches!(
-                        worker.close_reason(),
-                        Some(quinn::ConnectionError::TimedOut)
-                    ) && crate::reconnect::retryable(&error),
-                    "session did not preserve a retryable timeout: {error:#}"
-                );
-            } else {
-                result?;
-            }
-            if native {
-                ensure!(
-                    reporter.last == Some(crate::WorkerInputState::Local),
-                    "previous native ownership was not recovered"
-                );
-            }
-            Ok::<_, anyhow::Error>(())
+            .await
         };
         let (session_result, peer_result) = tokio::join!(session, scripted_peer);
-        session_result.context("control session stopped with an error")?;
-        peer_result
+        // A failed probe requests a managed stop. Report that error before
+        // checking how the session ended, after the worker has cleaned up.
+        let packet = peer_result?;
+        if end == End::PacketLoss {
+            let error = session_result.expect_err("a silent connection loss must report a timeout");
+            ensure!(
+                matches!(
+                    worker.close_reason(),
+                    Some(quinn::ConnectionError::TimedOut)
+                ) && crate::reconnect::retryable(&error),
+                "session did not preserve a retryable timeout: {error:#}"
+            );
+        } else {
+            session_result.context("control session stopped with an error")?;
+        }
+        if native {
+            ensure!(
+                reporter.last == Some(crate::WorkerInputState::Local),
+                "previous native ownership was not recovered"
+            );
+        }
+        Ok(packet)
     };
     let result = tokio::time::timeout(Duration::from_secs(10), trial).await;
     let summary = diagnostics.snapshot(Phase::End);
@@ -343,6 +358,7 @@ async fn exercise(
 async fn observe_local_while_disconnected(
     gate: &CaptureGate,
     connection: &quinn::Connection,
+    check_holds: bool,
 ) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -350,14 +366,94 @@ async fn observe_local_while_disconnected(
                 connection.close_reason().is_none(),
                 "QUIC closed before the native route returned to Local"
             );
-            if matches!(gate.route(), Some(CaptureRoute::Local(_))) {
+            if matches!(gate.route(), Some(CaptureRoute::Local(_)))
+                && (!check_holds || injected_holds() == (false, false))
+            {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .context("native route did not return to Local after packet loss")?
+    .context("native route or held input was not restored after packet loss")?
+}
+
+// The OS readback is scoped to these two synthetic inputs on a hosted runner.
+// A down-to-up transition is required even if the native driver reports success.
+async fn press_inputs_before_cut(tx: &mut quinn::SendStream, mut cursor: Motion) -> Result<()> {
+    ensure!(
+        injected_holds() == (false, false),
+        "test inputs already held before injection"
+    );
+    let lease = cursor.lease;
+    send(tx, &Message::Ping { lease }).await?;
+    for event in [
+        Input::Key {
+            usage: F13_USAGE,
+            down: true,
+        },
+        Input::Button {
+            button: MIDDLE_BUTTON,
+            down: true,
+        },
+    ] {
+        cursor.sequence += 1;
+        send(
+            tx,
+            &Message::Input {
+                lease,
+                event,
+                cursor,
+            },
+        )
+        .await?;
+    }
+    tokio::time::timeout(Duration::from_millis(800), async {
+        while injected_holds() != (true, true) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        let (key, button) = injected_holds();
+        format!("could not observe both presses: key_down={key} button_down={button}")
+    })
+}
+
+#[cfg(windows)]
+fn injected_holds() -> (bool, bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    const VK_F13: i32 = 0x7c;
+    const VK_MBUTTON: i32 = 0x04;
+    // SAFETY: The arguments are supported virtual key codes.
+    unsafe { (GetAsyncKeyState(VK_F13) < 0, GetAsyncKeyState(VK_MBUTTON) < 0) }
+}
+
+#[cfg(target_os = "macos")]
+fn injected_holds() -> (bool, bool) {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    }
+    const SESSION_STATE: i32 = 0; // Includes synthetic events in the login session.
+    const F13: u16 = 105;
+    const MIDDLE: u32 = 2;
+    // SAFETY: Both functions query documented scalar IDs in the login session.
+    unsafe {
+        (
+            CGEventSourceKeyState(SESSION_STATE, F13),
+            CGEventSourceButtonState(SESSION_STATE, MIDDLE),
+        )
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn injected_holds() -> (bool, bool) {
+    unreachable!("native input readback requires a Windows or macOS hosted desktop");
 }
 
 async fn control_stream(
@@ -523,7 +619,7 @@ async fn probe(
     native: bool,
     diagnostics: &InputDiagnostics,
     packet: &[u8],
-) -> Result<u64> {
+) -> Result<Motion> {
     let first: Motion = decode(packet).map_err(anyhow::Error::msg)?;
     let lease = first.lease;
     send(tx, &Message::Ping { lease: 0 })
@@ -587,7 +683,7 @@ async fn probe(
     })
     .await
     .context("first motion did not reach pointer application or native cursor")?;
-    Ok(lease)
+    Ok(first)
 }
 
 async fn release_receive(
