@@ -266,6 +266,27 @@ impl Drop for WakeRegistration {
         }
     }
 }
+pub(super) fn pop_shared_key() -> Option<shared_keyboard::LocalKey> {
+    STATE.with_borrow_mut(|state| state.as_mut()?.pairs.local_keys.as_mut()?.pop())
+}
+
+pub(super) fn shared_keys_pending() -> bool {
+    STATE.with_borrow(|state| {
+        state
+            .as_ref()
+            .and_then(|state| state.pairs.local_keys.as_ref())
+            .is_some_and(|queue| !queue.is_empty())
+    })
+}
+
+pub(super) fn transfer_shared_keys(epoch: CaptureEpoch, retained: &shared_keyboard::Keys, forced: bool) {
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state.as_mut() {
+            state.transfer_shared_keys(epoch, retained, forced);
+        }
+    });
+}
+
 pub(super) fn suppressed_modifiers_held() -> bool {
     STATE.with_borrow(|state| state.as_ref().is_none_or(HookState::suppressed_modifiers))
 }
@@ -427,7 +448,9 @@ pub(super) fn capture_receiving(
             let startup_keys = initial_startup_keys();
             STARTUP_KEYS.set(startup_keys);
             let state = HookState {
-                pairs: PairLedger::default(),
+                pairs: PairLedger::with_shared_keyboard(
+                    gate.0.shared_keyboard.load(Ordering::Relaxed),
+                ),
                 stopping: false,
                 toggle_route: None,
                 tx,

@@ -422,6 +422,9 @@ struct Options {
     /// Explicit consent to receive remote input (independent of connecting/listening).
     #[arg(long)]
     allow_control: bool,
+    /// Let both keyboards type on the active target when both peers opt in.
+    #[arg(long, requires = "native")]
+    shared_keyboard: bool,
     /// Enable real OS capture/injection; without this flag the endpoint provides connection diagnostics only.
     #[arg(long)]
     native: bool,
@@ -1324,9 +1327,12 @@ async fn run_inner(
     } else {
         InputCapabilities::default()
     };
-    let offer = o.input_diagnostics && !probe;
-    let (peer_capabilities, peer_diagnostics) = exchange_hello_offer(&mut tx, &mut rx, local.clone(), offer).await?;
-    Ok::<_, anyhow::Error>((c, tx, rx, local, peer_capabilities, peer_diagnostics))
+    let offer = peerglide_protocol::input_hello::Offers {
+        diagnostics: o.input_diagnostics && !probe,
+        shared_keyboard: o.native && o.shared_keyboard && !probe,
+    };
+    let (peer_capabilities, features) = exchange_hello_features(&mut tx, &mut rx, local.clone(), offer).await?;
+    Ok::<_, anyhow::Error>((c, tx, rx, local, peer_capabilities, features))
         } => Some(result),
     };
     let Some(connected) = connected else {
@@ -1334,7 +1340,8 @@ async fn run_inner(
         e.wait_idle().await;
         return Ok(());
     };
-    let (c, mut tx, mut rx, local, peer_capabilities, peer_diagnostics) = connected?;
+    let (c, mut tx, mut rx, local, peer_capabilities, features) = connected?;
+    let peer_diagnostics = features.diagnostics;
     if *stop.borrow() {
         c.close(0u8.into(), b"supervisor stopped");
         e.wait_idle().await;
@@ -1404,6 +1411,7 @@ async fn run_inner(
             diagnostics: diagnostics.as_ref().map(|window| &window.counters),
             diagnostic_output: diagnostics.as_ref().map(|window| window.output()),
             peer_diagnostics,
+            shared_keyboard: features.shared_keyboard,
             layout: Some(&o.layout),
             file_drop: (o.managed && o.native).then_some(file_drop_control::Config {
                 controller: &o.file_drop,
@@ -1443,37 +1451,40 @@ async fn exchange_hello(
     rx: &mut quinn::RecvStream,
     local: InputCapabilities,
 ) -> Result<InputCapabilities> {
-    let (capabilities, _) = exchange_hello_offer(tx, rx, local, false).await?;
+    let (capabilities, _) =
+        exchange_hello_features(tx, rx, local, Default::default()).await?;
     Ok(capabilities)
 }
 
-/// `offer` adds the ADR-0019 diagnostics offer to Hello. Without it the
-/// bytes sent are the unchanged v5 Hello. The second result is true only
-/// when both sides offered.
+#[cfg(test)]
 async fn exchange_hello_offer(
     tx: &mut quinn::SendStream,
     rx: &mut quinn::RecvStream,
     local: InputCapabilities,
     offer: bool,
 ) -> Result<(InputCapabilities, bool)> {
-    if offer {
-        let frame = peerglide_protocol::peer_diagnostics::hello_with_offer(&local)?;
-        transport::send_frame(tx, &frame).await?;
-    } else {
-        transport::send(
-            tx,
-            &Message::Hello {
-                version: VERSION,
-                capabilities: local,
-            },
-        )
-        .await?;
-    }
+    let local_offers = peerglide_protocol::input_hello::Offers {
+        diagnostics: offer,
+        shared_keyboard: false,
+    };
+    let (peer, features) = exchange_hello_features(tx, rx, local, local_offers).await?;
+    Ok((peer, features.diagnostics))
+}
+
+async fn exchange_hello_features(
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    local: InputCapabilities,
+    offers: peerglide_protocol::input_hello::Offers,
+) -> Result<(InputCapabilities, peerglide_protocol::input_hello::Offers)> {
+    use peerglide_protocol::input_hello;
+    let outgoing = input_hello::encode_hello(&local, offers)?;
+    transport::send_frame(tx, &outgoing).await?;
     let mut buffer = [0; peerglide_protocol::MAX_FRAME];
     let receive = transport::receive_frame(rx, &mut buffer);
     let frame = tokio::time::timeout(Duration::from_secs(3), receive).await??;
     let hello = transport::decode_message(frame)?;
-    let offered = offer && peerglide_protocol::peer_diagnostics::hello_offers(frame);
+    let offered = offers.mutually_offered(input_hello::offers(frame));
     match hello {
         Message::Hello {
             version: VERSION,

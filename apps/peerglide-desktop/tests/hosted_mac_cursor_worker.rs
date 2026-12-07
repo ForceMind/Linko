@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use anyhow::{bail, ensure, Context, Result};
-use peerglide_protocol::{decode, Edge, InputCapabilities, Message, Motion, VERSION};
+use peerglide_protocol::{decode, input_hello, Edge, Input, InputCapabilities, Message, Motion, VERSION};
 use peerglide_transport as transport;
 use std::io::Write;
 use std::path::PathBuf;
@@ -18,6 +18,12 @@ struct Point {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGCursorIsVisible() -> u32;
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    fn CGEventCreateKeyboardEvent(
+        source: *const std::ffi::c_void,
+        key: u16,
+        down: bool,
+    ) -> *mut std::ffi::c_void;
     fn CGEventCreateMouseEvent(
         source: *const std::ffi::c_void,
         kind: u32,
@@ -83,7 +89,47 @@ async fn wait_visible(expected: bool) -> Result<()> {
     .with_context(|| format!("WindowServer did not report visible={expected}"))
 }
 
-async fn exercise(end: End) -> Result<()> {
+fn post_local_key(code: u16, down: bool) -> Result<()> {
+    // SAFETY: a test-only event from a separate process on the disposable host.
+    // The worker's own tagged injection is recognizable by its existing tap.
+    unsafe {
+        let event = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
+        ensure!(!event.is_null(), "cannot create test keyboard event");
+        CGEventPost(0, event);
+        CFRelease(event);
+    }
+    Ok(())
+}
+
+fn key_held(code: u16) -> bool {
+    // SAFETY: read-only query of the CoreGraphics session key state.
+    unsafe { CGEventSourceKeyState(0, code) }
+}
+
+async fn wait_key(code: u16, down: bool) -> Result<()> {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while key_held(code) != down {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("host did not expose the expected test key state")
+}
+
+async fn wait_worker(worker: &mut Worker) -> Result<()> {
+    loop {
+        if let Some(status) = worker.0.try_wait()? {
+            ensure!(
+                status.success() && visible(),
+                "worker exited without restoring the host"
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn create_fixture() -> Result<(Temporary, PathBuf, PathBuf, quinn::Endpoint)> {
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
@@ -98,6 +144,104 @@ async fn exercise(end: End) -> Result<()> {
     let source = transport::Identity::create(&source_dir)?;
     let target = transport::Identity::create(&target_dir)?;
     let endpoint = transport::endpoint("127.0.0.1:0".parse()?, &target, &source.certificate)?;
+    Ok((temp, source_dir, target_dir, endpoint))
+}
+
+async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
+    const F13: u16 = 105;
+    const F14: u16 = 107;
+    const F13_HID: u16 = 0x68;
+    ensure!(!key_held(F13) && !key_held(F14), "test keys already held");
+    let (_temp, source, target, endpoint) = create_fixture()?;
+    let mut worker = Worker(
+        Command::new(env!("CARGO_BIN_EXE_peerglide"))
+            .arg("connect")
+            .arg(endpoint.local_addr()?.to_string())
+            .arg("--identity")
+            .arg(source)
+            .arg("--peer-cert")
+            .arg(target.join("node.crt.der"))
+            .args([
+                "--bind", "127.0.0.1:0", "--native", "--managed", "--allow-control",
+                "--shared-keyboard",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()?,
+    );
+    let peer = endpoint.accept().await.context("keyboard worker did not connect")?.accept()?.await?;
+    let (mut tx, mut rx) = peer.accept_bi().await?;
+    let mut hello = [0; peerglide_protocol::MAX_FRAME];
+    let hello = transport::receive_frame(&mut rx, &mut hello).await?;
+    ensure!(input_hello::offers(hello).shared_keyboard, "worker did not offer keyboard sharing");
+    let capabilities = InputCapabilities::new(&[F13_HID], true, 0, false).map_err(anyhow::Error::msg)?;
+    transport::send_frame(
+        &mut tx,
+        &input_hello::encode_hello(
+            &capabilities,
+            input_hello::Offers { diagnostics: false, shared_keyboard: mutual },
+        )?,
+    ).await?;
+    let lease = 1;
+    transport::send(&mut tx, &Message::Acquire { lease, edge: Edge::Right, along: 0.5 }).await?;
+    ensure!(
+        matches!(transport::receive(&mut rx).await?, Message::Granted { lease: 1 }),
+        "worker did not grant receive control"
+    );
+    if !mutual {
+        post_local_key(F14, true)?;
+        let release = transport::receive(&mut rx).await;
+        post_local_key(F14, false)?;
+        ensure!(
+            matches!(release?, Message::Release { lease: 1, .. }),
+            "one-sided offer changed the old receiving takeover"
+        );
+    } else {
+        // Two sources hold the same key, and a second physical key demonstrates
+        // that the local path reached the system without ending receive control.
+        transport::send(&mut tx, &Message::Input {
+            lease,
+            event: Input::Key { usage: F13_HID, down: true },
+            cursor: Motion { lease, sequence: 1, x: 0.3, y: 0.5 },
+        }).await?;
+        wait_key(F13, true).await?;
+        post_local_key(F13, true)?;
+        post_local_key(F14, true)?;
+        let result: Result<()> = async {
+            wait_key(F14, true).await?;
+            post_local_key(F14, false)?;
+            wait_key(F14, false).await?;
+            for (sequence, down) in [(2, false), (3, true)] {
+                transport::send(&mut tx, &Message::Input {
+                    lease,
+                    event: Input::Key { usage: F13_HID, down },
+                    cursor: Motion { lease, sequence, x: 0.3, y: 0.5 },
+                }).await?;
+                transport::send(&mut tx, &Message::Ping { lease }).await?;
+                ensure!(matches!(transport::receive(&mut rx).await?, Message::Pong { lease: 1 }),
+                    "typing on the receiving computer ended the lease");
+                ensure!(key_held(F13), "remote release cleared the held local key");
+            }
+            peer.close(0u8.into(), b"hosted keyboard peer closed");
+            wait_worker(&mut worker).await?;
+            ensure!(key_held(F13), "disconnect released the still-held local key");
+            Ok(())
+        }.await;
+        post_local_key(F14, false)?;
+        post_local_key(F13, false)?;
+        wait_key(F13, false).await?;
+        result?;
+        println!("mac worker: both keyboards reached the target and physical Up remained local after disconnect");
+        return Ok(());
+    }
+    peer.close(0u8.into(), b"hosted legacy keyboard peer closed");
+    wait_worker(&mut worker).await?;
+    println!("mac worker: one-sided keyboard offer retained the old takeover");
+    Ok(())
+}
+
+async fn exercise(end: End) -> Result<()> {
+    let (_temp, source_dir, target_dir, endpoint) = create_fixture()?;
+    let source_cert = transport::read_certificate(&source_dir.join("node.crt.der"))?;
     let mut worker = Worker(
         Command::new(env!("CARGO_BIN_EXE_peerglide"))
             .arg("connect")
@@ -116,7 +260,7 @@ async fn exercise(end: End) -> Result<()> {
         .context("source worker did not connect")?
         .accept()?
         .await?;
-    transport::verify_peer(&peer, &source.certificate)?;
+    transport::verify_peer(&peer, &source_cert)?;
     let (mut tx, mut rx) = peer.accept_bi().await?;
     ensure!(
         matches!(
@@ -221,16 +365,7 @@ async fn exercise(end: End) -> Result<()> {
             .write_all(b"stop\n")?;
     }
     wait_visible(true).await?;
-    loop {
-        if let Some(status) = worker.0.try_wait()? {
-            ensure!(
-                status.success() && visible(),
-                "worker exited without restoring the host"
-            );
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_worker(&mut worker).await?;
     println!("mac worker: {end:?} received first motion with cursor hidden and restored on exit");
     Ok(())
 }
@@ -247,6 +382,11 @@ async fn hosted_worker_waits_for_cursor_and_restores_across_session_endings() ->
             .await
             .with_context(|| format!("timed out testing {end:?} on the real worker"))?
             .with_context(|| format!("{end:?} on the real worker"))?;
+    }
+    for mutual in [true, false] {
+        tokio::time::timeout(Duration::from_secs(12), keyboard_on_receiving_worker(mutual))
+            .await
+            .with_context(|| format!("timed out testing keyboard offer mutual={mutual}"))??;
     }
     Ok(())
 }

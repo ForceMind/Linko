@@ -31,7 +31,9 @@ impl HookState {
         self.gate.source_lost();
     }
     pub(super) fn suppressed_modifiers(&self) -> bool {
-        self.pairs.keys[0xe0..=0xe7].iter().any(|owner| owner.suppressed())
+        self.pairs.keys[0xe0..=0xe7]
+            .iter()
+            .any(|owner| owner.suppressed() && !matches!(owner, PairOwner::SharedLocal(_)))
             // Unknown keys cannot safely be proved non-modifiers.
             || self.pairs.unknown_debt != 0
     }
@@ -435,6 +437,81 @@ impl HookState {
         self.emit(Captured::UnsupportedInput);
         false
     }
+    fn shared_key(&mut self, usage: u16, down: bool, route: CaptureRoute) -> bool {
+        use crate::shared_keyboard::LocalKey;
+
+        let index = usize::from(usage);
+        let old = self.pairs.keys[index];
+        let epoch = match (old, route) {
+            (PairOwner::SharedLocal(epoch), _) => epoch,
+            (PairOwner::Empty, CaptureRoute::Receiving(epoch))
+                if down
+                    && (Input::Key { usage, down }).valid()
+                    && self.pairs.local_keys.is_some()
+                    && self.gate.0.receive.get().is_some_and(|control| {
+                        control.snapshot(epoch) == ReceiveSnapshot::Active
+                    }) =>
+            {
+                epoch
+            }
+            _ => return false,
+        };
+        let ctrl = self.keys.contains(&0xe0) || self.keys.contains(&0xe4);
+        let alt = self.keys.contains(&0xe2) || self.keys.contains(&0xe6);
+        if down && usage == 0x29 && ctrl && alt {
+            self.gate.disable();
+            self.emit(Captured::Emergency);
+            if matches!(old, PairOwner::Empty) {
+                self.pairs.replace(true, index, PairOwner::Consumed(route));
+            }
+            return true;
+        }
+        let Some(queue) = self.pairs.local_keys.as_mut() else {
+            return false;
+        };
+        let event = LocalKey { epoch, usage, down };
+        if down {
+            let fresh = matches!(old, PairOwner::Empty);
+            if !queue.down(event, fresh) {
+                // Up capacity is reserved. Drop a pressured repeat; for a new
+                // Down use the existing protected takeover and cleanup path.
+                return !fresh;
+            }
+            self.keys.insert(usage);
+            self.pairs.replace(true, index, PairOwner::SharedLocal(epoch));
+        } else {
+            queue.up(event);
+            self.keys.remove(&usage);
+            self.pairs.replace(true, index, PairOwner::Empty);
+        }
+        self.update_held();
+        true
+    }
+
+    pub(super) fn transfer_shared_keys(
+        &mut self,
+        epoch: CaptureEpoch,
+        retained: &crate::shared_keyboard::Keys,
+        forced: bool,
+    ) {
+        let Some(CaptureRoute::Local(local)) = self.gate.route() else {
+            return;
+        };
+        for (index, old) in self.pairs.keys.into_iter().enumerate() {
+            if matches!(old, PairOwner::SharedLocal(owner) if owner == epoch) {
+                let owner = if forced || crate::shared_keyboard::held(retained, index as u16) {
+                    PairOwner::Local(local)
+                } else {
+                    PairOwner::Consumed(CaptureRoute::Local(local))
+                };
+                self.pairs.replace(true, index, owner);
+            }
+        }
+        if let Some(queue) = &mut self.pairs.local_keys {
+            queue.transferred();
+        }
+    }
+
     #[cfg(any(windows, test))]
     pub(super) fn key(&mut self, usage: u16, down: bool) -> bool {
         self.key_routed(usage, down, self.gate.snapshot())
@@ -449,6 +526,9 @@ impl HookState {
             return self.unsupported_key(usage, down);
         }
         let route = self.stop_primary_bridge(route);
+        if self.shared_key(usage, down, route) {
+            return true;
+        }
         if let Some(block) = self.protect_pair(true, usize::from(usage), down, route) {
             return block;
         }

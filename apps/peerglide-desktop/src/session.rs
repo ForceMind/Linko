@@ -367,6 +367,8 @@ pub(super) struct SessionControls<'a> {
     pub diagnostic_output: Option<DiagnosticOutput>,
     /// Both Hellos offered the ADR-0019 diagnostics exchange.
     pub peer_diagnostics: bool,
+    /// An explicit, mutual keyboard-sharing offer on this authenticated session.
+    pub shared_keyboard: bool,
     pub layout: Option<&'a super::layout_control::Controller>,
     pub file_drop: Option<super::file_drop_control::Config<'a>>,
     pub receive_display: Option<std::sync::Arc<platform::ReceiveDisplay>>,
@@ -416,6 +418,7 @@ pub(super) async fn run_with_diagnostics(
         diagnostics,
         diagnostic_output,
         peer_diagnostics,
+        shared_keyboard,
         layout,
         file_drop,
         receive_display,
@@ -493,11 +496,12 @@ pub(super) async fn run_with_diagnostics(
     }
     let mut display_change = Box::pin(watch_display_layout(topology.as_ref()));
     let mut capture = if native {
-        match platform::capture_with_receive_display(
+        match platform::capture_with_keyboard_mode(
             itx,
             peer.clone(),
             diagnostics.cloned(),
             receive_display,
+            shared_keyboard && allow,
         ) {
             Ok(capture) => Some(capture),
             Err(error) => {

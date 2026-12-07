@@ -1,53 +1,27 @@
 //! Optional display-only diagnostics between two local diagnostic sessions
 //! (ADR-0019). `Message`, `VERSION` and `ALPN` are unchanged. A peer that
 //! does not offer the exchange in Hello never receives these frames.
-use crate::{encode, InputCapabilities, MAX_FRAME, VERSION};
+use crate::input_hello::{self, Offers};
+use crate::{encode, InputCapabilities, MAX_FRAME};
 use serde::{Deserialize, Serialize};
 
 /// Longest carried line; the GUI summary copy limit.
 pub const MAX_LINE_BYTES: usize = 1600;
-// The first draft used value 1 for reports on the input stream.
-const STREAM_OFFER: u8 = 2;
-
-#[derive(Serialize)]
-enum HelloOffer<'a> {
-    Hello {
-        version: u16,
-        capabilities: &'a InputCapabilities,
-        peer_diagnostics: u8,
-    },
-}
-
-#[derive(Deserialize)]
-enum HelloFlag {
-    Hello {
-        #[serde(default)]
-        peer_diagnostics: u8,
-    },
-}
-
 /// A v5 Hello that also offers the exchange. A v5 decoder that predates the
 /// offer ignores the extra field and reads an ordinary Hello.
 pub fn hello_with_offer(capabilities: &InputCapabilities) -> Result<Vec<u8>, serde_json::Error> {
-    encode(&HelloOffer::Hello {
-        version: VERSION,
+    input_hello::encode_hello(
         capabilities,
-        peer_diagnostics: STREAM_OFFER,
-    })
+        Offers {
+            diagnostics: true,
+            shared_keyboard: false,
+        },
+    )
 }
 
 /// True only for a Hello frame carrying the offer.
 pub fn hello_offers(frame: &[u8]) -> bool {
-    if frame.len() > MAX_FRAME {
-        return false;
-    }
-    let flag = serde_json::from_slice::<HelloFlag>(frame);
-    matches!(
-        flag,
-        Ok(HelloFlag::Hello {
-            peer_diagnostics: STREAM_OFFER
-        })
-    )
+    input_hello::offers(frame).diagnostics
 }
 
 /// Lines from the sender's diagnostic session. Each one is validated again
@@ -105,7 +79,7 @@ pub fn decode_report(frame: &[u8]) -> Option<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{decode, Message};
+    use crate::{decode, Message, VERSION};
 
     fn caps() -> InputCapabilities {
         InputCapabilities::new(&[4, 0xe0], true, 7, true).unwrap()

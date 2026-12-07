@@ -29,6 +29,8 @@ pub mod input_diagnostics;
 #[cfg(any(windows, target_os = "macos"))]
 mod pair_ledger;
 mod receive_driver;
+#[cfg(any(windows, target_os = "macos", test))]
+mod shared_keyboard;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 pub mod system_audio_capture;
 pub mod tray;
@@ -250,6 +252,8 @@ struct GateState {
     healthy: std::sync::atomic::AtomicBool,
     receive: OnceLock<ReceiveControl>,
     #[cfg(any(windows, target_os = "macos"))]
+    shared_keyboard: std::sync::atomic::AtomicBool,
+    #[cfg(any(windows, target_os = "macos"))]
     receive_display: OnceLock<Arc<ReceiveDisplay>>,
     return_pending: std::sync::atomic::AtomicBool,
     routed_target: OnceLock<RoutedTarget>,
@@ -327,6 +331,8 @@ impl Default for CaptureGate {
             control: Arc::new(AtomicU64::new(if instance == 0 { STOPPED } else { 0 })),
             healthy: std::sync::atomic::AtomicBool::new(instance != 0),
             receive: OnceLock::new(),
+            #[cfg(any(windows, target_os = "macos"))]
+            shared_keyboard: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(windows, target_os = "macos"))]
             receive_display: OnceLock::new(),
             return_pending: std::sync::atomic::AtomicBool::new(false),
@@ -1345,6 +1351,18 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
     fn consumed_modifiers_held(&self) -> bool {
         native::suppressed_modifiers_held()
     }
+    fn shared_keyboard(&self) -> bool {
+        self.gate.0.shared_keyboard.load(Ordering::Relaxed)
+    }
+    fn pop_shared_key(&mut self) -> Option<shared_keyboard::LocalKey> {
+        native::pop_shared_key()
+    }
+    fn shared_keys_pending(&self) -> bool {
+        native::shared_keys_pending()
+    }
+    fn transfer_shared_keys(&mut self, epoch: CaptureEpoch, retained: &shared_keyboard::Keys) {
+        native::transfer_shared_keys(epoch, retained, false);
+    }
     fn pointer(
         &mut self,
         point: ReceivePoint,
@@ -1401,10 +1419,11 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
         if self.inject.as_ref().is_some_and(|t| !t.discard()) {
             return Err(peerglide_actions::execution::NativeFailure::UnknownOutcome);
         }
-        self.gate
-            .leave_receiving(epoch, true)
-            .then_some(())
-            .ok_or(peerglide_actions::execution::NativeFailure::TargetLost)
+        if !self.gate.leave_receiving(epoch, true) {
+            return Err(peerglide_actions::execution::NativeFailure::TargetLost);
+        }
+        native::transfer_shared_keys(epoch, &[0; 4], true);
+        Ok(())
     }
     fn note_guard_failure(&mut self, failure: receive_driver::GuardFailure) {
         use input_diagnostics::Count;
@@ -1524,13 +1543,23 @@ pub fn capture_with_receive_display(
     diagnostics: Option<Arc<input_diagnostics::InputDiagnostics>>,
     receive_display: Option<Arc<ReceiveDisplay>>,
 ) -> Result<CaptureSession> {
-    capture_with_gate(
-        tx,
-        target,
-        diagnostics,
-        receive_display,
-        CaptureGate::default(),
-    )
+    capture_with_keyboard_mode(tx, target, diagnostics, receive_display, false)
+}
+
+/// Enable local keyboard merging only for a negotiated, authorized session.
+pub fn capture_with_keyboard_mode(
+    tx: CaptureEventSender,
+    target: InputCapabilities,
+    diagnostics: Option<Arc<input_diagnostics::InputDiagnostics>>,
+    receive_display: Option<Arc<ReceiveDisplay>>,
+    shared_keyboard: bool,
+) -> Result<CaptureSession> {
+    let gate = CaptureGate::default();
+    #[cfg(any(windows, target_os = "macos"))]
+    gate.0.shared_keyboard.store(shared_keyboard, Ordering::Relaxed);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = shared_keyboard;
+    capture_with_gate(tx, target, diagnostics, receive_display, gate)
 }
 
 /// Use the original native owner, choosing outgoing capabilities per committed route.
