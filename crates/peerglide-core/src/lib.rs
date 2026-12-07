@@ -6,6 +6,9 @@ pub mod audio_mix;
 pub mod audio_playout;
 pub mod input_owner;
 
+#[cfg(test)]
+mod shared_focus_prototype;
+
 /// Terminal reliable cursor and balanced releases; never log input payloads.
 pub struct FinishedLease {
     pub cursor: Option<Motion>,
