@@ -183,7 +183,9 @@ impl Focus {
     fn can_apply_move(&self, motion: MovePermit, now: u64) -> bool {
         self.lease_active(motion.ticket, now)
             && self.screen == Some(motion.screen)
-            && self.pointer.is_some_and(|pointer| pointer.sequence == motion.sequence)
+            && self
+                .pointer
+                .is_some_and(|pointer| pointer.sequence == motion.sequence)
     }
 
     fn timeout(&mut self, session: u64, now: u64) -> Option<Vec<(Computer, Input)>> {
@@ -281,7 +283,15 @@ impl Focus {
             .chain(
                 std::mem::take(&mut self.buttons)
                     .into_iter()
-                    .map(|(button, screen)| (screen, Input::Button { button, down: false })),
+                    .map(|(button, screen)| {
+                        (
+                            screen,
+                            Input::Button {
+                                button,
+                                down: false,
+                            },
+                        )
+                    }),
             )
             .collect()
     }
@@ -418,8 +428,20 @@ fn disconnect_releases_each_target_once_and_blocks_stale_motion_after_reconnect(
     assert!(focus.button(1, Mac, 1, true, 3).is_some());
     let released = focus.close(1);
     assert_eq!(released.len(), 2);
-    assert!(released.contains(&(Windows, Input::Key { usage: 4, down: false })));
-    assert!(released.contains(&(Windows, Input::Button { button: 1, down: false })));
+    assert!(released.contains(&(
+        Windows,
+        Input::Key {
+            usage: 4,
+            down: false
+        }
+    )));
+    assert!(released.contains(&(
+        Windows,
+        Input::Button {
+            button: 1,
+            down: false
+        }
+    )));
     assert_eq!(focus.screen, None);
     assert!(focus.close(1).is_empty());
     assert!(!focus.can_apply_move(first, 4));
@@ -491,7 +513,13 @@ fn move_activity_cannot_replace_heartbeats_and_timeout_releases_local_control() 
     }
     assert!(!focus.can_apply_move(last, peerglide_protocol::LEASE_MS));
     assert!(!focus.heartbeat(1, peerglide_protocol::LEASE_MS));
-    assert_eq!(focus.timeout(1, peerglide_protocol::LEASE_MS).unwrap().len(), 1);
+    assert_eq!(
+        focus
+            .timeout(1, peerglide_protocol::LEASE_MS)
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(focus.screen, None);
     assert!(focus.timeout(1, peerglide_protocol::LEASE_MS + 1).is_none());
 }
