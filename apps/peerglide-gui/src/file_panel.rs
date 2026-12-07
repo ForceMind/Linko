@@ -1037,9 +1037,11 @@ mod tests {
                 .iter()
                 .any(|paint| has_label(&paint.shape, label))
         };
-        assert_eq!(painted("已暂停"), confirmed, "incorrect pause badge");
-        assert_eq!(painted("可重试"), !confirmed, "incorrect retry badge");
+        let paused_badge = painted("已暂停");
+        let retry_badge = painted("可重试");
         output.drop_without_applying_deltas();
+        assert_eq!(paused_badge, confirmed, "incorrect pause badge");
+        assert_eq!(retry_badge, !confirmed, "incorrect retry badge");
     }
 
     #[test]
