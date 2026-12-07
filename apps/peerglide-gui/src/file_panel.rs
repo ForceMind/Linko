@@ -30,6 +30,7 @@ struct Active {
 struct Paused {
     pin: Pin,
     request: Request,
+    confirmed: bool,
 }
 
 enum HistoryQuery {
@@ -154,6 +155,7 @@ impl Panel {
         let paused = Paused {
             pin: active.pin.clone(),
             request,
+            confirmed: false,
         };
         self.stop(app);
         self.paused = Some(paused);
@@ -161,10 +163,11 @@ impl Panel {
     }
 
     fn resume_paused(&mut self, app: &mut App) -> Result<()> {
-        let paused = self.paused.clone().context("没有已暂停的文件任务")?;
+        let mut paused = self.paused.clone().context("没有可继续的文件任务")?;
         self.start_job(app, paused.request.clone(), Some(&paused.pin))?;
         // Starting a worker does not confirm the transfer. Keep the same
-        // continuation available if the connection or approval exchange fails.
+        // request for a retry, but retire the previous pause acknowledgement.
+        paused.confirmed = false;
         self.paused = Some(paused);
         Ok(())
     }
@@ -261,10 +264,14 @@ impl Panel {
                         format!("{local} 未能把回执送入发送队列。")
                     }
                 }
-                Event::Stopped if self.paused.is_some() => {
-                    "文件传输已暂停。继续时接收端须重新确认。".into()
+                Event::Stopped => {
+                    if let Some(paused) = &mut self.paused {
+                        paused.confirmed = true;
+                        "文件传输已暂停。继续时接收端须重新确认。".into()
+                    } else {
+                        "文件任务已停止。已暂存的数据保留。".into()
+                    }
                 }
-                Event::Stopped => "文件任务已停止。已暂存的数据保留。".into(),
                 Event::Failed => {
                     active.offer = None;
                     "传输结束，未收到成功确认。再次发送前请检查接收目录。".into()
@@ -663,6 +670,7 @@ impl Panel {
         self.source_handoff_ui(app, ui);
         if let Some(paused) = self.paused.as_ref().filter(|_| self.active.is_none()) {
             let name = task_label(&paused.request).to_owned();
+            let confirmed = paused.confirmed;
             super::desktop_style::card(ui).show(ui, |ui| {
                 let enable_resume = ready && !self.edge_active();
                 let resume =
@@ -673,16 +681,17 @@ impl Panel {
                     }
                 }
                 if let Some(progress) = self.progress {
-                    progress_meter(ui, progress, true);
+                    progress_meter(ui, progress, confirmed);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    super::desktop_style::pill(ui, "已暂停", super::desktop_style::Tone::Neutral);
-                    if ui.button("结束暂停任务").clicked() {
+                    let label = if confirmed { "已暂停" } else { "可重试" };
+                    super::desktop_style::pill(ui, label, super::desktop_style::Tone::Neutral);
+                    if ui.button("结束任务").clicked() {
                         self.paused = None;
-                        self.notice = "已结束暂停任务，接收端已暂存的数据保留。".into();
+                        self.notice = "文件任务已结束。接收端已暂存的数据保留。".into();
                     }
                 });
-                ui.weak("接收端须重新等待请求。有暂存记录时选择恢复。退出应用会清除暂停记录。");
+                ui.weak("接收端须重新等待请求。有暂存记录时选择恢复。退出应用后需重新发起任务。");
             });
         }
         if let Some(id) = self.prepared_id {
