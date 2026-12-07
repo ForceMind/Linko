@@ -429,7 +429,12 @@ fn injected_holds() -> (bool, bool) {
     const VK_F13: i32 = 0x7c;
     const VK_MBUTTON: i32 = 0x04;
     // SAFETY: The arguments are supported virtual key codes.
-    unsafe { (GetAsyncKeyState(VK_F13) < 0, GetAsyncKeyState(VK_MBUTTON) < 0) }
+    unsafe {
+        (
+            GetAsyncKeyState(VK_F13) < 0,
+            GetAsyncKeyState(VK_MBUTTON) < 0,
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
