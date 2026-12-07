@@ -283,7 +283,10 @@ mod tests {
         let mut latest = Latest::default();
         assert_eq!(latest.observe(&summary), Seen::Logged);
         assert_eq!(latest.observe(&lease), Seen::Quiet);
-        assert_eq!(latest.observe(&format!("{PEER_PREFIX}{lease}")), Seen::Quiet);
+        assert_eq!(
+            latest.observe(&format!("{PEER_PREFIX}{lease}")),
+            Seen::Quiet
+        );
         assert_eq!(latest.observe(&sample), Seen::Quiet);
         assert_eq!(latest.observe(&event), Seen::Logged);
         assert_eq!(latest.observe(&peer_summary), Seen::Quiet);

@@ -3351,7 +3351,13 @@ mod fresh_escape_tests {
 
         let mut rig = Rig::new();
         let diagnostics = Arc::new(InputDiagnostics::default());
-        assert!(rig.state.gate.0.diagnostics.set(diagnostics.clone()).is_ok());
+        assert!(rig
+            .state
+            .gate
+            .0
+            .diagnostics
+            .set(diagnostics.clone())
+            .is_ok());
 
         let epoch = rig.begin().await;
         let route = CaptureRoute::Receiving(epoch);

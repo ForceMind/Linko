@@ -564,10 +564,8 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                     // not a reliably paired key stream, and CGEventSourceKeyState
                     // reports Caps Lock as a latched toggle rather than a press.
                     if matches!(route, CaptureRoute::Receiving(_)) {
-                        s.gate.request_takeover(
-                            route,
-                            input_diagnostics::LeaseCount::InputTakeover,
-                        );
+                        s.gate
+                            .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
                         return true;
                     }
                     return false;

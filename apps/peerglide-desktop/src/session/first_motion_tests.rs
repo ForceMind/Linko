@@ -643,9 +643,10 @@ async fn probe_source(
                     route,
                 })
                 .await?;
-            let packet = tokio::time::timeout(Duration::from_millis(500), connection.read_datagram())
-                .await
-                .context("a small return-edge overshoot did not preserve forwarding")??;
+            let packet =
+                tokio::time::timeout(Duration::from_millis(500), connection.read_datagram())
+                    .await
+                    .context("a small return-edge overshoot did not preserve forwarding")??;
             let jitter: Motion = decode(&packet).map_err(anyhow::Error::msg)?;
             ensure!(
                 jitter.lease == lease && jitter.sequence == 2 && gate.is_current(route),
@@ -664,10 +665,12 @@ async fn probe_source(
                         Message::Ping { lease: active } if active == lease => {
                             send(tx, &Message::Pong { lease }).await?;
                         }
-                        Message::Release { lease: active, cursor: Some(cursor) }
-                            if active == lease
-                                && cursor.lease == lease
-                                && (3..=4).contains(&cursor.sequence) =>
+                        Message::Release {
+                            lease: active,
+                            cursor: Some(cursor),
+                        } if active == lease
+                            && cursor.lease == lease
+                            && (3..=4).contains(&cursor.sequence) =>
                         {
                             return Ok(());
                         }

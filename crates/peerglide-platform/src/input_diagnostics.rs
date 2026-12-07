@@ -730,7 +730,9 @@ mod tests {
         );
         assert!(is_lease_line(&line));
         assert!(!is_lease_line(&format!("{line} key=4")));
-        assert!(!is_lease_line(&line.replace("freeze_code=-1000", "freeze_code=unknown")));
+        assert!(!is_lease_line(
+            &line.replace("freeze_code=-1000", "freeze_code=unknown")
+        ));
         assert!(!is_summary(&line));
         assert!(!snapshot.to_string().contains("freeze_code"));
     }
