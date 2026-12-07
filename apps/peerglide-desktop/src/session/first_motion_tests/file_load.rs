@@ -37,9 +37,17 @@ pub(super) async fn verify(native: bool) -> Result<()> {
         let mut source_status = InputReporter::new(false);
         let mut target_status = InputReporter::new(false);
         let (packet, after_source) = if native {
-            let packet = exercise(&peers, source_dials, edge, native, None, end, &mut source_status)
-                .await
-                .context("source control while a file is transferring")?;
+            let packet = exercise(
+                &peers,
+                source_dials,
+                edge,
+                native,
+                None,
+                end,
+                &mut source_status,
+            )
+            .await
+            .context("source control while a file is transferring")?;
             (packet, advancing_progress(&receiver, started).await?)
         } else {
             (
@@ -89,7 +97,10 @@ pub(super) async fn verify(native: bool) -> Result<()> {
             "file completion did not reach both owners"
         );
         let file = result.file.context("verified file was not published")?;
-        assert_eq!(fs::metadata(destination.join(file.name()))?.len(), FILE_SIZE);
+        assert_eq!(
+            fs::metadata(destination.join(file.name()))?.len(),
+            FILE_SIZE
+        );
         writeln!(
             std::io::stdout().lock(),
             "input with active file transfer: source_dials={source_dials} native={native} start={started} after_source={after_source} after_target={after_target} committed=true"

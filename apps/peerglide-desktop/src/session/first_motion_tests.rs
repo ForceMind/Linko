@@ -583,7 +583,10 @@ async fn probe_source(
         .context("source capture remained Local after Granted")?;
         if end == End::ReleaseDuringTransfer {
             answer_active_heartbeats(tx, rx, lease).await?;
-            ensure!(gate.is_current(route), "source lost control during file transfer");
+            ensure!(
+                gate.is_current(route),
+                "source lost control during file transfer"
+            );
         }
         let dx = if right { width * 0.1 } else { -width * 0.1 };
         events
