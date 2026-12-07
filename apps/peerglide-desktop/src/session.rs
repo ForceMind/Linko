@@ -932,6 +932,10 @@ pub(super) async fn run_with_diagnostics(
                     Message::Denied{lease}=>{if pending.is_some_and(|request|request.lease==lease){count(Count::DeniedReceived);pending=None;edge_gate.require_interior();input_status.reporter.switch(super::WorkerSwitchState::Denied);}},
                     Message::Input{lease,event,cursor}=>{
                         count(Count::ReliableReceived);
+                        let key = matches!(event, Input::Key { .. });
+                        if let Some(diagnostics) = diagnostics.filter(|_| key) {
+                            diagnostics.increment_lease(LeaseCount::KeyReceived);
+                        }
                         if recovery.receiver.accepts(lease,now) && !local.supports(event) { bail!("peer sent input outside advertised capabilities"); }
                         let mut target_down = false;
                         let cursor = if recovery.receiver.accepts(lease, now) {
@@ -973,6 +977,9 @@ pub(super) async fn run_with_diagnostics(
                         match &result {
                             Ok(true)=>{
                                 count(Count::ReliableSubmitted);
+                                if let Some(diagnostics) = diagnostics.filter(|_| key) {
+                                    diagnostics.increment_lease(LeaseCount::KeyApplied);
+                                }
                                 if matches!(event,Input::Scroll{..}){count(Count::ScrollApplied);}
                             },
                             Err(_)=>count(Count::ReliableFailed),
@@ -1217,6 +1224,9 @@ pub(super) async fn run_with_diagnostics(
                         motion_outbox.latest=None;
                         let result=send(&mut tx,&Message::Input{lease,event,cursor}).await;
                         count(if result.is_ok(){Count::ReliableSent}else{Count::ReliableFailed});
+                        if let Some(diagnostics) = diagnostics.filter(|_| result.is_ok() && matches!(event, Input::Key { .. })) {
+                            diagnostics.increment_lease(LeaseCount::KeySent);
+                        }
                         if let (Ok(()),Input::Scroll{..})=(&result,event){count(Count::ScrollSent);}
                         result?;
                         if matches!(event, Input::Button { button: 1, down: false }) {

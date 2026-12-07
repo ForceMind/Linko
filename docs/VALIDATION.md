@@ -3322,3 +3322,5 @@ Windows 托管 Actions 的原生接收探针复用现有钩子、消息循环、
 新增本机 `KVM-LEASE/1` 行。`rx_motion` 与 `rx_input` 分别计一次首次本机移动和其他本机输入请求的接管，重复请求与软件清理不会累加。`rx_fence` 计原生接收保护状态变化后会话发出的释放，`rx_expiry` 计接收租约超时。`freeze_ok`、`freeze_err` 和 `freeze_code` 记录 Mac 源端冻结请求的结果，成功返回只表示系统接受请求。该行仅在本机诊断中显示，原有 `KVM-DIAG/5` 及对端交流保持兼容。
 
 GitHub Actions 的回环会话覆盖轻微回程方向越界后仍能转发，以及继续推过边缘时发出结束帧且连接仍可用。Windows 托管桌面在同一接收租约内走连续原生标记注入。钩子和状态机用受控测试事件核对标记绕过、一次本机接管和恢复。Mac 托管桌面输出冻结请求的实际 CoreGraphics 返回码。物理光标状态和物理接管另验。[候选检查](https://github.com/ForceMind/Linko/pull/180/checks)
+
+同版双机中，用户进一步确认 Windows→Mac 键盘可用，Mac→Windows 鼠标可用但键盘无反应。新增普通键按下与松开的 Mac 回调回归、活跃租约下可靠流转发和 Windows 原生按键状态回读。`KVM-LEASE/1` 追加 `key_cap`、`key_tx`、`key_rx`、`key_apply`，分别计当前远端路由的本机键盘回调、可靠发送、可靠接收及原生提交。按键身份及内容不进入诊断。

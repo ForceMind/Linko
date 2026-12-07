@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 mod file_load;
 
+const LETTER_USAGE: u16 = 4;
 const F13_USAGE: u16 = 0x68;
 const MIDDLE_BUTTON: u8 = 3;
 
@@ -220,8 +221,8 @@ async fn exercise(
     let (installed, gate) = oneshot::channel();
     let source_capture = native.then_some(SourceCapture { events, installed });
     let buttons = 1 << (MIDDLE_BUTTON - 1);
-    let capabilities =
-        InputCapabilities::new(&[F13_USAGE], true, buttons, false).map_err(anyhow::Error::msg)?;
+    let capabilities = InputCapabilities::new(&[LETTER_USAGE, F13_USAGE], true, buttons, false)
+        .map_err(anyhow::Error::msg)?;
     let trial = async {
         let address = peers.listener.local_addr()?;
         let relay = if end == End::PacketLoss {
@@ -368,11 +369,23 @@ async fn exercise(
                 "previous native ownership was not recovered"
             );
         }
+        if check_holds {
+            let snapshot = diagnostics.snapshot(Phase::End);
+            ensure!(
+                snapshot.lease().count(LeaseCount::KeyReceived) == 1
+                    && snapshot.lease().count(LeaseCount::KeyApplied) == 1,
+                "target did not count the key before recovering after packet loss"
+            );
+        }
         if native && outbound && end == End::Release {
             let snapshot = diagnostics.snapshot(Phase::End);
             ensure!(
                 snapshot.count(Count::EdgeReturn) == 1 && snapshot.count(Count::PeerRelease) == 1,
                 "edge return and peer release were not counted separately"
+            );
+            ensure!(
+                snapshot.lease().count(LeaseCount::KeySent) == 2,
+                "the ordinary key pair was not counted as forwarded"
             );
         }
         if cfg!(target_os = "macos") && native && outbound {
@@ -634,6 +647,9 @@ async fn probe_source(
         if !end.releases() {
             break;
         }
+        if end == End::Release && round == 1 {
+            verify_ordinary_key_forwarding(tx, rx, &events, route, motion).await?;
+        }
         if end == End::Release && round == 0 {
             let back = if right { -1.0 } else { 1.0 };
             events
@@ -727,6 +743,53 @@ async fn probe_source(
         }
     }
     first_packet.context("no granted motion packet")
+}
+
+async fn verify_ordinary_key_forwarding(
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    events: &mpsc::Sender<Captured>,
+    route: CaptureRoute,
+    mut motion: Motion,
+) -> Result<()> {
+    for down in [true, false] {
+        let event = Input::Key {
+            usage: LETTER_USAGE,
+            down,
+        };
+        motion.sequence += 1;
+        events.send(Captured::Input { event, route }).await?;
+        tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                match transport::receive(rx).await? {
+                    Message::Ping { lease } if lease == motion.lease => {
+                        send(tx, &Message::Pong { lease }).await?;
+                    }
+                    Message::Input {
+                        lease,
+                        event: forwarded,
+                        cursor,
+                    } if lease == motion.lease
+                        && forwarded == event
+                        && cursor.lease == motion.lease
+                        && cursor.sequence == motion.sequence
+                        && (cursor.x - motion.x).abs() <= f64::EPSILON
+                        && (cursor.y - motion.y).abs() <= f64::EPSILON =>
+                    {
+                        return Ok(());
+                    }
+                    _ => anyhow::bail!("ordinary key did not follow the active input lease"),
+                }
+            }
+        })
+        .await
+        .context("wait for the forwarded ordinary key")??;
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "source ordinary key forwarding: down=true up=true lease_active=true"
+    )?;
+    Ok(())
 }
 
 async fn answer_active_heartbeats(

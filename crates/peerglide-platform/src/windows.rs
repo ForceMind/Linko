@@ -394,6 +394,9 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         .as_ref()
                         .map(|callback| callback.route)
                         .unwrap_or_else(|| s.gate.snapshot());
+                    if let Some(diagnostics) = s.gate.0.diagnostics.get().filter(|_| route.remote()) {
+                        diagnostics.increment_lease(input_diagnostics::LeaseCount::KeyCaptured);
+                    }
                     let down = w as u32 == WM_KEYDOWN || w as u32 == WM_SYSKEYDOWN;
                     physical_key_routed(
                         s,
@@ -1226,6 +1229,42 @@ mod tests {
                     "the lease did not survive the marked mouse burst"
                 );
                 println!("Windows marked motion held receive lease: pressure={pressure} moves=32");
+
+                // Observe the ordinary-position key in the focused desktop, using
+                // the virtual key for that scan code in the active Windows layout.
+                let letter_vk = unsafe { MapVirtualKeyW(0x1e, MAPVK_VSC_TO_VK) } as i32;
+                ensure!(letter_vk != 0, "cannot resolve ordinary test key");
+                ensure!(
+                    unsafe {
+                        GetForegroundWindow() == target.0 && GetAsyncKeyState(letter_vk) >= 0
+                    },
+                    "keyboard probe requires its test window and a released test key"
+                );
+                ensure!(
+                    driver.heartbeat(epoch),
+                    "could not renew keyboard probe lease"
+                );
+                for down in [true, false] {
+                    ensure!(
+                        driver
+                            .input(epoch, Input::Key { usage: 4, down }, point)
+                            .await?
+                            == ReceiveAck::Submitted,
+                        "ordinary key event was not submitted"
+                    );
+                    tokio::time::timeout(Duration::from_millis(500), async {
+                        while (unsafe { GetAsyncKeyState(letter_vk) } < 0) != down {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .context("Windows desktop did not observe the ordinary key transition")?;
+                }
+                ensure!(
+                    driver.snapshot(epoch) == ReceiveSnapshot::Active,
+                    "ordinary key pair retired the receive lease"
+                );
+                println!("Windows ordinary key readback: down=true up=true lease_active=true");
                 for event in [
                     Input::Key {
                         usage: 0xe5,

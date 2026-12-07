@@ -192,15 +192,23 @@ pub enum LeaseCount {
     ReceiverExpiry,
     FreezeAccepted,
     FreezeRejected,
+    KeyCaptured,
+    KeySent,
+    KeyReceived,
+    KeyApplied,
 }
 
-const LEASE_KEYS: [&str; LeaseCount::FreezeRejected as usize + 1] = [
+const LEASE_KEYS: [&str; LeaseCount::KeyApplied as usize + 1] = [
     "rx_motion",
     "rx_input",
     "rx_fence",
     "rx_expiry",
     "freeze_ok",
     "freeze_err",
+    "key_cap",
+    "key_tx",
+    "key_rx",
+    "key_apply",
 ];
 
 #[derive(Default)]
@@ -228,7 +236,7 @@ impl fmt::Display for LeaseSnapshot {
 /// Accept only the fixed numeric record from the local worker.
 pub fn is_lease_line(line: &str) -> bool {
     let mut fields = line.split_ascii_whitespace();
-    line.len() <= 192
+    line.len() <= 256
         && !line.bytes().any(|b| b.is_ascii_control())
         && fields.next() == Some("KVM-LEASE/1")
         && held_numbers(&mut fields, &LEASE_KEYS)
@@ -718,6 +726,7 @@ mod tests {
         diagnostics.increment_lease(LeaseCount::MotionTakeover);
         diagnostics.record_cursor_freeze(0);
         diagnostics.record_cursor_freeze(-1000);
+        diagnostics.increment_lease(LeaseCount::KeySent);
         diagnostics.stop();
         diagnostics.increment_lease(LeaseCount::InputTakeover);
         diagnostics.record_cursor_freeze(0);
@@ -726,7 +735,7 @@ mod tests {
         let line = snapshot.lease().to_string();
         assert_eq!(
             line,
-            "KVM-LEASE/1 rx_motion=1 rx_input=0 rx_fence=0 rx_expiry=0 freeze_ok=1 freeze_err=1 freeze_code=-1000"
+            "KVM-LEASE/1 rx_motion=1 rx_input=0 rx_fence=0 rx_expiry=0 freeze_ok=1 freeze_err=1 key_cap=0 key_tx=1 key_rx=0 key_apply=0 freeze_code=-1000"
         );
         assert!(is_lease_line(&line));
         assert!(!is_lease_line(&format!("{line} key=4")));

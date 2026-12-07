@@ -547,6 +547,9 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
         let route = callback.route;
         match kind {
             10..=12 => {
+                if let Some(diagnostics) = s.gate.0.diagnostics.get().filter(|_| route.remote()) {
+                    diagnostics.increment_lease(input_diagnostics::LeaseCount::KeyCaptured);
+                }
                 let code = CGEventGetIntegerValueField(event, 9) as u16;
                 let usage = from_code(code);
                 if kind == 12 {
@@ -1265,9 +1268,31 @@ mod tests {
             assert!(!keyboard_event(key, true, true));
             assert!(!keyboard_event(key, false, false));
         }
-        assert!(gate.snapshot().remote());
+        let outgoing = gate.snapshot();
+        assert!(outgoing.remote());
         assert_eq!(gate.held_inputs(), 0);
         assert!(events.try_recv().is_err());
+
+        let diagnostics = Arc::new(input_diagnostics::InputDiagnostics::default());
+        assert!(gate.0.diagnostics.set(diagnostics.clone()).is_ok());
+        for down in [true, false] {
+            assert!(keyboard_event(code, down, false));
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Captured::Input {
+                    event: Input::Key { usage: 4, down: pressed },
+                    route,
+                } if pressed == down && route == outgoing
+            ));
+        }
+        assert_eq!(
+            diagnostics
+                .snapshot(input_diagnostics::Phase::End)
+                .lease()
+                .count(input_diagnostics::LeaseCount::KeyCaptured),
+            2
+        );
+        assert_eq!(gate.held_inputs(), 0);
 
         gate.disable();
         let epoch = gate.enter_receiving().unwrap();
