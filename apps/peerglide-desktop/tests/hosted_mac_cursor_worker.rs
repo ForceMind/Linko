@@ -84,8 +84,13 @@ async fn wait_visible(expected: bool) -> Result<()> {
 }
 
 async fn exercise(end: End) -> Result<()> {
-    let suffix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
-    let path = std::env::temp_dir().join(format!("linko-hosted-worker-{}-{suffix}", std::process::id()));
+    let suffix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "linko-hosted-worker-{}-{suffix}",
+        std::process::id()
+    ));
     std::fs::create_dir(&path)?;
     let temp = Temporary(path);
     let source_dir = temp.0.join("source");
@@ -105,21 +110,49 @@ async fn exercise(end: End) -> Result<()> {
             .stdin(Stdio::piped())
             .spawn()?,
     );
-    let peer = endpoint.accept().await.context("source worker did not connect")?.accept()?.await?;
+    let peer = endpoint
+        .accept()
+        .await
+        .context("source worker did not connect")?
+        .accept()?
+        .await?;
     transport::verify_peer(&peer, &source.certificate)?;
     let (mut tx, mut rx) = peer.accept_bi().await?;
     ensure!(
-        matches!(transport::receive(&mut rx).await?, Message::Hello { version: VERSION, .. }),
+        matches!(
+            transport::receive(&mut rx).await?,
+            Message::Hello {
+                version: VERSION,
+                ..
+            }
+        ),
         "worker did not send the v5 Hello"
     );
     let capabilities = InputCapabilities::new(&[], true, 0, false).map_err(anyhow::Error::msg)?;
-    transport::send(&mut tx, &Message::Hello { version: VERSION, capabilities }).await?;
+    transport::send(
+        &mut tx,
+        &Message::Hello {
+            version: VERSION,
+            capabilities,
+        },
+    )
+    .await?;
 
     let layout = peerglide_platform::read_display_layout()?;
-    let bounds = layout.displays().iter().find(|display| display.id == layout.primary())
-        .context("host primary display unavailable")?.bounds;
-    let center = Point { x: (bounds.left + bounds.right) * 0.5, y: (bounds.top + bounds.bottom) * 0.5 };
-    let edge = Point { x: bounds.right - 1.0, y: center.y };
+    let bounds = layout
+        .displays()
+        .iter()
+        .find(|display| display.id == layout.primary())
+        .context("host primary display unavailable")?
+        .bounds;
+    let center = Point {
+        x: (bounds.left + bounds.right) * 0.5,
+        y: (bounds.top + bounds.bottom) * 0.5,
+    };
+    let edge = Point {
+        x: bounds.right - 1.0,
+        y: center.y,
+    };
     let drive_edge = async {
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -164,8 +197,13 @@ async fn exercise(end: End) -> Result<()> {
             move_cursor(edge, -120.0)?;
             loop {
                 match transport::receive(&mut rx).await? {
-                    Message::Ping { lease } => transport::send(&mut tx, &Message::Pong { lease }).await?,
-                    Message::Release { lease: returned, cursor: Some(_) } if returned == lease => break,
+                    Message::Ping { lease } => {
+                        transport::send(&mut tx, &Message::Pong { lease }).await?
+                    }
+                    Message::Release {
+                        lease: returned,
+                        cursor: Some(_),
+                    } if returned == lease => break,
                     other => bail!("unexpected control while waiting for edge return: {other:?}"),
                 }
             }
@@ -175,12 +213,20 @@ async fn exercise(end: End) -> Result<()> {
         End::ManagedStop => {}
     }
     if !matches!(end, End::PeerClose) {
-        worker.0.stdin.as_mut().context("managed stop pipe unavailable")?.write_all(b"stop\n")?;
+        worker
+            .0
+            .stdin
+            .as_mut()
+            .context("managed stop pipe unavailable")?
+            .write_all(b"stop\n")?;
     }
     wait_visible(true).await?;
     loop {
         if let Some(status) = worker.0.try_wait()? {
-            ensure!(status.success() && visible(), "worker exited without restoring the host");
+            ensure!(
+                status.success() && visible(),
+                "worker exited without restoring the host"
+            );
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -198,7 +244,8 @@ async fn hosted_worker_waits_for_cursor_and_restores_across_session_endings() ->
     }
     for end in [End::Boundary, End::PeerClose, End::ManagedStop] {
         tokio::time::timeout(Duration::from_secs(12), exercise(end))
-            .await.with_context(|| format!("timed out testing {end:?} on the real worker"))?
+            .await
+            .with_context(|| format!("timed out testing {end:?} on the real worker"))?
             .with_context(|| format!("{end:?} on the real worker"))?;
     }
     Ok(())
