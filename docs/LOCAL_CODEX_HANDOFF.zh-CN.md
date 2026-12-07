@@ -8,6 +8,28 @@ run 41587053713，合并为 d8b6c54239da741e64a706fa087fa0f9a0fa7509，源码树
 
 ## 1. 先运行安全预检
 
+PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按住保护。本轮调整启动采样和回调中的重复键归属，诊断计数、软件回归范围与双机验收边界见 [验证记录](VALIDATION.md#pr-180按住普通键与跨屏准入)。
+
+文件页把暂停回执和重试入口分别记录。收到工作器的停止回执才显示「已暂停」。暂停期间收到失败或继续时断开，原文件、地址及续传编号仍可重试，状态显示「可重试」。继续仍需要接收端重新同意。随后开启不同的文件任务时清理旧任务显示的续传编号。[PR #180 的 Actions](https://github.com/ForceMind/Linko/pull/180/checks)
+
+剪贴板页在创建新共享工作器后清理上一笔本机处理结果和待拖放内容。发送或监听地址输入无效时，可改正地址或在原授权有效期内继续拖放。文本和 PNG 的重连回归沿用同一对配对身份，检查新连接不会让旧内容重新获得导入资格，新内容仍需明确同意。回归使用回环连接和内存剪贴板，真实系统剪贴板随双机统一验收。
+
+键鼠控制断开时，Mac 捕获线程在退出前最后一次请求系统重新关联光标。若系统继续拒绝，工作器报告“恢复未确认”，保留进程退出时的恢复重试。回归用例 `capture_exit_only_confirms_a_restored_source_cursor` 模拟系统先拒绝、最后一次成功或仍然失败两种结果。真机断开后光标能否实际移动、按住的键和鼠标按钮能否恢复，留待 #3/C06 双机验收。
+
+对方在键鼠租约有效时正常关闭 QUIC 连接，旧工作器会在收尾时向已关闭的连接写入 `Release`，把正常关闭报告为错误，阻断已启用的可信重连。Windows 和 macOS 的 [复现记录](https://github.com/ForceMind/Linko/actions/runs/47039374824) 均出现关闭码 0 和写入失败。修复先确认本机清理结果，再按会话错误及连接关闭原因处理。回归 `first_motion_after_grant_in_both_connection_roles` 复用同一对固定身份，在重连后分别取权。具备原生权限时，测试依次运行发送和接收会话，把合成触边后发出的首个数据报原样交给接收端，并回读系统光标位置。Windows ↔ macOS 物理跨屏仍属 #3/C06。
+
+异常掉线回归在活跃租约期间丢弃回环连接的双向 UDP 数据包。Windows 和具备权限的 macOS 运行器先确认系统收到合成键与按钮的两次按下，再断开网络，检查 QUIC 超时前原生路由和两项系统状态均已恢复。随后用原配对身份复测两个方向的取权和首移。进程冒烟另外强制结束监听进程，检查原客户端重新认证固定身份。两台实机的断网和物理输入释放留待 #3/C06。按候选提交查看 [PR #180 检查](https://github.com/ForceMind/Linko/pull/180/checks)。
+
+文件传输与键鼠并行回归沿用同一对配对身份，使用 GitHub Actions 上的两端真实文件工作器和 64 MiB 临时文件。测试记录首移前后的接收校验进度，并核对活跃租约的心跳、恢复本机控制和两端文件提交回执。Windows 和具备权限的 macOS 使用原生首移回读。双机链路的吞吐、键鼠延迟和真实设备操控留待集中验收。[候选检查](https://github.com/ForceMind/Linko/pull/180/checks)
+
+用户在 `2026.12.7-1516` 物理双机确认可以双向控制，同时报告 Mac 源端光标跟随及连接保持时控制权提前退回。候选的本机诊断新增 `KVM-LEASE/1` 以区分原生接管、接收租约回收和 Mac 冻结 API 返回结果。对端诊断保持原格式。候选分别回归小幅回程越界、可继续使用的连接、Windows 标记注入与本机接管。Mac 后台接口对真实光标的效果以及报告中哪一次释放对应本次异常仍待证据。完整光标所有权方案仍需 ADR。用户还确认本轮 Windows→Mac 键盘可以使用，Mac→Windows 鼠标可以使用但键盘无反应。普通键在 Mac 回调、可靠流和 Windows 托管桌面分段复验，本机诊断只保存各阶段数量。后续从 `key_cap`、`key_tx`、`key_rx`、`key_apply` 第一个未增长的位置继续定位。[验证记录](VALIDATION.md#pr-180-控制权提前回退与-mac-光标冻结诊断)
+
+用户已经确认新的两机输入焦点规则及 500 毫秒换手窗口。当前阶段从 [ADR-0020](ADR/0020-shared-input-focus.md) 和 `peerglide-core` 的测试原型继续。首个阶段交付仲裁和清理回归。后续原生接线必须验证屏幕上只有一个活动光标，且用户报告的 Mac 光标跟动及持续移动时退回均列入实机验收。用户进一步确认先前无反应的按键来自 Windows 本机键盘。现用版接收端会把首个本机键用来请求接管，链路仍可保持已连接。先前回退中究竟哪几次是这个原因仍需诊断依据。
+
+原生接线第一批在 Actions 复现未标记的零位移通知引发接收端提前清理。候选抑制这种事件的接管和出站队列占用，保留非零物理移动的恢复行为。macOS 托管探针的 Hide/Show 成功返回仍显示光标可见。接手时从 [验证记录](VALIDATION.md#pr-180-原生接线复现) 和 [后台光标所有权方案](ADR/0020-shared-input-focus.md#mac-后台光标所有权方案) 继续。后者已获准先做隔离原型，物理光标和移动中回退仍按 #3/C06 统一验收。
+
+Mac 隔离原型从独立分支 `mac-background-cursor-prototype` 的 `peerglide-platform/tests/mac_background_cursor.rs` 继续。现有工作区测试只在 GitHub 托管 macOS 上用临时文件构建 standalone AppKit fixture。先核对三个代次的隐藏与清理、过期代次拒绝、前台焦点和独立进程退出回读，对应 [PR #405 验证](https://github.com/ForceMind/Linko/actions/runs/47811136510/job/146601510427)。用户已批准在 PR #180 接入：从 `macos_cursor_host.rs`、`macos_background_cursor.mm` 和会话的 `advance_pending` 继续核对首包和回程、断线及退出。任何缺失能力或负面读数都在同一候选的 Actions 记录。
+
 在仓库根目录，使用已有 stable Rust（GUI 最低 1.95）和 Python 3：
 
 ```sh
@@ -1677,3 +1699,9 @@ KVM-DIAG/2 expired cap=97 zero=27 filtered=1257 full=0 deq=97 stale=0 no_lease=0
 从 `617158f` 起新建 `kvm-023-input-diagnostics-v3`，计划快进推送到 `kvm-023-native-validation` 更新 PR95。只加聚合计数，不改输入行为、协议或生命周期；详见 VALIDATION“KVM-DIAG/3”节。改动文件：`platform/input_diagnostics.rs`、`receive_driver.rs`、`lib.rs`、`windows.rs`、`desktop/session.rs`、`gui/main.rs`。本机缺 Rust，未编译；必须等精确提交 CI。
 
 下一步不变：用同一份新包两端同步 120 秒窗口物理短测，复制两端摘要。解读顺序写在 VALIDATION。旧 f8cce5d 冻结包仍是 `/2`，其摘要与新 GUI 不兼容；新候选需两端同包，权限需实际 GUI 托管 worker 复查，不要先要求重配对。Windows→Mac 滚轮失效是本轮用户新增现象：代码路径读不出缺陷，等 `wh_*`／`scr_*` 计数再定位。
+
+## PR #180：启动按键清理与触边诊断
+
+以 `roadmap-integration` 上 [PR #180](https://github.com/ForceMind/Linko/pull/180) 的实际 head 为准。官网公开候选仍是 `2026.11.30-1712`，本轮只生成 Actions 候选。基线 `34bef61` 已切换到 HID 状态采样并添加启动按键清理。本轮让被忽略的 macOS 伴随事件保留待清理标记，由已有捕获线程在采样表明松开后恢复准入。真实按住、配对按下与松开、紧急恢复和单一捕获生命周期沿用现有规则。
+
+Windows 若再报 `edge_hit=0`，先看新版摘要里的 `edge_no_layout`、`edge_geometry`、`edge_covered`、`edge_rearm`，字段解释和软件验证见 [VALIDATION.md](VALIDATION.md)。这些计数来自会话线程。只有实际摘要出现相应拒绝，才能据此决定是否改越界策略。用户最后统一做双机验收。
