@@ -2231,3 +2231,27 @@ Windows两个amd64 PE通过；Mac0.3.21 plist、图标原字节、bundle身份�
 官网 0.1.8 已部署 772c352，部署地址 https://2f4ca213.linko-63e.pages.dev，正式域名 https://linko-63e.pages.dev 的源码／版本／下载／摘要、安全头、MIME、中文404和两端各11份在线哈希回读通过。只上传网站静态白名单，浏览器未验证。Issue3/5已更新；main仍未合并。
 
 宿主通过应用菜单正常退出22，实际打开冻结23，原配对与右侧布局保留。真实GUI显示0.3.23，实际worker只读诊断确认辅助功能未授予、输入监控未授予，Secure Input未检测到；未改系统授权、未开启本轮原生键鼠。当前需要Windows更新并确认23已打开，以及用户对这个新代码身份的两项系统授权作当前确认；已分别提出最小操作／确认请求，尚未收到回复。系统认证由用户本人完成，不能把等待写成已授予或物理复测成功。当前仍无稳定开发者签名凭据，Windows未知发布者和Mac升级权限沿用没有修复，不能承诺再登记一次便永久解决。本迭代原生复测在这些外部条件前停止，冻结包不重新构建、改名或重签。
+
+
+## 2026-12-01：官网 0.1.16 与 1440 双机验收包
+
+- 应用来源为 PR #180 的 `91c17be`。Windows x64 安装程序与 macOS Apple 芯片 DMG 均取自 [Actions 46592226883](https://github.com/ForceMind/Linko/actions/runs/46592226883)。[公开预览版](https://github.com/ForceMind/Linko/releases/tag/v2026.12.1-1440)附两份 SHA-256 文件，标签已回读到该提交。
+- 官网源码 `520133f` 通过 [官网 Actions 46602402690](https://github.com/ForceMind/Linko/actions/runs/46602402690)。Cloudflare Pages 生产部署 [63216e5a](https://63216e5a.linko-63e.pages.dev/) 的版本为 0.1.16。[Pages 域名](https://linko-63e.pages.dev/)和[正式域名](https://linko.xincreates.com/)的首页、下载链接和发布清单均与 Actions 产物吻合。
+- 两条 GitHub 原链的匿名 HEAD 均返回 HTTP 200。官网已配置的备用线路完成匿名全量下载，Windows 35,611,682 字节、macOS 50,064,288 字节，两个 SHA-256 均与 CI 原件、GitHub 公开附件元数据及官网清单一致。
+- 双机实测仍按 #3/C06 由用户统一验收。
+
+
+## 2026-12-03：官网 0.1.17 与 1358 双机验收包
+
+- 应用来源为 PR #180 的 `a482936`（全平台 13/13 Actions 通过，含 [Rust CI 47046545120](https://github.com/ForceMind/Linko/actions/runs/47046545120)、[GUI memory diagnostics 47046545247](https://github.com/ForceMind/Linko/actions/runs/47046545247) 与 [Pinned pairing upstream qualification 47046545303](https://github.com/ForceMind/Linko/actions/runs/47046545303)）。Windows x64 安装程序与 macOS Apple 芯片 DMG 均直接复用 [Actions 47046545120](https://github.com/ForceMind/Linko/actions/runs/47046545120) 原包，未重打包。[公开预览版 v2026.12.3-1358](https://github.com/ForceMind/Linko/releases/tag/v2026.12.3-1358) 附两份 `.sha256` 文件，标签指向 `a482936cb557f005b62787a32777776d0b7884ea`，四份资产服务端摘要均与 CI 原件一致。
+- 官网源码 `2856dbe`（PR #402）通过 [官网 Actions 47100099916](https://github.com/ForceMind/Linko/actions/runs/47100099916)（构建记录 `sourceCommit=ad7e581ba6364a1d9828ad085b24ed77c16b0b5f`）。Cloudflare Pages 生产部署 [0fe2c7a6](https://0fe2c7a6.linko-63e.pages.dev/) 的版本为 `0.1.17`。[Pages 域名](https://linko-63e.pages.dev/)、[部署快照](https://0fe2c7a6.linko-63e.pages.dev/) 与 [正式域名](https://linko.xincreates.com/) 均完成 11 份线上资源哈希、MIME、CSP、`nosniff` 与中文 404 回读校验，与 Actions 产物一致。未执行浏览器验收。
+- GitHub 原链与官网 `gh-proxy.org` 备用线路均完成匿名全量下载校验：macOS `Linko-2026.12.3-1358-darwin-arm64.dmg` 为 `50,009,614` 字节（SHA-256 `a2b47202a815b13feb0115cfe5c45462d65d5efbaea6e26d5528d6f44eacb73f`），Windows `Linko-2026.12.3-1358-windows-amd64-setup.exe` 为 `35,615,492` 字节（SHA-256 `306f68881a613524513739cb82af493fdb9c7289be47168881de521467e46d9e`），全部与 CI 原件、GitHub 附件摘要及官网清单一致。
+- PR #402 同步 PR #180 `4bb94bc` 的 `Cargo.lock`（`pin-project-lite` `0.2.17` → `0.2.19`）以关闭 RustSec yanked 告警，不改已部署静态官网产物。
+- 双机实测与真实跨屏体验仍按 #3/C06 由用户统一验收。
+
+## 2026-12-07 官网 0.1.18 与 1516 双机验收包
+
+- [PR #180](https://github.com/ForceMind/Linko/pull/180) 的 `71ac17b5359b0676d765ca5fdc04384d999d7b6d` 通过 13 项 Actions 检查。Windows x64 安装程序和 Apple 芯片 Mac DMG 直接复用 [Actions 47770486190](https://github.com/ForceMind/Linko/actions/runs/47770486190) 的两份安装产物。[GitHub 预览版 v2026.12.7-1516](https://github.com/ForceMind/Linko/releases/tag/v2026.12.7-1516) 的标签指向该应用提交，两个安装文件及各自的 `.sha256` 附件均通过服务端摘要回读。
+- [PR #402](https://github.com/ForceMind/Linko/pull/402) 的官网源码 `d3531ca` 通过 [官网 Actions 47774585008](https://github.com/ForceMind/Linko/actions/runs/47774585008)，静态产物清单记录的构建提交为 `e299450cfb22f3251dde0dce7557407d087b3f6c`。Cloudflare Pages 生产部署 [81908919](https://81908919.linko-63e.pages.dev/) 与 [正式域名](https://linko.xincreates.com/) 和 [Pages 域名](https://linko-63e.pages.dev/) 均通过 11 份线上资源哈希、MIME、CSP、`nosniff` 与中文 404 回读。
+- 两条 GitHub 原链均无认证完整下载，HTTP 200。Windows 安装程序 35,616,608 字节，SHA-256 `482fecb49233f9003fb09c77b885a57b2c6bb894a308659d78f46e7828b7f335`。Mac DMG 49,952,394 字节，SHA-256 `eb3027212cd3c878fd42a902e723b9d819036186864fe4af04b79a891e11c32d`。摘要与公开附件、官网清单和 CI 原件一致。两条既有备用线路匿名 HEAD 均返回 HTTP 200。
+- Windows ↔ macOS 双机实测仍由用户按 #3/C06 验收。

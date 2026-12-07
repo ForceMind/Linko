@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { validInstallerRelease } from './dist/download-platform.js';
 
 const root = fileURLToPath(new URL('./dist/', import.meta.url));
 const manifest = JSON.parse(await readFile(join(root, 'asset-manifest.json'), 'utf8'));
@@ -36,14 +37,27 @@ for (const name of files) {
 }
 const homepage = await readFile(join(root, 'index.html'), 'utf8');
 assert.equal([...homepage.matchAll(/<h1\b/g)].length, 1);
-assert(homepage.includes('0.3.23') && /开发|预览/.test(homepage));
+const release = JSON.parse(await readFile(join(root, 'release.json'), 'utf8'));
+assert(validInstallerRelease(release), 'Installer metadata must bind platform, format and version');
+assert(homepage.includes(release.version) && /开发|预览/.test(homepage));
+assert.equal(manifest.appVersion, release.version);
 assert(/GitHub/.test(homepage));
 console.log(`PASS: ${files.length} public hashes, asset size, Chinese pages, local links/anchors, external targets and private-data checks`);
 
-const release = JSON.parse(await readFile(join(root, 'release.json'), 'utf8'));
 for (const download of release.downloads) {
-  assert(homepage.includes(`href="https://gh-proxy.org/${download.url}"`), 'Proxy must prefix the exact public release URL');
-  assert(homepage.includes(`href="${download.url}"`), 'Keep GitHub original download');
+  const card = homepage.match(new RegExp(`<article[^>]+data-platform="${download.platform}"[^>]*>[\\s\\S]*?</article>`))?.[0];
+  assert(card?.includes(`href="https://gh-proxy.org/${download.url}"`), 'Proxy must prefix the exact public release URL');
+  assert(card.includes(`data-download-link aria-label=`) && card.includes(`href="${download.url}"`), 'Keep the matching GitHub installer in each card');
+}
+for (const wrongUrl of [
+  release.downloads[1].url,
+  release.downloads[0].url.replace(release.version, '2000.1.1-0000'),
+  release.downloads[0].url.replace(/\.[^.]+$/, '.zip'),
+  'https://github.com/ForceMind/Linko/actions/runs/1/artifacts/2',
+]) {
+  const wrong = structuredClone(release);
+  wrong.downloads[0].url = wrongUrl;
+  assert(!validInstallerRelease(wrong), 'Mismatched downloads must use static fallbacks');
 }
 assert(!files.includes('_worker.js') && !files.includes('_routes.json'), 'Site must not deploy download Functions');
 assert(!homepage.includes('href="/download/'), 'Retired self-hosted download route');
