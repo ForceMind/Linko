@@ -124,7 +124,10 @@ mod tests {
     fn every_consumed_down_has_room_for_its_up_under_repeat_pressure() {
         let mut queue = LocalKeyQueue::new();
         let down = LocalKey {
-            epoch: CaptureEpoch { instance: 1, generation: 1 },
+            epoch: CaptureEpoch {
+                instance: 1,
+                generation: 1,
+            },
             usage: 4,
             down: true,
         };
@@ -133,7 +136,10 @@ mod tests {
             assert!(queue.down(down, false));
         }
         assert!(!queue.down(down, false));
-        queue.up(LocalKey { down: false, ..down });
+        queue.up(LocalKey {
+            down: false,
+            ..down
+        });
         for _ in 0..CAPACITY - 1 {
             assert!(queue.pop().unwrap().down);
         }

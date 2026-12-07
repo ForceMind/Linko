@@ -648,8 +648,12 @@ mod implementation {
             }
         }
         fn releases_owed(&self, retained: &Keys) -> bool {
-            self.buttons != 0 ||
-                self.keys.iter().zip(retained).any(|(held, keep)| held & !keep != 0)
+            self.buttons != 0
+                || self
+                    .keys
+                    .iter()
+                    .zip(retained)
+                    .any(|(held, keep)| held & !keep != 0)
         }
         fn attempts(&self, event: Input) -> u8 {
             match event {
@@ -953,7 +957,9 @@ mod implementation {
                                         epoch,
                                         heartbeat_at: now,
                                         ledger: Ledger::default(),
-                                        keyboard: backend.shared_keyboard().then(KeyOwners::default),
+                                        keyboard: backend
+                                            .shared_keyboard()
+                                            .then(KeyOwners::default),
                                         draining: false,
                                         protected: true,
                                         detached: false,
@@ -1024,12 +1030,13 @@ mod implementation {
                 matches!(
                     event,
                     Input::Key { down: false, .. } | Input::Button { down: false, .. }
-                ) && self.active.as_ref().is_none_or(|active| {
-                    match (event, &active.keyboard) {
+                ) && self
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| match (event, &active.keyboard) {
                         (Input::Key { usage, .. }, Some(keys)) => !keys.remote_held(usage),
                         _ => !active.ledger.held(event),
-                    }
-                })
+                    })
             }) {
                 return Err(ReceiveError::Invalid);
             }
@@ -1109,7 +1116,14 @@ mod implementation {
                 };
                 if key.epoch == epoch
                     && self
-                        .submit_input(backend, Input::Key { usage: key.usage, down: key.down }, true)
+                        .submit_input(
+                            backend,
+                            Input::Key {
+                                usage: key.usage,
+                                down: key.down,
+                            },
+                            true,
+                        )
                         .is_err()
                 {
                     break;
@@ -1203,7 +1217,9 @@ mod implementation {
                 let local = active.keyboard.as_ref()?.local();
                 // A local key with no admitted Down is intentionally still
                 // consumed until its physical Up. Do not invent release debt.
-                Some(std::array::from_fn(|index| local[index] & active.ledger.keys[index]))
+                Some(std::array::from_fn(|index| {
+                    local[index] & active.ledger.keys[index]
+                }))
             });
             if backend.leave_receiving(epoch).is_err() {
                 self.fail();
@@ -1642,13 +1658,31 @@ mod implementation {
             backend.shared_keyboard = true;
             let epoch = begin(&mut driver, &mut engine, &mut backend, 10);
             let usage = 0xe1;
-            backend.physical.push_back(LocalKey { epoch, usage, down: true });
+            backend.physical.push_back(LocalKey {
+                epoch,
+                usage,
+                down: true,
+            });
             pump(&mut engine, &mut backend, 11);
             assert_eq!(
-                input(&mut driver, &mut engine, &mut backend, epoch, Input::Key { usage, down: true }, 12),
+                input(
+                    &mut driver,
+                    &mut engine,
+                    &mut backend,
+                    epoch,
+                    Input::Key { usage, down: true },
+                    12
+                ),
                 Ok(ReceiveAck::Submitted)
             );
-            assert_eq!(backend.effects.iter().filter(|effect| **effect == Effect::Key(usage, true)).count(), 1);
+            assert_eq!(
+                backend
+                    .effects
+                    .iter()
+                    .filter(|effect| **effect == Effect::Key(usage, true))
+                    .count(),
+                1
+            );
 
             engine.control().request_recovery(epoch);
             pump(&mut engine, &mut backend, 13);
@@ -1664,12 +1698,28 @@ mod implementation {
                 backend.shared_keyboard = true;
                 let epoch = begin(&mut driver, &mut engine, &mut backend, 10);
                 let usage = 0xe1;
-                input(&mut driver, &mut engine, &mut backend, epoch, Input::Key { usage, down: true }, 11).unwrap();
-                backend.physical.push_back(LocalKey { epoch, usage, down: true });
+                input(
+                    &mut driver,
+                    &mut engine,
+                    &mut backend,
+                    epoch,
+                    Input::Key { usage, down: true },
+                    11,
+                )
+                .unwrap();
+                backend.physical.push_back(LocalKey {
+                    epoch,
+                    usage,
+                    down: true,
+                });
                 pump(&mut engine, &mut backend, 12);
                 backend.pending = delayed_up;
                 if !delayed_up {
-                    backend.physical.push_back(LocalKey { epoch, usage, down: false });
+                    backend.physical.push_back(LocalKey {
+                        epoch,
+                        usage,
+                        down: false,
+                    });
                     pump(&mut engine, &mut backend, 13);
                     assert!(!backend.effects.contains(&Effect::Key(usage, false)));
                 }
@@ -1677,17 +1727,34 @@ mod implementation {
                 pump(&mut engine, &mut backend, 14);
                 if delayed_up {
                     assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Draining);
-                    backend.physical.push_back(LocalKey { epoch, usage, down: false });
+                    backend.physical.push_back(LocalKey {
+                        epoch,
+                        usage,
+                        down: false,
+                    });
                     pump(&mut engine, &mut backend, 15);
                     assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Draining);
                     backend.pending = false;
                     pump(&mut engine, &mut backend, 16);
                 }
                 assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Retired);
-                assert_eq!(backend.effects.iter().filter(|effect| **effect == Effect::Key(usage, false)).count(), 1);
+                assert_eq!(
+                    backend
+                        .effects
+                        .iter()
+                        .filter(|effect| **effect == Effect::Key(usage, false))
+                        .count(),
+                    1
+                );
                 assert!(!shared_keyboard::held(&backend.retained.unwrap(), usage));
-                let release = backend.effects.iter().position(|effect| *effect == Effect::Key(usage, false));
-                let leave = backend.effects.iter().position(|effect| *effect == Effect::Leave);
+                let release = backend
+                    .effects
+                    .iter()
+                    .position(|effect| *effect == Effect::Key(usage, false));
+                let leave = backend
+                    .effects
+                    .iter()
+                    .position(|effect| *effect == Effect::Leave);
                 assert!(release.unwrap() < leave.unwrap());
             }
         }

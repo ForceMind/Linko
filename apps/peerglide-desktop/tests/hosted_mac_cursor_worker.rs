@@ -1,7 +1,9 @@
 #![cfg(target_os = "macos")]
 
 use anyhow::{bail, ensure, Context, Result};
-use peerglide_protocol::{decode, input_hello, Edge, Input, InputCapabilities, Message, Motion, VERSION};
+use peerglide_protocol::{
+    decode, input_hello, Edge, Input, InputCapabilities, Message, Motion, VERSION,
+};
 use peerglide_transport as transport;
 use std::io::Write;
 use std::path::PathBuf;
@@ -162,29 +164,57 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
             .arg("--peer-cert")
             .arg(target.join("node.crt.der"))
             .args([
-                "--bind", "127.0.0.1:0", "--native", "--managed", "--allow-control",
+                "--bind",
+                "127.0.0.1:0",
+                "--native",
+                "--managed",
+                "--allow-control",
                 "--shared-keyboard",
             ])
             .stdin(Stdio::piped())
             .spawn()?,
     );
-    let peer = endpoint.accept().await.context("keyboard worker did not connect")?.accept()?.await?;
+    let peer = endpoint
+        .accept()
+        .await
+        .context("keyboard worker did not connect")?
+        .accept()?
+        .await?;
     let (mut tx, mut rx) = peer.accept_bi().await?;
     let mut hello = [0; peerglide_protocol::MAX_FRAME];
     let hello = transport::receive_frame(&mut rx, &mut hello).await?;
-    ensure!(input_hello::offers(hello).shared_keyboard, "worker did not offer keyboard sharing");
-    let capabilities = InputCapabilities::new(&[F13_HID], true, 0, false).map_err(anyhow::Error::msg)?;
+    ensure!(
+        input_hello::offers(hello).shared_keyboard,
+        "worker did not offer keyboard sharing"
+    );
+    let capabilities =
+        InputCapabilities::new(&[F13_HID], true, 0, false).map_err(anyhow::Error::msg)?;
     transport::send_frame(
         &mut tx,
         &input_hello::encode_hello(
             &capabilities,
-            input_hello::Offers { diagnostics: false, shared_keyboard: mutual },
+            input_hello::Offers {
+                diagnostics: false,
+                shared_keyboard: mutual,
+            },
         )?,
-    ).await?;
+    )
+    .await?;
     let lease = 1;
-    transport::send(&mut tx, &Message::Acquire { lease, edge: Edge::Right, along: 0.5 }).await?;
+    transport::send(
+        &mut tx,
+        &Message::Acquire {
+            lease,
+            edge: Edge::Right,
+            along: 0.5,
+        },
+    )
+    .await?;
     ensure!(
-        matches!(transport::receive(&mut rx).await?, Message::Granted { lease: 1 }),
+        matches!(
+            transport::receive(&mut rx).await?,
+            Message::Granted { lease: 1 }
+        ),
         "worker did not grant receive control"
     );
     if !mutual {
@@ -198,11 +228,23 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
     } else {
         // Two sources hold the same key, and a second physical key demonstrates
         // that the local path reached the system without ending receive control.
-        transport::send(&mut tx, &Message::Input {
-            lease,
-            event: Input::Key { usage: F13_HID, down: true },
-            cursor: Motion { lease, sequence: 1, x: 0.3, y: 0.5 },
-        }).await?;
+        transport::send(
+            &mut tx,
+            &Message::Input {
+                lease,
+                event: Input::Key {
+                    usage: F13_HID,
+                    down: true,
+                },
+                cursor: Motion {
+                    lease,
+                    sequence: 1,
+                    x: 0.3,
+                    y: 0.5,
+                },
+            },
+        )
+        .await?;
         wait_key(F13, true).await?;
         post_local_key(F13, true)?;
         post_local_key(F14, true)?;
@@ -211,21 +253,42 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
             post_local_key(F14, false)?;
             wait_key(F14, false).await?;
             for (sequence, down) in [(2, false), (3, true)] {
-                transport::send(&mut tx, &Message::Input {
-                    lease,
-                    event: Input::Key { usage: F13_HID, down },
-                    cursor: Motion { lease, sequence, x: 0.3, y: 0.5 },
-                }).await?;
+                transport::send(
+                    &mut tx,
+                    &Message::Input {
+                        lease,
+                        event: Input::Key {
+                            usage: F13_HID,
+                            down,
+                        },
+                        cursor: Motion {
+                            lease,
+                            sequence,
+                            x: 0.3,
+                            y: 0.5,
+                        },
+                    },
+                )
+                .await?;
                 transport::send(&mut tx, &Message::Ping { lease }).await?;
-                ensure!(matches!(transport::receive(&mut rx).await?, Message::Pong { lease: 1 }),
-                    "typing on the receiving computer ended the lease");
+                ensure!(
+                    matches!(
+                        transport::receive(&mut rx).await?,
+                        Message::Pong { lease: 1 }
+                    ),
+                    "typing on the receiving computer ended the lease"
+                );
                 ensure!(key_held(F13), "remote release cleared the held local key");
             }
             peer.close(0u8.into(), b"hosted keyboard peer closed");
             wait_worker(&mut worker).await?;
-            ensure!(key_held(F13), "disconnect released the still-held local key");
+            ensure!(
+                key_held(F13),
+                "disconnect released the still-held local key"
+            );
             Ok(())
-        }.await;
+        }
+        .await;
         post_local_key(F14, false)?;
         post_local_key(F13, false)?;
         wait_key(F13, false).await?;
@@ -384,9 +447,12 @@ async fn hosted_worker_waits_for_cursor_and_restores_across_session_endings() ->
             .with_context(|| format!("{end:?} on the real worker"))?;
     }
     for mutual in [true, false] {
-        tokio::time::timeout(Duration::from_secs(12), keyboard_on_receiving_worker(mutual))
-            .await
-            .with_context(|| format!("timed out testing keyboard offer mutual={mutual}"))??;
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            keyboard_on_receiving_worker(mutual),
+        )
+        .await
+        .with_context(|| format!("timed out testing keyboard offer mutual={mutual}"))??;
     }
     Ok(())
 }

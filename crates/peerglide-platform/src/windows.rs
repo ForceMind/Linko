@@ -148,7 +148,11 @@ pub(super) fn shared_keys_pending() -> bool {
     })
 }
 
-pub(super) fn transfer_shared_keys(epoch: CaptureEpoch, retained: &shared_keyboard::Keys, forced: bool) {
+pub(super) fn transfer_shared_keys(
+    epoch: CaptureEpoch,
+    retained: &shared_keyboard::Keys,
+    forced: bool,
+) {
     STATE.with_borrow_mut(|state| {
         if let Some(state) = state.as_mut() {
             state.transfer_shared_keys(epoch, retained, forced);
@@ -1374,14 +1378,22 @@ mod tests {
 
     async fn hosted_key(wake: &ReceiveWake, usage: u16, down: bool) -> Result<bool> {
         let (reply, received) = tokio::sync::oneshot::channel();
-        assert!(wake.hosted_key.lock().unwrap().replace((usage, down, reply)).is_none());
+        assert!(wake
+            .hosted_key
+            .lock()
+            .unwrap()
+            .replace((usage, down, reply))
+            .is_none());
         wake.wake();
         Ok(tokio::time::timeout(Duration::from_secs(1), received).await??)
     }
 
     async fn hosted_shared_keyboard() -> Result<()> {
         const RSHIFT: u16 = 0xe5;
-        ensure!(native_test_holds() == (false, false), "keyboard baseline is not clear");
+        ensure!(
+            native_test_holds() == (false, false),
+            "keyboard baseline is not clear"
+        );
         let (events, _input) = capture_event_channel();
         let gate = CaptureGate::default();
         gate.0.shared_keyboard.store(true, Ordering::Relaxed);
@@ -1391,7 +1403,13 @@ mod tests {
             receive_driver::channel(128, Arc::new(move || notify.wake()), Some(&gate))?;
         let control = driver.control();
         assert!(gate.0.receive.set(control.clone()).is_ok());
-        let thread = capture_receiving(events, gate.clone(), input_capabilities(), engine, wake.clone())?;
+        let thread = capture_receiving(
+            events,
+            gate.clone(),
+            input_capabilities(),
+            engine,
+            wake.clone(),
+        )?;
         let mut session = CaptureSession {
             gate,
             _thread: thread,
@@ -1424,7 +1442,10 @@ mod tests {
         }.await;
         let shutdown = session.shutdown();
         if result.is_err() && native_test_holds().0 {
-            let _ = inject(Input::Key { usage: RSHIFT, down: false });
+            let _ = inject(Input::Key {
+                usage: RSHIFT,
+                down: false,
+            });
         }
         result?;
         shutdown?;

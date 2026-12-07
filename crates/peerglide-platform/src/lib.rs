@@ -1556,7 +1556,9 @@ pub fn capture_with_keyboard_mode(
 ) -> Result<CaptureSession> {
     let gate = CaptureGate::default();
     #[cfg(any(windows, target_os = "macos"))]
-    gate.0.shared_keyboard.store(shared_keyboard, Ordering::Relaxed);
+    gate.0
+        .shared_keyboard
+        .store(shared_keyboard, Ordering::Relaxed);
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = shared_keyboard;
     capture_with_gate(tx, target, diagnostics, receive_display, gate)

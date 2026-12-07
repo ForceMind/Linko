@@ -1451,8 +1451,7 @@ async fn exchange_hello(
     rx: &mut quinn::RecvStream,
     local: InputCapabilities,
 ) -> Result<InputCapabilities> {
-    let (capabilities, _) =
-        exchange_hello_features(tx, rx, local, Default::default()).await?;
+    let (capabilities, _) = exchange_hello_features(tx, rx, local, Default::default()).await?;
     Ok(capabilities)
 }
 

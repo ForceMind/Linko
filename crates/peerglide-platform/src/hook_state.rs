@@ -478,7 +478,8 @@ impl HookState {
                 return !fresh;
             }
             self.keys.insert(usage);
-            self.pairs.replace(true, index, PairOwner::SharedLocal(epoch));
+            self.pairs
+                .replace(true, index, PairOwner::SharedLocal(epoch));
         } else {
             queue.up(event);
             self.keys.remove(&usage);

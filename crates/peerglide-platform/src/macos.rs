@@ -279,7 +279,11 @@ pub(super) fn shared_keys_pending() -> bool {
     })
 }
 
-pub(super) fn transfer_shared_keys(epoch: CaptureEpoch, retained: &shared_keyboard::Keys, forced: bool) {
+pub(super) fn transfer_shared_keys(
+    epoch: CaptureEpoch,
+    retained: &shared_keyboard::Keys,
+    forced: bool,
+) {
     STATE.with_borrow_mut(|state| {
         if let Some(state) = state.as_mut() {
             state.transfer_shared_keys(epoch, retained, forced);
