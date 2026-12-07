@@ -3319,7 +3319,7 @@ Windows 托管 Actions 的原生接收探针复用现有钩子、消息循环、
 
 本批检查 Mac 控制 Windows 时源端光标跟动，以及鼠标持续移动时本机控制提前恢复。基线回归中，接收端收到零位移通知就把接收代次从 `Active` 改为 `Draining`，可能触发本端向发送端释放控制。修复在原生回调使用相对位移判零。坐标读取失败时 Windows 接收端沿用接管保护。源端的零位移仍计数，队列只保留非零位移。带注入标记事件、按钮、滚轮、急停与非零物理移动沿用原路径。回归核对零位移下接收代次不变、非零移动仍能接管并在清理后退休。[失败对照与 Quartz 探针](https://github.com/ForceMind/Linko/actions/runs/47802878651/job/146573210799) · [候选检查](https://github.com/ForceMind/Linko/pull/180/checks)
 
-macOS 托管桌面前后读数均为可见，后台 Hide/Show 都返回 0。公共接口探针不足以确认后台光标所有权。已记录独立的 [Mac 后台光标所有权方案](ADR/0020-shared-input-focus.md#mac-后台光标所有权方案)。用户已批准独立分支上的 AppKit 面板和私有 CGS 隔离原型，[PR #405](https://github.com/ForceMind/Linko/pull/405) 的三轮隐藏、焦点保持及退出恢复已在托管 macOS 验证。接线候选复用同一个原生实现，从现有 Granted 提交流程等接管回执，在回程和关闭捕获时清理。版本级证据见对应候选的 [PR #180 Actions](https://github.com/ForceMind/Linko/pull/180/checks)。零位移回归证明了一条提前释放路径。用户报告的实际提前回退原因、Mac 本机光标外观和恢复继续列入 #3/C06。
+macOS 托管桌面前后读数均为可见，后台 Hide/Show 都返回 0。公共接口探针不足以确认后台光标所有权。已记录独立的 [Mac 后台光标所有权方案](ADR/0020-shared-input-focus.md#mac-后台光标所有权方案)。用户已批准独立分支上的 AppKit 面板和私有 CGS 隔离原型，[PR #405](https://github.com/ForceMind/Linko/pull/405) 的三轮隐藏、焦点保持及退出恢复已在托管 macOS 验证。接线候选复用同一个原生实现，从现有 Granted 提交流程等接管回执，在回程和关闭捕获时清理。托管测试从独立进程启动真实 worker，用固定身份的本地 QUIC 会话检查 Granted、首包、过边回程、对端关闭和本机停止。另一路直接执行主线程捕获提交及原生恢复核心。版本级证据见对应候选的 [PR #180 Actions](https://github.com/ForceMind/Linko/pull/180/checks)。零位移回归证明了一条提前释放路径。用户报告的实际提前回退原因、Mac 本机光标外观和恢复继续列入 #3/C06。
 
 ## PR #180 控制权提前回退与 Mac 光标冻结诊断
 

@@ -3,6 +3,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -70,12 +71,19 @@ public:
             std::fprintf(stderr, "no AppKit screen at cursor\n");
             return false;
         }
-        panel_ = [[ProbePanel alloc] initWithContentRect:NSMakeRect(cursor.x - 5, cursor.y - 5, 10, 10)
+        const NSRect bounds = screen.frame;
+        const CGFloat width = std::min<CGFloat>(10, bounds.size.width);
+        const CGFloat height = std::min<CGFloat>(10, bounds.size.height);
+        const NSRect frame = NSMakeRect(
+            std::clamp(cursor.x - width / 2, NSMinX(bounds), NSMaxX(bounds) - width),
+            std::clamp(cursor.y - height / 2, NSMinY(bounds), NSMaxY(bounds) - height),
+            width, height);
+        panel_ = [[ProbePanel alloc] initWithContentRect:frame
                                               styleMask:NSWindowStyleMaskBorderless |
                                                         NSWindowStyleMaskNonactivatingPanel
                                                 backing:NSBackingStoreBuffered
-                                                  defer:NO
-                                                 screen:screen];
+                                                  defer:NO];
+        [panel_ setFrame:frame display:NO];
         panel_.releasedWhenClosed = NO;
         panel_.opaque = NO;
         panel_.backgroundColor = [NSColor colorWithWhite:0 alpha:0.02];

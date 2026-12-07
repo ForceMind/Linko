@@ -499,7 +499,9 @@ fn main() -> Result<()> {
             peer_cert,
             bind,
             native_route,
-        } => run_kvm_future(true, || multi_peer::run(&identity, &peer_cert, bind, native_route)),
+        } => run_kvm_future(true, || {
+            multi_peer::run(&identity, &peer_cert, bind, native_route)
+        }),
         #[cfg(any(windows, target_os = "macos"))]
         Command::AudioOutputDevices => audio_playback::list_outputs(),
         #[cfg(any(windows, target_os = "macos"))]
