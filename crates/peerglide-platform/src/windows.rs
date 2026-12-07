@@ -394,7 +394,8 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         .as_ref()
                         .map(|callback| callback.route)
                         .unwrap_or_else(|| s.gate.snapshot());
-                    if let Some(diagnostics) = s.gate.0.diagnostics.get().filter(|_| route.remote()) {
+                    if let Some(diagnostics) = s.gate.0.diagnostics.get().filter(|_| route.remote())
+                    {
                         diagnostics.increment_lease(input_diagnostics::LeaseCount::KeyCaptured);
                     }
                     let down = w as u32 == WM_KEYDOWN || w as u32 == WM_SYSKEYDOWN;
