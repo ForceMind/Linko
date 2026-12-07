@@ -493,13 +493,13 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Listen(o) => run_cli_future(|| run(o, None, false)),
+        Command::Listen(o) => run_kvm_future(o.native, || run(o, None, false)),
         Command::ListenPeers {
             identity,
             peer_cert,
             bind,
             native_route,
-        } => run_cli_future(|| multi_peer::run(&identity, &peer_cert, bind, native_route)),
+        } => run_kvm_future(true, || multi_peer::run(&identity, &peer_cert, bind, native_route)),
         #[cfg(any(windows, target_os = "macos"))]
         Command::AudioOutputDevices => audio_playback::list_outputs(),
         #[cfg(any(windows, target_os = "macos"))]
@@ -723,7 +723,7 @@ fn main() -> Result<()> {
                 native,
                 "configured routing requires explicit native consent"
             );
-            run_cli_future(|| {
+            run_kvm_future(native, || {
                 run_routed_worker(
                     &identity,
                     &layout,
@@ -738,8 +738,20 @@ fn main() -> Result<()> {
             address,
             options,
             probe,
-        } => run_cli_future(|| run(options, Some(address), probe)),
+        } => run_kvm_future(options.native, || run(options, Some(address), probe)),
     }
+}
+
+fn run_kvm_future<F: Future<Output = Result<()>>>(
+    native: bool,
+    start: impl FnOnce() -> F,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if native {
+        return run_cli_future(|| peerglide_platform::run_macos_cursor_host(start()));
+    }
+    let _ = native;
+    run_cli_future(start)
 }
 
 // Parse without constructing a large async dispatch frame. Only the selected

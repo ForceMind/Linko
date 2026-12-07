@@ -28,7 +28,7 @@ PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按�
 
 原生接线第一批在 Actions 复现未标记的零位移通知引发接收端提前清理。候选抑制这种事件的接管和出站队列占用，保留非零物理移动的恢复行为。macOS 托管探针的 Hide/Show 成功返回仍显示光标可见。接手时从 [验证记录](VALIDATION.md#pr-180-原生接线复现) 和 [后台光标所有权方案](ADR/0020-shared-input-focus.md#mac-后台光标所有权方案) 继续。后者已获准先做隔离原型，物理光标和移动中回退仍按 #3/C06 统一验收。
 
-Mac 隔离原型从独立分支 `mac-background-cursor-prototype` 的 `peerglide-platform/tests/mac_background_cursor.rs` 继续。现有工作区测试只在 GitHub 托管 macOS 上用临时文件构建 standalone AppKit fixture。先核对三个代次的隐藏与清理、过期代次拒绝、前台焦点和独立进程退出回读，再等 PR #180 接线决定。任何缺失能力或负面读数都在同一候选的 Actions 记录。
+Mac 隔离原型从独立分支 `mac-background-cursor-prototype` 的 `peerglide-platform/tests/mac_background_cursor.rs` 继续。现有工作区测试只在 GitHub 托管 macOS 上用临时文件构建 standalone AppKit fixture。先核对三个代次的隐藏与清理、过期代次拒绝、前台焦点和独立进程退出回读，对应 [PR #405 验证](https://github.com/ForceMind/Linko/actions/runs/47811136510/job/146601510427)。用户已批准在 PR #180 接入：从 `macos_cursor_host.rs`、`macos_background_cursor.mm` 和会话的 `advance_pending` 继续核对首包和回程、断线及退出。任何缺失能力或负面读数都在同一候选的 Actions 记录。
 
 在仓库根目录，使用已有 stable Rust（GUI 最低 1.95）和 Python 3：
 

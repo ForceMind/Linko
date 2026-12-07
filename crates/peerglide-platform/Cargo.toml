@@ -27,6 +27,11 @@ libc = "0.2.191"
 libloading = "0.8.9"
 x11rb = { version = "0.13.2", default-features = false, features = ["xinput", "xkb", "xtest"] }
 
+[[test]]
+name = "macos_cursor_handoff"
+path = "tests/macos_cursor_handoff.rs"
+harness = false
+
 [build-dependencies]
 cc = "1.9.0"
 

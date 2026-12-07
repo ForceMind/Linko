@@ -861,6 +861,11 @@ enum SourceReturn {
     Display(RouteReturn),
 }
 
+#[cfg(target_os = "macos")]
+mod macos_cursor_host;
+#[cfg(target_os = "macos")]
+pub use macos_cursor_host::run as run_macos_cursor_host;
+
 pub struct CaptureSession {
     pub gate: CaptureGate,
     #[cfg(any(windows, target_os = "macos"))]
@@ -929,6 +934,10 @@ impl CaptureSession {
         Ok(self.begin_routed(return_x, return_y)?.is_some())
     }
     pub fn begin_routed(&self, return_x: f64, return_y: f64) -> Result<Option<CaptureEpoch>> {
+        #[cfg(target_os = "macos")]
+        if macos_cursor_host::installed() {
+            return Ok(None);
+        }
         if self
             .receive_control
             .as_ref()
@@ -1018,8 +1027,14 @@ impl CaptureSession {
         }
         if self.receive_control.as_ref().is_some_and(|control| {
             control.stop_requested() || control.outcome() != ReceiveAck::Retired
-        }) || self.return_pending_claim_failed()
-        {
+        }) {
+            return Ok(CaptureCommit::Cancelled);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(result) = macos_cursor_host::prepare(&self.gate, token, deadline)? {
+            return Ok(result);
+        }
+        if self.return_pending_claim_failed() {
             return Ok(CaptureCommit::Cancelled);
         }
         let result = if let Some((slot, caps)) = routed.zip(target) {
@@ -1056,6 +1071,13 @@ impl CaptureSession {
             // macOS instead disconnects the cursor; event deltas stay valid.
             #[cfg(windows)]
             pointer(0.5, 0.5)?;
+            #[cfg(target_os = "macos")]
+            if macos_cursor_host::installed() {
+                macos_cursor_host::committed(&self.gate, token, epoch);
+            } else {
+                freeze_source_cursor(&self.gate, epoch);
+            }
+            #[cfg(not(target_os = "macos"))]
             freeze_source_cursor(&self.gate, epoch);
             Ok(())
         })();
@@ -1094,8 +1116,17 @@ impl CaptureSession {
         self.restore_checked()?;
         Ok(true)
     }
+    /// Cancel a prepared Mac cursor if the peer released or denied before commit.
+    pub fn cancel_pending_source(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        macos_cursor_host::release(&self.gate, true)?;
+        Ok(())
+    }
+
     pub fn restore_checked(&self) -> Result<()> {
         self.gate.disable();
+        #[cfg(target_os = "macos")]
+        macos_cursor_host::release(&self.gate, false)?;
         // Reconnecting is recovery, not a pointer request: it also runs after
         // source loss and before the receiving early return.
         // A failed reconnect is retried by the capture loop while Local; it must

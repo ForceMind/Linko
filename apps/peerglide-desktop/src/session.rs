@@ -578,6 +578,11 @@ pub(super) async fn run_with_diagnostics(
             return if invalid_frame.load(std::sync::atomic::Ordering::Acquire) {Err(transport::InvalidMessageFrame.into())} else {connection_end(closed)};
         }
         if messages.is_closed() && messages.is_empty(){return Ok(());}
+        if pending.is_none() && outgoing.is_none() {
+            if let Some(cap) = &capture {
+                input_status.checked(cap.cancel_pending_source())?;
+            }
+        }
         // Queue pressure or an emergency can retire a capture fence without a
         // queued takeover record. Do not keep renewing its old receive lease.
         if native && recovery.outcome()==ReceiveAck::RecoveryRequired {
