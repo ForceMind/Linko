@@ -350,12 +350,14 @@ fn workspace_pointer_drag_and_direction_buttons_commit_only_editable_layout() ->
     let start = output
         .shapes
         .iter()
-        .find_map(|paint| text_center(&paint.shape, "B"))
+        .filter_map(|paint| text_center(&paint.shape, "B"))
+        .find(|pos| pos.x >= desktop_style::tokens::SIDEBAR_EXPANDED_W)
         .context("peer screen label not painted")?;
     let local = output
         .shapes
         .iter()
-        .find_map(|paint| text_center(&paint.shape, desktop_ui::local_device_name()))
+        .filter_map(|paint| text_center(&paint.shape, desktop_ui::local_device_name()))
+        .find(|pos| pos.x >= desktop_style::tokens::SIDEBAR_EXPANDED_W)
         .context("local screen label not painted")?;
     output.drop_without_applying_deltas();
     let end = egui::pos2(local.x - (start.x - local.x) * 0.65, start.y);

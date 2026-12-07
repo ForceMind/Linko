@@ -561,9 +561,9 @@ mod tests {
         use anyhow::Context as _;
         let labels = [
             "检查键鼠权限",
-            "我明确同意本次使用真实键鼠协同",
-            "确认并开启键鼠",
-            "立即停止并恢复本机",
+            "我已确认，开启本次跨屏键鼠",
+            "开启跨屏",
+            "开启并诊断",
         ];
         let controls: Vec<_> = labels
             .iter()
@@ -856,7 +856,7 @@ mod tests {
                 native_dialog_frame(&mut app, &ctx, size, vec![]).drop_without_applying_deltas();
                 let output = native_dialog_frame(&mut app, &ctx, size, vec![]);
                 let painted = crate::desktop_ui::safety_dialog_tests::Painted::of(output);
-                let consent = painted.text("我明确同意本次使用真实键鼠协同");
+                let consent = painted.text("我已确认，开启本次跨屏键鼠");
                 let (consent, _) = consent.context("consent absent")?;
                 for label in [summary, HEADER_NOTE.text] {
                     let (bounds, clip) = painted.text(label).context("header text absent")?;
