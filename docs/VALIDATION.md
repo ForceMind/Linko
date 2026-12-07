@@ -2248,3 +2248,10 @@ Windows两个amd64 PE通过；Mac0.3.21 plist、图标原字节、bundle身份�
 - GitHub 原链与官网 `gh-proxy.org` 备用线路均完成匿名全量下载校验：macOS `Linko-2026.12.3-1358-darwin-arm64.dmg` 为 `50,009,614` 字节（SHA-256 `a2b47202a815b13feb0115cfe5c45462d65d5efbaea6e26d5528d6f44eacb73f`），Windows `Linko-2026.12.3-1358-windows-amd64-setup.exe` 为 `35,615,492` 字节（SHA-256 `306f68881a613524513739cb82af493fdb9c7289be47168881de521467e46d9e`），全部与 CI 原件、GitHub 附件摘要及官网清单一致。
 - PR #402 同步 PR #180 `4bb94bc` 的 `Cargo.lock`（`pin-project-lite` `0.2.17` → `0.2.19`）以关闭 RustSec yanked 告警，不改已部署静态官网产物。
 - 双机实测与真实跨屏体验仍按 #3/C06 由用户统一验收。
+
+## 2026-12-07 官网 0.1.18 与 1516 双机验收包
+
+- [PR #180](https://github.com/ForceMind/Linko/pull/180) 的 `71ac17b5359b0676d765ca5fdc04384d999d7b6d` 通过 13 项 Actions 检查。Windows x64 安装程序和 Apple 芯片 Mac DMG 直接复用 [Actions 47770486190](https://github.com/ForceMind/Linko/actions/runs/47770486190) 的两份安装产物。[GitHub 预览版 v2026.12.7-1516](https://github.com/ForceMind/Linko/releases/tag/v2026.12.7-1516) 的标签指向该应用提交，两个安装文件及各自的 `.sha256` 附件均通过服务端摘要回读。
+- [PR #402](https://github.com/ForceMind/Linko/pull/402) 的官网源码 `d3531ca` 通过 [官网 Actions 47774585008](https://github.com/ForceMind/Linko/actions/runs/47774585008)，静态产物清单记录的构建提交为 `e299450cfb22f3251dde0dce7557407d087b3f6c`。Cloudflare Pages 生产部署 [81908919](https://81908919.linko-63e.pages.dev/) 与 [正式域名](https://linko.xincreates.com/) 和 [Pages 域名](https://linko-63e.pages.dev/) 均通过 11 份线上资源哈希、MIME、CSP、`nosniff` 与中文 404 回读。
+- 两条 GitHub 原链均无认证完整下载，HTTP 200。Windows 安装程序 35,616,608 字节，SHA-256 `482fecb49233f9003fb09c77b885a57b2c6bb894a308659d78f46e7828b7f335`。Mac DMG 49,952,394 字节，SHA-256 `eb3027212cd3c878fd42a902e723b9d819036186864fe4af04b79a891e11c32d`。摘要与公开附件、官网清单和 CI 原件一致。两条既有备用线路匿名 HEAD 均返回 HTTP 200。
+- Windows ↔ macOS 双机实测仍由用户按 #3/C06 验收。
