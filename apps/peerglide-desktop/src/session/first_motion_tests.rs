@@ -16,6 +16,8 @@ use std::{
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
+mod file_load;
+
 const F13_USAGE: u16 = 0x68;
 const MIDDLE_BUTTON: u8 = 3;
 
@@ -103,7 +105,7 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
             .context("target session")?;
         }
     }
-    Ok(())
+    file_load::verify(native).await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +113,13 @@ enum End {
     PeerClose,
     PacketLoss,
     Release,
+    ReleaseDuringTransfer,
+}
+
+impl End {
+    fn releases(self) -> bool {
+        matches!(self, Self::Release | Self::ReleaseDuringTransfer)
+    }
 }
 
 // Keep receiving after the cut so the test models silent loss in both
@@ -162,8 +171,16 @@ struct Peers {
 
 impl Peers {
     fn new() -> Result<Self> {
-        let listener_id = transport::Identity::generate()?;
-        let dialer_id = transport::Identity::generate()?;
+        Self::with_identities(
+            transport::Identity::generate()?,
+            transport::Identity::generate()?,
+        )
+    }
+
+    fn with_identities(
+        listener_id: transport::Identity,
+        dialer_id: transport::Identity,
+    ) -> Result<Self> {
         let bind = "127.0.0.1:0".parse()?;
         let listener = transport::endpoint(bind, &listener_id, &dialer_id.certificate)?;
         let dialer = transport::endpoint(bind, &dialer_id, &listener_id.certificate)?;
@@ -242,7 +259,14 @@ async fn exercise(
                     .await?;
                     if check_holds {
                         press_inputs_before_cut(&mut tx, first).await?;
-                    } else if end == End::Release {
+                    } else if end.releases() {
+                        if end == End::ReleaseDuringTransfer {
+                            send(&mut tx, &Message::Ping { lease: first.lease }).await?;
+                            ensure!(
+                                matches!(transport::receive(&mut rx).await?, Message::Pong { lease } if lease == first.lease),
+                                "receiver did not acknowledge the active lease during file transfer"
+                            );
+                        }
                         release_receive(&mut tx, &mut rx, first.lease).await?;
                     }
                     packet
@@ -254,7 +278,7 @@ async fn exercise(
                         edge,
                         gate.as_ref().context("missing source capture")?,
                         publish,
-                        end != End::Release,
+                        end,
                     )
                     .await?
                 };
@@ -288,12 +312,12 @@ async fn exercise(
                             "scripted peer did not time out after packet loss"
                         );
                     }
-                    End::Release => {}
+                    End::Release | End::ReleaseDuringTransfer => {}
                 }
                 Ok::<_, anyhow::Error>(packet)
             }
             .await;
-            if end == End::Release || result.is_err() {
+            if end.releases() || result.is_err() {
                 let _ = stop.send(true);
             }
             result
@@ -479,7 +503,7 @@ async fn probe_source(
     edge: Edge,
     gate: &CaptureGate,
     events: mpsc::Sender<Captured>,
-    close_active: bool,
+    end: End,
 ) -> Result<Vec<u8>> {
     let layout = monitor_layout(true).context("read source display layout")?;
     let bounds = layout
@@ -557,6 +581,10 @@ async fn probe_source(
         })
         .await
         .context("source capture remained Local after Granted")?;
+        if end == End::ReleaseDuringTransfer {
+            answer_active_heartbeats(tx, rx, lease).await?;
+            ensure!(gate.is_current(route), "source lost control during file transfer");
+        }
         let dx = if right { width * 0.1 } else { -width * 0.1 };
         events
             .send(Captured::Motion { dx, dy: 0.0, route })
@@ -577,7 +605,7 @@ async fn probe_source(
         if first_packet.is_none() {
             first_packet = Some(bytes.to_vec());
         }
-        if close_active {
+        if !end.releases() {
             break;
         }
         send(
@@ -612,8 +640,35 @@ async fn probe_source(
         })
         .await
         .context("source did not acknowledge the released round")??;
+        if end == End::ReleaseDuringTransfer {
+            break;
+        }
     }
     first_packet.context("no granted motion packet")
+}
+
+async fn answer_active_heartbeats(
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    lease: u64,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut deadline = None;
+        loop {
+            ensure!(
+                matches!(transport::receive(rx).await?, Message::Ping { lease: current } if current == lease),
+                "source ended the active lease while the file was transferring"
+            );
+            send(tx, &Message::Pong { lease }).await?;
+            let now = tokio::time::Instant::now();
+            // Run past the normal one-second source watchdog window.
+            if now >= *deadline.get_or_insert(now + Duration::from_millis(1100)) {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .context("wait for input heartbeats during file transfer")?
 }
 
 async fn probe(

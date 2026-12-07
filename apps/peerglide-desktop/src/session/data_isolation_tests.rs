@@ -15,10 +15,10 @@ use transport::{data::ReceiveBind, Identity};
 const FILE_BYTES: &[u8] = b"isolated file worker fixture";
 const TEXT: &str = "isolated clipboard worker fixture";
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Fixture {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let suffix = Identity::generate()?.fingerprint();
         let directory = std::env::temp_dir().join(format!("linko-shared-pair-{suffix}"));
         fs::create_dir(&directory)?;
@@ -32,8 +32,15 @@ impl Drop for Fixture {
     }
 }
 
-async fn next<T>(mut poll: impl FnMut() -> Option<T>) -> Result<T> {
-    tokio::time::timeout(Duration::from_secs(8), async {
+async fn next<T>(poll: impl FnMut() -> Option<T>) -> Result<T> {
+    wait_for(Duration::from_secs(8), poll).await
+}
+
+pub(super) async fn wait_for<T>(
+    timeout: Duration,
+    mut poll: impl FnMut() -> Option<T>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, async {
         loop {
             if let Some(value) = poll() {
                 return value;
@@ -54,20 +61,31 @@ async fn live_input(tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream) -> R
     Ok(())
 }
 
-struct Pair {
+pub(super) struct Pair {
     left: PathBuf,
     right: PathBuf,
 }
 
 impl Pair {
-    async fn open_file(&self, source: &Path) -> Result<(file::Job, file::Job)> {
+    pub(super) fn create(directory: &Path) -> Result<(Self, Identity, Identity)> {
+        let pair = Self {
+            left: directory.join("left"),
+            right: directory.join("right"),
+        };
+        let left = Identity::create(&pair.left)?;
+        let right = Identity::create(&pair.right)?;
+        Ok((pair, left, right))
+    }
+
+    pub(super) async fn open_file(&self, source: &Path) -> Result<(file::Job, file::Job)> {
         let a = Identity::load(&self.left)?;
         let b = Identity::load(&self.right)?;
         let (a_pin, b_pin) = (a.certificate.clone(), b.certificate.clone());
+        let size = fs::metadata(source)?.len();
         let mut incoming = file::start(
             file::Request::Receive {
                 bind: ReceiveBind::Explicit(loopback()?),
-                budget: 1024,
+                budget: size.max(1024),
             },
             b,
             a_pin,
@@ -94,7 +112,7 @@ impl Pair {
             anyhow::bail!("file decision did not reach its local owner");
         };
         assert_eq!(offer.id, id);
-        assert_eq!(offer.size, FILE_BYTES.len() as u64);
+        assert_eq!(offer.size, size);
         Ok((outgoing, incoming))
     }
 
@@ -146,12 +164,7 @@ fn loopback() -> Result<SocketAddr> {
 #[tokio::test]
 async fn authenticated_input_and_data_workers_keep_independent_consent_and_stop() -> Result<()> {
     let directory = Fixture::new()?;
-    let pair = Pair {
-        left: directory.0.join("left"),
-        right: directory.0.join("right"),
-    };
-    let a = Identity::create(&pair.left)?;
-    let b = Identity::create(&pair.right)?;
+    let (pair, a, b) = Pair::create(&directory.0)?;
     let source = directory.0.join("shared.txt");
     let destination = directory.0.join("received");
     fs::write(&source, FILE_BYTES)?;
