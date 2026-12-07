@@ -1004,6 +1004,35 @@ mod tests {
         Ok(())
     }
 
+    fn assert_pause_feedback(
+        panel: &mut Panel,
+        app: &mut App,
+        ctx: &egui::Context,
+        confirmed: bool,
+    ) {
+        fn has_label(shape: &egui::epaint::Shape, label: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(text) => text.galley.job.text == label,
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().any(|shape| has_label(shape, label))
+                }
+                _ => false,
+            }
+        }
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            panel.transfer_controls(app, ui, true, false);
+        });
+        let painted = |label| {
+            output
+                .shapes
+                .iter()
+                .any(|paint| has_label(&paint.shape, label))
+        };
+        assert_eq!(painted("已暂停"), confirmed, "incorrect pause badge");
+        assert_eq!(painted("可重试"), !confirmed, "incorrect retry badge");
+        output.drop_without_applying_deltas();
+    }
+
     #[test]
     fn pause_keeps_a_file_receive_failure_visible() -> Result<()> {
         let fixture = super::super::tests::Fixture::new()?;
@@ -1043,7 +1072,7 @@ mod tests {
             std::sync::Arc::new(|| {}),
         )?;
         assert!(matches!(next_event(&mut sender)?, Event::Prepared(_)));
-        let ctx = egui::Context::default();
+        let ctx = crate::tests::ui_context();
         let deadline = Instant::now() + Duration::from_secs(5);
         while panel.active.as_ref().is_some_and(|job| job.offer.is_none()) {
             panel.tick(&mut app, &ctx);
@@ -1075,6 +1104,7 @@ mod tests {
         panel.tick(&mut app, &ctx);
         assert_eq!(panel.notice, outcome_label(FileOutcome::Failed, true));
         assert!(panel.paused.is_some() && panel.active.is_none());
+        assert_pause_feedback(&mut panel, &mut app, &ctx, false);
         assert_eq!(
             std::fs::read(&destination)?,
             b"leave this local file intact"
@@ -1125,7 +1155,7 @@ mod tests {
             },
             None,
         )?;
-        let ctx = egui::Context::default();
+        let ctx = crate::tests::ui_context();
         let Event::Offer(first_offer) = next_event(&mut first_receiver)? else {
             anyhow::bail!("file receiver did not see the initial offer");
         };
@@ -1135,6 +1165,7 @@ mod tests {
         panel.pause(&mut app);
         assert!(panel.paused.is_some());
         finish_sender(&mut panel, &mut app, &ctx)?;
+        assert_pause_feedback(&mut panel, &mut app, &ctx, true);
         assert!(matches!(next_event(&mut first_receiver)?, Event::Failed));
         assert!(first_receiver.decide(Decision::Decline).is_err());
         drop(first_receiver);
@@ -1209,6 +1240,7 @@ mod tests {
             "a failed continuation must retain the paused request"
         );
         assert!(!panel.notice.starts_with("文件传输已暂停。"));
+        assert_pause_feedback(&mut panel, &mut app, &ctx, false);
 
         let mut resumed_receiver = listen(target)?;
         assert!(

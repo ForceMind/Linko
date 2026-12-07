@@ -650,6 +650,80 @@ mod tests {
     }
 
     #[test]
+    fn reconnecting_requires_a_new_clipboard_import_decision() -> Result<()> {
+        let source = Identity::generate()?;
+        let destination = Identity::generate()?;
+        let copy_identity = |identity: &Identity| Identity {
+            certificate: identity.certificate.clone(),
+            key: identity.key.clone(),
+        };
+        let wake: Wake = Arc::new(|| {});
+        let bind = data::ReceiveBind::Explicit("127.0.0.1:0".parse()?);
+        let wait = Duration::from_secs(5);
+
+        for mode in [Mode::Text, Mode::Image] {
+            let begin = |revision| {
+                let receiving = receive(
+                    bind,
+                    copy_identity(&destination),
+                    source.certificate.clone(),
+                    Some(revision),
+                    mode,
+                    wake.clone(),
+                )?;
+                let Event::Listening(target) = receiving.events.recv_timeout(wait)? else {
+                    anyhow::bail!("clipboard listener did not start");
+                };
+                let sending = send(
+                    target,
+                    copy_identity(&source),
+                    destination.certificate.clone(),
+                    test_payload(mode),
+                    false,
+                    wake.clone(),
+                )?;
+                let Event::Pending(pending) = receiving.events.recv_timeout(wait)? else {
+                    anyhow::bail!("clipboard offer did not arrive");
+                };
+                let notice = sending.events.recv_timeout(wait)?;
+                assert!(matches!(
+                    (mode, notice),
+                    (Mode::Text, Event::PeerReceived) | (Mode::Image, Event::WaitingForImageResult)
+                ));
+                Ok::<_, anyhow::Error>((sending, receiving, pending))
+            };
+            let mut backend = Memory {
+                revision: 5,
+                text: "existing local text".into(),
+                images: 0,
+            };
+            let (sender, receiver, stale) = begin(backend.revision)?;
+            sender.stop();
+            assert!(matches!(sender.events.recv_timeout(wait)?, Event::Stopped));
+            assert!(matches!(
+                receiver.events.recv_timeout(wait)?,
+                Event::Disconnected
+            ));
+
+            let (sender, mut receiver, current) = begin(backend.revision)?;
+            assert!(stale.import(&mut backend).is_err());
+            assert!(backend.revision == 5 && backend.text == "existing local text");
+            assert_eq!(backend.images, 0);
+
+            receiver.complete(current.import(&mut backend)?)?;
+            let (sender_receipt, _) = finished(&sender, TextOutcome::Submitted)?;
+            let (receiver_receipt, _) = finished(&receiver, TextOutcome::Submitted)?;
+            assert!(sender_receipt.is_none() && receiver_receipt.is_none());
+            assert_eq!(backend.revision, 6);
+            match mode {
+                Mode::Text => assert!(backend.text == "屏跃" && backend.images == 0),
+                Mode::Image => assert_eq!(backend.images, 1),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn declining_copy_preparation_reports_no_payload_effect() -> Result<()> {
         loopback(Mode::Text, Decision::DeclineDrop)?;
         loopback(Mode::Image, Decision::DeclineDrop)
@@ -705,6 +779,20 @@ mod tests {
         loopback_at(mode, decision, "127.0.0.1:0".parse()?, false, false)
     }
 
+    fn test_payload(mode: Mode) -> LocalPayload {
+        match mode {
+            Mode::Text => LocalPayload::Text(LocalText {
+                text: "屏跃".into(),
+                classification: Classification::ShareableText,
+                origin: Origin::Local,
+            }),
+            Mode::Image => LocalPayload::Image {
+                png: data::TEST_PNG.to_vec(),
+                origin: Origin::Local,
+            },
+        }
+    }
+
     fn loopback_at(
         mode: Mode,
         decision: Decision,
@@ -750,17 +838,7 @@ mod tests {
         let Event::Listening(bound) = receiving.events.recv_timeout(Duration::from_secs(5))? else {
             anyhow::bail!("expected clipboard listener readiness");
         };
-        let payload = match mode {
-            Mode::Text => LocalPayload::Text(LocalText {
-                text: "屏跃".into(),
-                classification: Classification::ShareableText,
-                origin: Origin::Local,
-            }),
-            Mode::Image => LocalPayload::Image {
-                png: data::TEST_PNG.to_vec(),
-                origin: Origin::Local,
-            },
-        };
+        let payload = test_payload(mode);
         let address = SocketAddr::new(dial.ip(), bound.port());
         if automatic {
             data::attempt_untrusted_handshake(address, &destination_cert)?;
