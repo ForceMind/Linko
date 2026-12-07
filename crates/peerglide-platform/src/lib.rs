@@ -584,11 +584,17 @@ impl CaptureGate {
         let word = self.0.control.load(Ordering::Acquire);
         (word & (RECEIVING | STOPPED) == RECEIVING).then(|| self.epoch_from(word))
     }
-    fn request_takeover(&self, route: CaptureRoute) {
-        if let CaptureRoute::Receiving(epoch) = route {
-            if let Some(control) = self.0.receive.get() {
-                control.request_recovery(epoch);
-            }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn request_takeover(&self, route: CaptureRoute, cause: input_diagnostics::LeaseCount) {
+        let CaptureRoute::Receiving(epoch) = route else {
+            return;
+        };
+        let Some(control) = self.0.receive.get() else {
+            return;
+        };
+        let first = control.request_recovery(epoch);
+        if let Some(diagnostics) = self.0.diagnostics.get().filter(|_| first) {
+            diagnostics.increment_lease(cause);
         }
     }
     pub fn disable(&self) {
@@ -598,7 +604,9 @@ impl CaptureGate {
         let mut old = self.0.control.load(Ordering::Acquire);
         loop {
             if old & (RECEIVING | STOPPED) == RECEIVING {
-                self.request_takeover(self.route_from(old));
+                if let Some(control) = self.0.receive.get() {
+                    control.request_recovery(self.epoch_from(old));
+                }
                 return; // Only Native-owned cleanup may remove receiver protection.
             }
             let generation = (old & GENERATION) >> COUNT_BITS;
@@ -1592,7 +1600,10 @@ pub fn cursor_position() -> Option<[f64; 2]> {
 /// Outside callbacks only. Windows keeps its existing parked cursor instead.
 fn freeze_source_cursor(gate: &CaptureGate, epoch: CaptureEpoch) {
     #[cfg(target_os = "macos")]
-    native::freeze_source_cursor(|| gate.remote_live() == Some(epoch));
+    native::freeze_source_cursor(
+        || gate.remote_live() == Some(epoch),
+        gate.0.diagnostics.get().map(Arc::as_ref),
+    );
     #[cfg(not(target_os = "macos"))]
     let _ = (gate, epoch);
 }
@@ -3332,6 +3343,47 @@ mod fresh_escape_tests {
         assert!(!rig.state.keep_running(true));
         assert!(rig.state.gate.0.healthy.load(Ordering::Acquire));
         assert_eq!(rig.force_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn local_takeover_counts_first_trigger_without_counting_software_recovery() {
+        use input_diagnostics::{InputDiagnostics, LeaseCount, Phase};
+
+        let mut rig = Rig::new();
+        let diagnostics = Arc::new(InputDiagnostics::default());
+        assert!(rig.state.gate.0.diagnostics.set(diagnostics.clone()).is_ok());
+
+        let epoch = rig.begin().await;
+        let route = CaptureRoute::Receiving(epoch);
+        let event = Captured::Position {
+            x: 20.0,
+            y: 20.0,
+            width: 1920.0,
+            height: 1080.0,
+            route,
+            primary: None,
+        };
+        for _ in 0..3 {
+            assert!(rig.state.movement(event, route));
+        }
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Draining);
+        rig.pump();
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Retired);
+
+        let epoch = rig.begin().await;
+        let route = CaptureRoute::Receiving(epoch);
+        assert!(rig.state.scroll_routed(0, 1, route));
+        rig.pump();
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Retired);
+
+        let epoch = rig.begin().await;
+        rig.state.gate.disable();
+        rig.pump();
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Retired);
+
+        let snapshot = diagnostics.snapshot(Phase::End);
+        assert_eq!(snapshot.lease().count(LeaseCount::MotionTakeover), 1);
+        assert_eq!(snapshot.lease().count(LeaseCount::InputTakeover), 1);
     }
 
     // Required during a DRAINING retry cannot authorize a fresh FAILED chord.

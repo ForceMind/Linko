@@ -1103,7 +1103,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses the input desktop and Win32 injection on a GitHub-hosted runner"]
     async fn hosted_windows_native_receive_reports_command_deadlines() {
-        use input_diagnostics::{InputDiagnostics, Phase};
+        use input_diagnostics::{Count, InputDiagnostics, Phase};
         use std::time::Instant;
 
         assert_eq!(
@@ -1204,6 +1204,28 @@ mod tests {
                     "test input already held"
                 );
                 let epoch = driver.begin().await?;
+                let filtered_before = diagnostics.snapshot(Phase::Sample).count(Count::Filtered);
+                for x in [0.42, 0.58].into_iter().cycle().take(32) {
+                    let motion = ReceivePoint { x, y: 0.5 };
+                    ensure!(
+                        driver.pointer(epoch, motion).await? == ReceiveAck::Submitted,
+                        "marked motion retired the receive lease"
+                    );
+                }
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while diagnostics.snapshot(Phase::Sample).count(Count::Filtered)
+                        == filtered_before
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .context("marked motion did not reach the native mouse hook")?;
+                ensure!(
+                    driver.snapshot(epoch) == ReceiveSnapshot::Active,
+                    "the lease did not survive the marked mouse burst"
+                );
+                println!("Windows marked motion held receive lease: pressure={pressure} moves=32");
                 for event in [
                     Input::Key {
                         usage: 0xe5,
@@ -1693,6 +1715,18 @@ mod tests {
         };
         assert_eq!(route, restored);
         assert_eq!((x, y), (f64::from(interior.x), f64::from(interior.y)));
+
+        let receiving = gate.enter_receiving().unwrap();
+        assert_eq!(gate.route(), Some(CaptureRoute::Receiving(receiving)));
+        for _ in 0..16 {
+            assert_eq!(deliver_mouse(WM_MOUSEMOVE, interior, LLMHF_INJECTED, 0), 0);
+            assert_eq!(deliver_mouse(WM_MOUSEMOVE, interior, 0, TAG), 0);
+        }
+        assert_eq!(filtered_count(&diagnostics), 35);
+        // A synthetic payload without either marker exercises the local route.
+        assert_eq!(deliver_mouse(WM_MOUSEMOVE, interior, 0, 0), 1);
+        assert_eq!(filtered_count(&diagnostics), 35);
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

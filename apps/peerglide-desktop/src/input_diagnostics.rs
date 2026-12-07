@@ -337,7 +337,7 @@ impl DiagnosticWindow {
             .spawn(move || {
                 for report in output {
                     let text = match report {
-                        Report::Summary(summary) => summary.to_string(),
+                        Report::Summary(summary) => format!("{summary}\n{}", summary.lease()),
                         Report::Line(line) => line,
                     };
                     if stream.write_all(format!("{text}\n").as_bytes()).is_err() {

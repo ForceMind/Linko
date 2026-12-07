@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use peerglide_core::{EdgeGate, PendingReleases, Receiver};
 use peerglide_platform::display_layout::Layout;
-use peerglide_platform::input_diagnostics::{Count, HeldCause, InputDiagnostics};
+use peerglide_platform::input_diagnostics::{Count, HeldCause, InputDiagnostics, LeaseCount};
 use peerglide_platform::{
     self as platform, now_ms, CaptureCommit, CaptureCommitToken, CaptureEpoch, CaptureRoute,
     Captured,
@@ -585,7 +585,11 @@ pub(super) async fn run_with_diagnostics(
         }
         if let Some(lease) = recovery.receiver.active() {
             let file_expired = drop_scope.as_ref().is_some_and(|scope| scope.target_expired(lease));
-            if file_expired || (native && recovery.snapshot() != ReceiveSnapshot::Active) {
+            let native_revoked = native && recovery.snapshot() != ReceiveSnapshot::Active;
+            if file_expired || native_revoked {
+                if let Some(diagnostics) = diagnostics.filter(|_| native_revoked && !file_expired) {
+                    diagnostics.increment_lease(LeaseCount::ReceiverFence);
+                }
                 edge_gate.require_interior();
                 if let Some(event) = drop_scope.as_ref().and_then(|scope| scope.end_target(lease, false)) {
                     input_status.reporter.file_drop(event);
@@ -788,6 +792,9 @@ pub(super) async fn run_with_diagnostics(
                     }
                 }
                 if recovery.receiver.expired(now) {
+                    if let Some(diagnostics) = diagnostics {
+                        diagnostics.increment_lease(LeaseCount::ReceiverExpiry);
+                    }
                     if let Some(event) = recovery.receiver.active().and_then(|lease|
                         drop_scope.as_ref().and_then(|scope| scope.end_target(lease, false))
                     ) {

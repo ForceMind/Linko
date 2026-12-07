@@ -107,7 +107,8 @@ impl HookState {
         }
         self.pairs.replace(key, index, PairOwner::Protected(route));
         self.update_held();
-        self.gate.request_takeover(route);
+        self.gate
+            .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
         if key
             && index == 0x29
             && (self.physical_key_held(0xe0) || self.physical_key_held(0xe4))
@@ -293,7 +294,8 @@ impl HookState {
         if matches!(route, CaptureRoute::Receiving(_))
             || (!route.remote() && self.suppressed_modifiers())
         {
-            self.gate.request_takeover(route);
+            self.gate
+                .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
             return true;
         }
         if self.reject_target(Input::Scroll { x, y }) {
@@ -325,7 +327,8 @@ impl HookState {
             }
         }
         if matches!(route, CaptureRoute::Receiving(_)) {
-            self.gate.request_takeover(route);
+            self.gate
+                .request_takeover(route, input_diagnostics::LeaseCount::MotionTakeover);
             return true;
         }
         let debt = self.pairs.mouse_debt();
@@ -410,7 +413,8 @@ impl HookState {
                 self.pairs.extra_held -= 1;
             }
             self.update_held();
-            self.gate.request_takeover(route);
+            self.gate
+                .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
             self.finish_force_chord();
             return true;
         }

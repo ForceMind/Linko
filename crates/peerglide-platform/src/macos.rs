@@ -269,11 +269,15 @@ impl Drop for WakeRegistration {
 pub(super) fn suppressed_modifiers_held() -> bool {
     STATE.with_borrow(|state| state.as_ref().is_none_or(HookState::suppressed_modifiers))
 }
-struct NativeCursor;
-impl source_cursor::CursorBackend for NativeCursor {
+struct NativeCursor<'a>(Option<&'a input_diagnostics::InputDiagnostics>);
+impl source_cursor::CursorBackend for NativeCursor<'_> {
     fn associate(&mut self, connected: bool) -> bool {
         // Synchronous WindowServer request: never called from the tap callback.
-        unsafe { CGAssociateMouseAndMouseCursorPosition(i32::from(connected)) == 0 }
+        let result = unsafe { CGAssociateMouseAndMouseCursorPosition(i32::from(connected)) };
+        if let Some(diagnostics) = self.0.filter(|_| !connected) {
+            diagnostics.record_cursor_freeze(result);
+        }
+        result == 0
     }
 }
 static SOURCE_CURSOR: Mutex<source_cursor::FreezeState> =
@@ -281,20 +285,23 @@ static SOURCE_CURSOR: Mutex<source_cursor::FreezeState> =
 extern "C" fn release_source_cursor_at_exit() {
     match SOURCE_CURSOR.try_lock() {
         Ok(mut state) => {
-            state.release(&mut NativeCursor);
+            state.release(&mut NativeCursor(None));
         }
         Err(std::sync::TryLockError::Poisoned(error)) => {
-            error.into_inner().release(&mut NativeCursor);
+            error.into_inner().release(&mut NativeCursor(None));
         }
         // Another thread is mid-request; reconnecting is the only safe exit state.
         Err(std::sync::TryLockError::WouldBlock) => {
-            source_cursor::CursorBackend::associate(&mut NativeCursor, true);
+            source_cursor::CursorBackend::associate(&mut NativeCursor(None), true);
         }
     }
 }
 /// Session-side handoff path, outside callbacks. `current` is evaluated under
 /// the same lock as every release, so a stale phase can never disconnect late.
-pub(super) fn freeze_source_cursor(current: impl FnOnce() -> bool) {
+pub(super) fn freeze_source_cursor(
+    current: impl FnOnce() -> bool,
+    diagnostics: Option<&input_diagnostics::InputDiagnostics>,
+) {
     static EXIT_HOOK: std::sync::Once = std::sync::Once::new();
     EXIT_HOOK.call_once(|| unsafe {
         let _ = atexit(release_source_cursor_at_exit);
@@ -302,14 +309,14 @@ pub(super) fn freeze_source_cursor(current: impl FnOnce() -> bool) {
     let mut state = SOURCE_CURSOR
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    state.freeze(current(), &mut NativeCursor);
+    state.freeze(current(), &mut NativeCursor(diagnostics));
 }
 pub(super) fn release_source_cursor() -> Result<()> {
     let mut state = SOURCE_CURSOR
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     ensure!(
-        state.release(&mut NativeCursor),
+        state.release(&mut NativeCursor(None)),
         "source cursor association could not be restored"
     );
     Ok(())
@@ -323,7 +330,7 @@ fn reconcile_source_cursor(remote: impl FnOnce() -> bool) {
         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    state.reconcile(remote(), &mut NativeCursor);
+    state.reconcile(remote(), &mut NativeCursor(None));
 }
 struct FractionalWheel {
     route: Option<CaptureRoute>,
@@ -485,7 +492,7 @@ pub(super) fn capture_receiving(
             SOURCE_CURSOR
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .finish_capture(&receive_gate, &mut NativeCursor);
+                .finish_capture(&receive_gate, &mut NativeCursor(None));
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
             CFRelease(source);
             CFRelease(tap);
@@ -557,7 +564,10 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                     // not a reliably paired key stream, and CGEventSourceKeyState
                     // reports Caps Lock as a latched toggle rather than a press.
                     if matches!(route, CaptureRoute::Receiving(_)) {
-                        s.gate.request_takeover(route);
+                        s.gate.request_takeover(
+                            route,
+                            input_diagnostics::LeaseCount::InputTakeover,
+                        );
                         return true;
                     }
                     return false;
@@ -650,7 +660,8 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
             _ => (),
         }
         if matches!(route, CaptureRoute::Receiving(_)) {
-            s.gate.request_takeover(route);
+            s.gate
+                .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
             return true;
         }
         route.remote()

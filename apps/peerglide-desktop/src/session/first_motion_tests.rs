@@ -1,7 +1,7 @@
 use super::{monitor_layout, run_with_diagnostics, send, transport, Policy, SessionControls};
 use anyhow::{ensure, Context, Result};
 use peerglide_platform::context::{PermissionStatus, SecureInput};
-use peerglide_platform::input_diagnostics::{InputDiagnostics, Phase};
+use peerglide_platform::input_diagnostics::{Count, InputDiagnostics, LeaseCount, Phase};
 use peerglide_platform::{now_ms, CaptureGate, CaptureRoute, Captured};
 use peerglide_protocol::{decode, encode, Edge, Input, InputCapabilities, Message, Motion};
 use std::{
@@ -368,6 +368,22 @@ async fn exercise(
                 "previous native ownership was not recovered"
             );
         }
+        if native && outbound && end == End::Release {
+            let snapshot = diagnostics.snapshot(Phase::End);
+            ensure!(
+                snapshot.count(Count::EdgeReturn) == 1 && snapshot.count(Count::PeerRelease) == 1,
+                "edge return and peer release were not counted separately"
+            );
+        }
+        if cfg!(target_os = "macos") && native && outbound {
+            let snapshot = diagnostics.snapshot(Phase::End);
+            let freeze = snapshot.lease();
+            ensure!(
+                freeze.count(LeaseCount::FreezeAccepted) + freeze.count(LeaseCount::FreezeRejected)
+                    > 0,
+                "the committed Mac route never requested native cursor freezing"
+            );
+        }
         Ok(packet)
     };
     let result = tokio::time::timeout(Duration::from_secs(10), trial).await;
@@ -376,6 +392,13 @@ async fn exercise(
         std::io::stdout().lock(),
         "first motion source_dials={source_dials} native={native} outbound={outbound} end={end:?} {summary}"
     )?;
+    if cfg!(target_os = "macos") && native && outbound {
+        writeln!(
+            std::io::stdout().lock(),
+            "macOS source freeze result: source_dials={source_dials} end={end:?} {}",
+            summary.lease()
+        )?;
+    }
     result.context("control session deadline")?
 }
 
@@ -611,14 +634,67 @@ async fn probe_source(
         if !end.releases() {
             break;
         }
-        send(
-            tx,
-            &Message::Release {
-                lease,
-                cursor: None,
-            },
-        )
-        .await?;
+        if end == End::Release && round == 0 {
+            let back = if right { -1.0 } else { 1.0 };
+            events
+                .send(Captured::Motion {
+                    dx: back * (0.102 * width + 4.0),
+                    dy: 0.0,
+                    route,
+                })
+                .await?;
+            let packet = tokio::time::timeout(Duration::from_millis(500), connection.read_datagram())
+                .await
+                .context("a small return-edge overshoot did not preserve forwarding")??;
+            let jitter: Motion = decode(&packet).map_err(anyhow::Error::msg)?;
+            ensure!(
+                jitter.lease == lease && jitter.sequence == 2 && gate.is_current(route),
+                "a small overshoot returned control before a deliberate push"
+            );
+            events
+                .send(Captured::Motion {
+                    dx: 5.0 * back,
+                    dy: 0.0,
+                    route,
+                })
+                .await?;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match transport::receive(rx).await? {
+                        Message::Ping { lease: active } if active == lease => {
+                            send(tx, &Message::Pong { lease }).await?;
+                        }
+                        Message::Release { lease: active, cursor: Some(cursor) }
+                            if active == lease
+                                && cursor.lease == lease
+                                && (3..=4).contains(&cursor.sequence) =>
+                        {
+                            return Ok(());
+                        }
+                        _ => anyhow::bail!("the return push did not send a terminal Release"),
+                    }
+                }
+            })
+            .await
+            .context("wait for deliberate edge return")??;
+            ensure!(
+                connection.close_reason().is_none(),
+                "edge return unexpectedly closed the connection"
+            );
+            writeln!(
+                std::io::stdout().lock(),
+                "source edge return: edge={edge:?} small_overshoot_forwarded=true terminal_release=true connection_open=true"
+            )?;
+        } else {
+            send(
+                tx,
+                &Message::Release {
+                    lease,
+                    cursor: None,
+                },
+            )
+            .await?;
+        }
         tokio::time::timeout(Duration::from_millis(800), async {
             loop {
                 if matches!(gate.route(), Some(CaptureRoute::Local(_))) {
@@ -628,7 +704,7 @@ async fn probe_source(
             }
         })
         .await
-        .context("peer Release did not restore local capture")?;
+        .context("control release did not restore local capture")?;
         // A heartbeat queued before Release can still precede the next
         // Acquire on the reliable stream. Fence the round before rearming.
         send(tx, &Message::Ping { lease: 0 }).await?;

@@ -177,14 +177,17 @@ mod implementation {
                 ReceiveAck::Submitted
             }
         }
-        pub fn request_recovery(&self, epoch: CaptureEpoch) {
-            if self.shared.scope(epoch) {
-                // Monotonic within this capture instance: an old callback/request
-                // cannot overwrite a newer epoch's coalesced recovery notification.
-                self.shared
-                    .recovery
-                    .fetch_max(epoch.generation, Ordering::AcqRel);
+        pub fn request_recovery(&self, epoch: CaptureEpoch) -> bool {
+            if !self.shared.scope(epoch) {
+                return false;
             }
+            // Monotonic within this capture instance: an old callback/request
+            // cannot overwrite a newer epoch's coalesced recovery notification.
+            let previous = self
+                .shared
+                .recovery
+                .fetch_max(epoch.generation, Ordering::AcqRel);
+            previous < epoch.generation && self.shared.exact(epoch)
         }
         pub fn request_stop(&self) {
             // This is the same atomic word used by source commit. Close it
@@ -2865,7 +2868,9 @@ mod unsupported {
         pub fn outcome(&self) -> ReceiveAck {
             ReceiveAck::RecoveryRequired
         }
-        pub fn request_recovery(&self, _epoch: CaptureEpoch) {}
+        pub fn request_recovery(&self, _epoch: CaptureEpoch) -> bool {
+            false
+        }
         pub fn request_stop(&self) {
             self.stop.store(true, Ordering::Release);
         }

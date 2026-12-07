@@ -1,7 +1,7 @@
 //! Text copied from the diagnostics page. Only facts this computer knows:
 //! no host name, certificate fingerprint, address or input content.
 use super::*;
-use peerglide_platform::input_diagnostics::{is_held_line, is_summary, PEER_PREFIX};
+use peerglide_platform::input_diagnostics::{is_held_line, is_lease_line, is_summary, PEER_PREFIX};
 
 const MAX_EVENTS: usize = 5;
 
@@ -10,6 +10,7 @@ const MAX_EVENTS: usize = 5;
 #[derive(Clone, Default)]
 pub(super) struct Latest {
     pub summary: Option<String>,
+    pub lease: Option<String>,
     pub held: Option<String>,
     pub events: Vec<String>,
     pub peer_summary: Option<String>,
@@ -51,6 +52,9 @@ impl Latest {
         if is_summary(line) {
             self.summary = Some(line.to_owned());
             Seen::Logged
+        } else if is_lease_line(line) {
+            self.lease = Some(line.to_owned());
+            Seen::Quiet
         } else if is_held_line(line, true) {
             self.held = Some(line.to_owned());
             Seen::Quiet
@@ -65,6 +69,7 @@ impl Latest {
     pub(super) fn local_lines(&self) -> Vec<&str> {
         let mut lines = Vec::new();
         lines.extend(self.summary.as_deref());
+        lines.extend(self.lease.as_deref());
         lines.extend(self.held.as_deref());
         lines.extend(self.events.iter().map(String::as_str));
         lines
@@ -271,11 +276,14 @@ mod tests {
         let sample = sample.to_string();
         let event = d.held_report(HeldCause::BlockGate, 1, false, false);
         let event = event.to_string();
+        let lease = d.snapshot(Phase::Sample).lease().to_string();
         let peer_summary = format!("{PEER_PREFIX}{summary}");
         let peer_event = format!("{PEER_PREFIX}{event}");
         let forged = format!("{PEER_PREFIX}KVM-HELD/1 sample key=4");
         let mut latest = Latest::default();
         assert_eq!(latest.observe(&summary), Seen::Logged);
+        assert_eq!(latest.observe(&lease), Seen::Quiet);
+        assert_eq!(latest.observe(&format!("{PEER_PREFIX}{lease}")), Seen::Quiet);
         assert_eq!(latest.observe(&sample), Seen::Quiet);
         assert_eq!(latest.observe(&event), Seen::Logged);
         assert_eq!(latest.observe(&peer_summary), Seen::Quiet);
@@ -288,7 +296,7 @@ mod tests {
         assert_eq!(latest.peer_events.as_slice(), std::slice::from_ref(&event));
 
         let text = both_text("H", &latest);
-        let local = format!("{summary}\n{sample}\n{event}");
+        let local = format!("{summary}\n{lease}\n{sample}\n{event}");
         let peer = format!("{summary}\n{event}");
         assert_eq!(text, format!("H\n本机：\n{local}\n另一台：\n{peer}"));
         for _ in 0..10 {

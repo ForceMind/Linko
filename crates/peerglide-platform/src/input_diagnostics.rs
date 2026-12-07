@@ -1,6 +1,6 @@
 //! Session-local aggregate observations. No input payload leaves the owner.
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::{sync::Mutex, time::Duration};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,9 +183,67 @@ const KEYS: [&str; Count::EdgeRearm as usize + 1] = [
     "edge_rearm",
 ];
 
+/// Lease observations are local diagnostics and are not appended to the peer wire summary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaseCount {
+    MotionTakeover,
+    InputTakeover,
+    ReceiverFence,
+    ReceiverExpiry,
+    FreezeAccepted,
+    FreezeRejected,
+}
+
+const LEASE_KEYS: [&str; LeaseCount::FreezeRejected as usize + 1] = [
+    "rx_motion",
+    "rx_input",
+    "rx_fence",
+    "rx_expiry",
+    "freeze_ok",
+    "freeze_err",
+];
+
+#[derive(Default)]
+pub struct LeaseSnapshot {
+    counts: [u32; LEASE_KEYS.len()],
+    freeze_code: i32,
+}
+
+impl LeaseSnapshot {
+    pub fn count(&self, count: LeaseCount) -> u32 {
+        self.counts[count as usize]
+    }
+}
+
+impl fmt::Display for LeaseSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KVM-LEASE/1")?;
+        for (key, value) in LEASE_KEYS.iter().zip(self.counts) {
+            write!(f, " {key}={value}")?;
+        }
+        write!(f, " freeze_code={}", self.freeze_code)
+    }
+}
+
+/// Accept only the fixed numeric record from the local worker.
+pub fn is_lease_line(line: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    line.len() <= 192
+        && !line.bytes().any(|b| b.is_ascii_control())
+        && fields.next() == Some("KVM-LEASE/1")
+        && held_numbers(&mut fields, &LEASE_KEYS)
+        && fields
+            .next()
+            .and_then(|field| field.strip_prefix("freeze_code="))
+            .is_some_and(|value| value.parse::<i32>().is_ok())
+        && fields.next().is_none()
+}
+
 pub struct InputDiagnostics {
     stopped: AtomicBool,
     counts: [AtomicU32; KEYS.len()],
+    lease_counts: [AtomicU32; LEASE_KEYS.len()],
+    freeze_code: AtomicI32,
     heartbeat_rtt_us: Mutex<Vec<u32>>,
     #[cfg(windows)]
     next_cursor_sample: std::sync::atomic::AtomicU64,
@@ -205,6 +263,8 @@ impl Default for InputDiagnostics {
         Self {
             stopped: AtomicBool::new(false),
             counts: std::array::from_fn(|_| AtomicU32::new(0)),
+            lease_counts: std::array::from_fn(|_| AtomicU32::new(0)),
+            freeze_code: AtomicI32::new(0),
             heartbeat_rtt_us: Mutex::new(Vec::with_capacity(MAX_HEARTBEAT_SAMPLES)),
             #[cfg(windows)]
             next_cursor_sample: std::sync::atomic::AtomicU64::new(0),
@@ -434,6 +494,26 @@ impl InputDiagnostics {
         }
     }
 
+    /// Callback-safe when recording the first takeover request for an epoch.
+    pub fn increment_lease(&self, count: LeaseCount) {
+        if self.active() {
+            self.lease_counts[count as usize].fetch_add(1, Relaxed);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn record_cursor_freeze(&self, code: i32) {
+        if self.active() {
+            self.freeze_code.store(code, Relaxed);
+            let counter = if code == 0 {
+                LeaseCount::FreezeAccepted
+            } else {
+                LeaseCount::FreezeRejected
+            };
+            self.lease_counts[counter as usize].fetch_add(1, Relaxed);
+        }
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Relaxed);
     }
@@ -463,6 +543,10 @@ impl InputDiagnostics {
         Snapshot {
             phase,
             counts: std::array::from_fn(|i| self.counts[i].load(Relaxed)),
+            lease: LeaseSnapshot {
+                counts: std::array::from_fn(|i| self.lease_counts[i].load(Relaxed)),
+                freeze_code: self.freeze_code.load(Relaxed),
+            },
             heartbeat_samples: samples.len(),
             heartbeat_p95_us,
             #[cfg(windows)]
@@ -483,9 +567,20 @@ pub enum Phase {
 pub struct Snapshot {
     phase: Phase,
     counts: [u32; KEYS.len()],
+    lease: LeaseSnapshot,
     heartbeat_samples: usize,
     heartbeat_p95_us: u32,
     first_receive_timeout: u32,
+}
+
+impl Snapshot {
+    pub fn count(&self, count: Count) -> u32 {
+        self.counts[count as usize]
+    }
+
+    pub fn lease(&self) -> &LeaseSnapshot {
+        &self.lease
+    }
 }
 
 impl fmt::Display for Snapshot {
@@ -582,6 +677,7 @@ mod tests {
         let summary = Snapshot {
             phase: Phase::Expired,
             counts: [u32::MAX; KEYS.len()],
+            lease: LeaseSnapshot::default(),
             heartbeat_samples: MAX_HEARTBEAT_SAMPLES,
             heartbeat_p95_us: u32::MAX,
             first_receive_timeout: 55,
@@ -614,6 +710,29 @@ mod tests {
         assert!(!is_summary(&summary.replace("KVM-DIAG/5", "KVM-DIAG/4")));
         assert!(!is_summary(&(summary.clone() + " path=/private")));
         assert!(!is_summary(&summary.replace("cap=", "address=")));
+    }
+
+    #[test]
+    fn lease_details_are_numeric_local_only_and_stop_with_diagnostics() {
+        let diagnostics = InputDiagnostics::default();
+        diagnostics.increment_lease(LeaseCount::MotionTakeover);
+        diagnostics.record_cursor_freeze(0);
+        diagnostics.record_cursor_freeze(-1000);
+        diagnostics.stop();
+        diagnostics.increment_lease(LeaseCount::InputTakeover);
+        diagnostics.record_cursor_freeze(0);
+
+        let snapshot = diagnostics.snapshot(Phase::End);
+        let line = snapshot.lease().to_string();
+        assert_eq!(
+            line,
+            "KVM-LEASE/1 rx_motion=1 rx_input=0 rx_fence=0 rx_expiry=0 freeze_ok=1 freeze_err=1 freeze_code=-1000"
+        );
+        assert!(is_lease_line(&line));
+        assert!(!is_lease_line(&format!("{line} key=4")));
+        assert!(!is_lease_line(&line.replace("freeze_code=-1000", "freeze_code=unknown")));
+        assert!(!is_summary(&line));
+        assert!(!snapshot.to_string().contains("freeze_code"));
     }
 
     #[test]
