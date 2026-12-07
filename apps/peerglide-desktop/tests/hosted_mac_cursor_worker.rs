@@ -204,7 +204,7 @@ async fn exercise(end: End) -> Result<()> {
                         lease: returned,
                         cursor: Some(_),
                     } if returned == lease => break,
-                    other => bail!("unexpected control while waiting for edge return: {other:?}"),
+                    _ => bail!("unexpected message while waiting for edge return"),
                 }
             }
             wait_visible(true).await?;

@@ -1,9 +1,8 @@
 //! Main-thread AppKit ownership for authenticated Mac source sessions.
 use crate::{now_ms, CaptureCommit, CaptureCommitToken, CaptureEpoch, CaptureGate};
 use anyhow::{anyhow, ensure, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +15,8 @@ extern "C" {
 
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
 }
-
-static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 enum Phase {
@@ -188,16 +186,19 @@ pub(super) fn prepare(
                 return Ok(Some(CaptureCommit::Cancelled));
             }
         }
-        let previous = GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                old.checked_add(1)
-            })
-            .map_err(|_| anyhow!("Mac cursor generation exhausted"))?;
+        let generation = GENERATION.with(|counter| {
+            let next = counter
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Mac cursor generation exhausted"))?;
+            counter.set(next);
+            Ok::<_, anyhow::Error>(next)
+        })?;
         host.job = Some(Job {
             gate: gate.clone(),
             token,
             deadline,
-            generation: previous + 1,
+            generation,
             phase: Phase::Requested,
         });
         Ok(Some(CaptureCommit::Retry))
