@@ -333,6 +333,18 @@ impl HookState {
                 return true;
             }
         }
+        #[cfg(test)]
+        if let (Some(probe), CaptureRoute::Receiving(epoch), Captured::Motion { dx, dy, .. }) =
+            (self.gate.0.mouse_handoff_probe.get(), route, event)
+        {
+            if self.gate.0.receive.get().is_some_and(|control| {
+                control.snapshot(epoch) == ReceiveSnapshot::Active
+            }) {
+                probe.local_motion(dx, dy);
+            }
+            // The probe observes eligibility without ending the current lease.
+            return true;
+        }
         if matches!(route, CaptureRoute::Receiving(_)) {
             self.gate
                 .request_takeover(route, input_diagnostics::LeaseCount::MotionTakeover);

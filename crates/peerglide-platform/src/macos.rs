@@ -1245,6 +1245,45 @@ mod tests {
         assert_eq!(modifier_flags(0), 0);
     }
 
+    #[tokio::test]
+    async fn hosted_mouse_handoff_eligibility_uses_the_existing_event_tap() -> Result<()> {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return Ok(());
+        }
+        let gate = CaptureGate::default();
+        let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
+        assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
+        let (events, _received) = capture_event_channel();
+        let mut session = capture_with_gate(events, input_capabilities(), None, None, gate)?;
+        let mut driver = session
+            .take_receive_driver()?
+            .context("missing macOS receive driver")?;
+        let result = crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
+            unsafe {
+                let cursor = OwnedEvent::created(CGEventCreate(null_mut()))
+                    .map_err(ReceiveError::Native)?;
+                let Point { x, y } = CGEventGetLocation(cursor.0);
+                let motion = OwnedEvent::created(CGEventCreateMouseEvent(
+                    null_mut(),
+                    5,
+                    Point { x: x + 4.0, y },
+                    0,
+                ))
+                .map_err(ReceiveError::Native)?;
+                CGEventSetIntegerValueField(motion.0, 4, 4);
+                CGEventPost(0, motion.0);
+            }
+            Ok(())
+        })
+        .await;
+        let shutdown = session.shutdown();
+        result?;
+        shutdown?;
+        Ok(())
+    }
+
     fn callback_gate() -> (CaptureGate, CaptureEvents) {
         let (state, events) = crate::hook_tests::state(32);
         let gate = state.gate.clone();

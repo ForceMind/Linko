@@ -30,6 +30,8 @@ PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按�
 
 Mac 隔离原型从独立分支 `mac-background-cursor-prototype` 的 `peerglide-platform/tests/mac_background_cursor.rs` 继续。现有工作区测试只在 GitHub 托管 macOS 上用临时文件构建 standalone AppKit fixture。先核对三个代次的隐藏与清理、过期代次拒绝、前台焦点和独立进程退出回读，对应 [PR #405 验证](https://github.com/ForceMind/Linko/actions/runs/47811136510/job/146601510427)。用户已批准在 PR #180 接入：从 `macos_cursor_host.rs`、`macos_background_cursor.mm` 和会话的 `advance_pending` 继续核对首包和回程、断线及退出。任何缺失能力或负面读数都在同一候选的 Actions 记录。
 
+换手条件验证从基于 #406 的 `native-mouse-handoff-probe` 分支继续。测试入口在 `crates/peerglide-platform/src/mouse_handoff_probe.rs`，Windows 和 macOS 沿用已有捕获线程与接收注入。探针只验证申请资格，正式换手仍需先核对停流、光标恢复回执与键盘焦点归属。编译、格式检查和回归仍只在 Actions 跑，物理证据归 #3/C06。
+
 双键盘本批从独立分支 `shared-active-screen-keyboard` 的 `input_hello.rs`、`shared_keyboard.rs` 及原生接收工作器继续。两端的原生 CLI 都需显式 `--shared-keyboard`，目标继续使用 `--allow-control`。互相确认能力后仅在有效接收租约合并按键。Windows 托管原生输入测试、Mac 实际 worker 回归和延迟松键回归按草稿 PR 精确提交核对。#3/C06 仍由用户最后统一验收。
 
 在仓库根目录，使用已有 stable Rust（GUI 最低 1.95）和 Python 3：
