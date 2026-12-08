@@ -36,11 +36,14 @@ impl Probe {
         if self.generation.load(Ordering::Acquire) != epoch.generation {
             return None;
         }
-        let ordinal = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .ok()?;
+        let mut ordinal = NEXT.load(Ordering::Relaxed);
+        loop {
+            let next = ordinal.checked_add(1)?;
+            match NEXT.compare_exchange_weak(ordinal, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(observed) => ordinal = observed,
+            }
+        }
         self.signal
             .store(u64::from(ordinal) << 1, Ordering::Release);
         Some((PREFIX | u64::from(ordinal)) as i64)
