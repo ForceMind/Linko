@@ -847,14 +847,16 @@ fn receive_global_pointer(
             .lock()
             .map_err(|_| NativeFailure::BeforeSubmission)?;
         #[cfg(test)]
-        let tracked_tag = STATE.with_borrow(|state| {
-            let gate = &state.as_ref()?.gate;
-            let probe = gate.0.hosted_pointer_receipt.get()?;
-            probe.publish(gate.receiving_epoch()?)
-        });
+        let tag = STATE
+            .with_borrow(|state| {
+                let gate = &state.as_ref()?.gate;
+                let probe = gate.0.hosted_pointer_receipt.get()?;
+                probe.publish(gate.receiving_epoch()?)
+            })
+            .unwrap_or(TAG);
         #[cfg(not(test))]
-        let tracked_tag: Option<i64> = None;
-        event.submit_tagged(modifier_flags(*modifiers), tracked_tag.unwrap_or(TAG));
+        let tag = TAG;
+        event.submit_tagged(modifier_flags(*modifiers), tag);
         Ok(())
     }
 }
