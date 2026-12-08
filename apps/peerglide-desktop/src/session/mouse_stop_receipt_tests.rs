@@ -1,7 +1,9 @@
 //! Authenticated loopback workers for the pointer-only stop receipt.
 use super::{recovery::Recovery, send, transport, MotionOutbox};
 use anyhow::{ensure, Context, Result};
-use peerglide_protocol::{decode, encode, Edge, Input, InputCapabilities, Message, Motion, MAX_FRAME, VERSION};
+use peerglide_protocol::{
+    decode, encode, Edge, Input, InputCapabilities, Message, Motion, MAX_FRAME, VERSION,
+};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -71,7 +73,10 @@ impl Worker {
         let peer = transport::receive_frame(&mut self.rx, &mut buffer).await?;
         ensure!(matches!(
             transport::decode_message(peer)?,
-            Message::Hello { version: VERSION, .. }
+            Message::Hello {
+                version: VERSION,
+                ..
+            }
         ));
         let peer: Value = serde_json::from_slice(peer)?;
         if !dialer {
@@ -111,7 +116,12 @@ async fn workers(source_offer: bool, target_offer: bool) -> Result<(Worker, Work
         let connection = source.connect(address, "peerglide.local")?.await?;
         transport::verify_peer(&connection, &b.certificate)?;
         let (tx, rx) = connection.open_bi().await?;
-        let mut worker = Worker { connection, _endpoint: source.clone(), tx, rx };
+        let mut worker = Worker {
+            connection,
+            _endpoint: source.clone(),
+            tx,
+            rx,
+        };
         let mutual = worker.hello(source_offer, true).await?;
         Ok::<_, anyhow::Error>((worker, mutual))
     };
@@ -119,7 +129,12 @@ async fn workers(source_offer: bool, target_offer: bool) -> Result<(Worker, Work
         let connection = target.accept().await.context("no fixture peer")?.await?;
         transport::verify_peer(&connection, &a.certificate)?;
         let (tx, rx) = connection.accept_bi().await?;
-        let mut worker = Worker { connection, _endpoint: target.clone(), tx, rx };
+        let mut worker = Worker {
+            connection,
+            _endpoint: target.clone(),
+            tx,
+            rx,
+        };
         let mutual = worker.hello(target_offer, false).await?;
         Ok::<_, anyhow::Error>((worker, mutual))
     };
@@ -207,7 +222,10 @@ impl TargetInput {
     }
 
     fn request_stop(&mut self) -> Option<Value> {
-        if self.waiting || self.held_buttons != 0 || !self.recovery.receiver.accepts(self.scope.lease, NOW) {
+        if self.waiting
+            || self.held_buttons != 0
+            || !self.recovery.receiver.accepts(self.scope.lease, NOW)
+        {
             return None;
         }
         self.waiting = true;
@@ -239,7 +257,12 @@ impl TargetInput {
     }
 
     fn remote_input(&mut self, message: Message) -> Result<bool> {
-        let Message::Input { lease, event, cursor } = message else {
+        let Message::Input {
+            lease,
+            event,
+            cursor,
+        } = message
+        else {
             anyhow::bail!("expected reliable input");
         };
         if self.waiting {
@@ -299,7 +322,12 @@ impl TargetInput {
 }
 
 fn motion(sequence: u64, x: f64) -> Motion {
-    Motion { lease: LEASE, sequence, x, y: 0.5 }
+    Motion {
+        lease: LEASE,
+        sequence,
+        x,
+        y: 0.5,
+    }
 }
 
 fn key(usage: u16, down: bool) -> Input {
@@ -307,11 +335,23 @@ fn key(usage: u16, down: bool) -> Input {
 }
 
 fn input(event: Input, old_position: Motion) -> Message {
-    Message::Input { lease: LEASE, event, cursor: old_position }
+    Message::Input {
+        lease: LEASE,
+        event,
+        cursor: old_position,
+    }
 }
 
 async fn grant(source: &mut Worker, target: &mut Worker, input: &mut TargetInput) -> Result<()> {
-    send(&mut source.tx, &Message::Acquire { lease: LEASE, edge: Edge::Right, along: 0.5 }).await?;
+    send(
+        &mut source.tx,
+        &Message::Acquire {
+            lease: LEASE,
+            edge: Edge::Right,
+            along: 0.5,
+        },
+    )
+    .await?;
     ensure!(matches!(
         transport::receive(&mut target.rx).await?,
         Message::Acquire { lease: LEASE, .. }
@@ -339,9 +379,15 @@ async fn authenticated_stop_drains_old_motion_without_moving_the_keyboard_target
             source.send_motion(motion(1, 0.25))?;
             assert!(pointer.queue(motion(2, 0.9)));
             assert!(pointer.stop(id, &source.receive_control().await?));
-            assert!(pointer.outbox.take_due(tokio::time::Instant::now()).is_none());
+            assert!(pointer
+                .outbox
+                .take_due(tokio::time::Instant::now())
+                .is_none());
             assert!(!pointer.queue(motion(3, 0.95)));
-            let stale = StopId { generation: id.generation - 1, ..id };
+            let stale = StopId {
+                generation: id.generation - 1,
+                ..id
+            };
             source.send_control(&stale.frame("stopped")).await?;
             source.send_control(&id.frame("stopped")).await?;
             // A previously accepted packet can arrive after a control receipt.
@@ -350,16 +396,24 @@ async fn authenticated_stop_drains_old_motion_without_moving_the_keyboard_target
             send(&mut source.tx, &input(key(4, false), motion(4, 0.95))).await?;
             ensure!(matches!(
                 transport::receive(&mut source.rx).await?,
-                Message::Release { lease: LEASE, cursor: None }
+                Message::Release {
+                    lease: LEASE,
+                    cursor: None
+                }
             ));
             Ok::<_, anyhow::Error>(())
         };
         let target_task = async {
             assert!(receiving.accept_motion(target.receive_motion().await?));
-            target.send_control(&receiving.request_stop().unwrap()).await?;
+            target
+                .send_control(&receiving.request_stop().unwrap())
+                .await?;
             assert!(!receiving.accept_receipt(&target.receive_control().await?));
             assert!(receiving.accept_receipt(&target.receive_control().await?));
-            assert!(!receiving.ready(), "old native pointer operation still pending");
+            assert!(
+                !receiving.ready(),
+                "old native pointer operation still pending"
+            );
             receiving.drained();
             assert!(receiving.ready());
             assert!(!receiving.accept_receipt(&id.frame("stopped")));
@@ -376,7 +430,14 @@ async fn authenticated_stop_drains_old_motion_without_moving_the_keyboard_target
             assert!(receiving.local_keys == [key(5, true), key(5, false)]);
             receiving.recover()?;
             assert!(!receiving.ready());
-            send(&mut target.tx, &Message::Release { lease: LEASE, cursor: None }).await
+            send(
+                &mut target.tx,
+                &Message::Release {
+                    lease: LEASE,
+                    cursor: None,
+                },
+            )
+            .await
         };
         tokio::try_join!(source_task, target_task)?;
         Ok::<_, anyhow::Error>(())
@@ -395,18 +456,24 @@ async fn missing_stop_receipt_keeps_the_fence_closed_and_recovers_owned_keys() -
             grant(&mut source, &mut target, &mut receiving).await?;
             send(&mut source.tx, &input(key(4, true), motion(1, 0.25))).await?;
             assert!(receiving.remote_input(transport::receive(&mut target.rx).await?)?);
-            target.send_control(&receiving.request_stop().unwrap()).await?;
+            target
+                .send_control(&receiving.request_stop().unwrap())
+                .await?;
             let mut pointer = SourcePointer::new();
             assert!(pointer.stop(source.stop_id()?, &source.receive_control().await?));
             if disconnect {
-                source.connection.close(0u8.into(), b"fixture peer disconnected");
+                source
+                    .connection
+                    .close(0u8.into(), b"fixture peer disconnected");
             }
             if disconnect {
                 assert!(target.receive_control().await.is_err());
             } else {
-                assert!(tokio::time::timeout(Duration::from_millis(150), target.receive_control())
-                    .await
-                    .is_err());
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), target.receive_control())
+                        .await
+                        .is_err()
+                );
             }
             assert!(!receiving.ready());
             receiving.recover()?;
@@ -426,15 +493,30 @@ async fn stop_probe_is_mutual_and_dragging_delays_the_request() -> Result<()> {
         let (mut source, mut target, mutual) = workers(true, false).await?;
         assert!(!mutual);
         send(&mut source.tx, &Message::Ping { lease: 0 }).await?;
-        assert!(matches!(transport::receive(&mut target.rx).await?, Message::Ping { lease: 0 }));
+        assert!(matches!(
+            transport::receive(&mut target.rx).await?,
+            Message::Ping { lease: 0 }
+        ));
         let (mut source, mut target, mutual) = workers(true, true).await?;
         assert!(mutual);
         let id = target.stop_id()?;
         let mut receiving = TargetInput::new(id);
         grant(&mut source, &mut target, &mut receiving).await?;
-        assert!(receiving.remote_input(input(Input::Button { button: 1, down: true }, motion(1, 0.25)))?);
+        assert!(receiving.remote_input(input(
+            Input::Button {
+                button: 1,
+                down: true
+            },
+            motion(1, 0.25)
+        ))?);
         assert!(receiving.request_stop().is_none());
-        assert!(receiving.remote_input(input(Input::Button { button: 1, down: false }, motion(2, 0.25)))?);
+        assert!(receiving.remote_input(input(
+            Input::Button {
+                button: 1,
+                down: false
+            },
+            motion(2, 0.25)
+        ))?);
         assert!(receiving.request_stop().is_some());
         let (other, _, _) = workers(true, true).await?;
         assert!(!receiving.accept_receipt(&other.stop_id()?.frame("stopped")));
