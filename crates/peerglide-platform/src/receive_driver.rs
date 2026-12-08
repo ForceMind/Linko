@@ -1011,9 +1011,11 @@ mod implementation {
                     {
                         // Explicit pointer commands in the probe represent movements
                         // that already passed the session's lease/replay checks.
-                        if active.probe_point.replace(point).is_some_and(|previous| {
-                            (previous.x, previous.y) != (point.x, point.y)
-                        }) {
+                        if active
+                            .probe_point
+                            .replace(point)
+                            .is_some_and(|previous| (previous.x, previous.y) != (point.x, point.y))
+                        {
                             probe.remote_moved();
                         }
                     }

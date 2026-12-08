@@ -1262,8 +1262,8 @@ mod tests {
             .context("missing macOS receive driver")?;
         let result = crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
             unsafe {
-                let cursor = OwnedEvent::created(CGEventCreate(null_mut()))
-                    .map_err(ReceiveError::Native)?;
+                let cursor =
+                    OwnedEvent::created(CGEventCreate(null_mut())).map_err(ReceiveError::Native)?;
                 let Point { x, y } = CGEventGetLocation(cursor.0);
                 let motion = OwnedEvent::created(CGEventCreateMouseEvent(
                     null_mut(),
