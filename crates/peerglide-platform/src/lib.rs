@@ -26,6 +26,8 @@ mod hook_state;
 #[cfg(any(windows, test))]
 mod inject_thread;
 pub mod input_diagnostics;
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod mouse_handoff_probe;
 #[cfg(any(windows, target_os = "macos"))]
 mod pair_ledger;
 mod receive_driver;
@@ -251,6 +253,8 @@ struct GateState {
     control: Arc<AtomicU64>,
     healthy: std::sync::atomic::AtomicBool,
     receive: OnceLock<ReceiveControl>,
+    #[cfg(all(test, any(windows, target_os = "macos")))]
+    mouse_handoff_probe: OnceLock<Arc<mouse_handoff_probe::Probe>>,
     #[cfg(any(windows, target_os = "macos"))]
     shared_keyboard: std::sync::atomic::AtomicBool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -331,6 +335,8 @@ impl Default for CaptureGate {
             control: Arc::new(AtomicU64::new(if instance == 0 { STOPPED } else { 0 })),
             healthy: std::sync::atomic::AtomicBool::new(instance != 0),
             receive: OnceLock::new(),
+            #[cfg(all(test, any(windows, target_os = "macos")))]
+            mouse_handoff_probe: OnceLock::new(),
             #[cfg(any(windows, target_os = "macos"))]
             shared_keyboard: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(windows, target_os = "macos"))]

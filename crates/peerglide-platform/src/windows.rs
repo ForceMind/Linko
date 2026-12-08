@@ -106,13 +106,18 @@ impl WheelState {
 }
 thread_local! { static WHEEL:RefCell<WheelState>=const {RefCell::new(WheelState{route:None,remainder:[0;2]})}; }
 #[cfg(test)]
-type HostedKey = (u16, bool, tokio::sync::oneshot::Sender<bool>);
+enum HostedInput {
+    Key { usage: u16, down: bool },
+    Motion,
+}
+#[cfg(test)]
+type HostedEvent = (HostedInput, tokio::sync::oneshot::Sender<bool>);
 
 #[derive(Default)]
 pub(super) struct ReceiveWake {
     thread: std::sync::Mutex<Option<u32>>,
     #[cfg(test)]
-    hosted_key: std::sync::Mutex<Option<HostedKey>>,
+    hosted_event: std::sync::Mutex<Option<HostedEvent>>,
 }
 impl ReceiveWake {
     pub(super) fn wake(&self) {
@@ -302,14 +307,28 @@ fn capture_impl(
                 // engine and its backend live outside the STATE RefCell borrow.
                 mark_receive(ReceiveLoopPhase::Pump);
                 #[cfg(test)]
-                if let Some((usage, down, reply)) = receive
+                if let Some((event, reply)) = receive
                     .as_ref()
-                    .and_then(|(_, wake)| wake.hosted_key.lock().unwrap().take())
+                    .and_then(|(_, wake)| wake.hosted_event.lock().unwrap().take())
                 {
-                    // The hosted test represents a hardware-origin transition
-                    // without weakening production's injected-event filtering.
+                    // Represent hardware on the existing hook thread. Real SDK
+                    // echoes still go through the origin filter in mouse_hook.
                     let suppressed = STATE.with_borrow_mut(|state| {
-                        state.as_mut().is_some_and(|state| state.key(usage, down))
+                        state.as_mut().is_some_and(|state| match event {
+                            HostedInput::Key { usage, down } => state.key(usage, down),
+                            HostedInput::Motion => {
+                                let callback = state.gate.begin_event();
+                                let route = callback.route;
+                                state.movement(
+                                    Captured::Motion {
+                                        dx: 4.0,
+                                        dy: 0.0,
+                                        route,
+                                    },
+                                    route,
+                                )
+                            }
+                        })
                     });
                     let _ = reply.send(suppressed);
                 }
@@ -1376,16 +1395,20 @@ mod tests {
         hosted_shared_keyboard().await.unwrap();
     }
 
-    async fn hosted_key(wake: &ReceiveWake, usage: u16, down: bool) -> Result<bool> {
+    async fn hosted_event(wake: &ReceiveWake, event: HostedInput) -> Result<bool> {
         let (reply, received) = tokio::sync::oneshot::channel();
         assert!(wake
-            .hosted_key
+            .hosted_event
             .lock()
             .unwrap()
-            .replace((usage, down, reply))
+            .replace((event, reply))
             .is_none());
         wake.wake();
         Ok(tokio::time::timeout(Duration::from_secs(1), received).await??)
+    }
+
+    async fn hosted_key(wake: &ReceiveWake, usage: u16, down: bool) -> Result<bool> {
+        hosted_event(wake, HostedInput::Key { usage, down }).await
     }
 
     async fn hosted_shared_keyboard() -> Result<()> {
@@ -1397,6 +1420,8 @@ mod tests {
         let (events, _input) = capture_event_channel();
         let gate = CaptureGate::default();
         gate.0.shared_keyboard.store(true, Ordering::Relaxed);
+        let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
+        assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
         let wake = Arc::new(ReceiveWake::default());
         let notify = Arc::clone(&wake);
         let (mut driver, engine) =
@@ -1438,6 +1463,12 @@ mod tests {
             inject(Input::Key { usage: RSHIFT, down: false })?;
             await_native_test_holds((false, false)).await?;
             println!("Windows shared keyboard: local and remote key reached native injection; after retirement physical Up was local");
+            crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
+                ensure!(hosted_event(&wake, HostedInput::Motion).await?);
+                Ok(())
+            })
+            .await?;
+            println!("Windows native mouse handoff eligibility: 499/500ms, drag, recovery and old epoch passed");
             Ok(())
         }.await;
         let shutdown = session.shutdown();

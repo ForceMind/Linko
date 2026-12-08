@@ -689,6 +689,8 @@ mod implementation {
     struct Active {
         epoch: CaptureEpoch,
         heartbeat_at: u64,
+        #[cfg(all(test, any(windows, target_os = "macos")))]
+        probe_point: Option<ReceivePoint>,
         ledger: Ledger,
         keyboard: Option<KeyOwners>,
         draining: bool,
@@ -700,6 +702,8 @@ mod implementation {
         inbox: Receiver<Command>,
         control: ReceiveControl,
         drain_started: watch::Sender<Option<CaptureEpoch>>,
+        #[cfg(all(test, any(windows, target_os = "macos")))]
+        mouse_handoff_probe: Option<Arc<crate::mouse_handoff_probe::Probe>>,
         active: Option<Active>,
         poisoned: bool,
     }
@@ -734,6 +738,10 @@ mod implementation {
                 inbox,
                 control,
                 drain_started,
+                #[cfg(all(test, any(windows, target_os = "macos")))]
+                mouse_handoff_probe: capture
+                    .and_then(|gate| gate.0.mouse_handoff_probe.get())
+                    .cloned(),
                 active: None,
                 poisoned: false,
             },
@@ -953,9 +961,15 @@ mod implementation {
                                         .admission_request
                                         .store(request, Ordering::Release);
                                     self.control.shared.phase.store(ACTIVE, Ordering::Release);
+                                    #[cfg(all(test, any(windows, target_os = "macos")))]
+                                    if let Some(probe) = &self.mouse_handoff_probe {
+                                        probe.reset();
+                                    }
                                     self.active = Some(Active {
                                         epoch,
                                         heartbeat_at: now,
+                                        #[cfg(all(test, any(windows, target_os = "macos")))]
+                                        probe_point: None,
                                         ledger: Ledger::default(),
                                         keyboard: backend
                                             .shared_keyboard()
@@ -989,7 +1003,23 @@ mod implementation {
                     }
                 }
                 Kind::Pointer { epoch, point } => {
-                    self.apply(backend, epoch, Stamp { request, expires }, now, point, None)
+                    let result =
+                        self.apply(backend, epoch, Stamp { request, expires }, now, point, None);
+                    #[cfg(all(test, any(windows, target_os = "macos")))]
+                    if let (true, Some(probe), Some(active)) =
+                        (result.is_ok(), &self.mouse_handoff_probe, &mut self.active)
+                    {
+                        // Explicit pointer commands in the probe represent movements
+                        // that already passed the session's lease/replay checks.
+                        if active
+                            .probe_point
+                            .replace(point)
+                            .is_some_and(|previous| (previous.x, previous.y) != (point.x, point.y))
+                        {
+                            probe.remote_moved();
+                        }
+                    }
+                    result
                 }
                 Kind::Input {
                     epoch,
@@ -1091,6 +1121,10 @@ mod implementation {
             }
             if !down {
                 active.ledger.mark(event, false);
+            }
+            #[cfg(all(test, any(windows, target_os = "macos")))]
+            if let (Some(probe), Input::Button { .. }) = (&self.mouse_handoff_probe, event) {
+                probe.set_dragging(active.ledger.buttons != 0);
             }
             Ok(())
         }
