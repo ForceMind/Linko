@@ -26,6 +26,8 @@ mod hook_state;
 #[cfg(any(windows, test))]
 mod inject_thread;
 pub mod input_diagnostics;
+#[cfg(all(test, target_os = "macos"))]
+mod macos_pointer_receipt_probe;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod mouse_handoff_probe;
 #[cfg(any(windows, target_os = "macos"))]
@@ -253,6 +255,8 @@ struct GateState {
     control: Arc<AtomicU64>,
     healthy: std::sync::atomic::AtomicBool,
     receive: OnceLock<ReceiveControl>,
+    #[cfg(all(test, target_os = "macos"))]
+    hosted_pointer_receipt: OnceLock<Arc<macos_pointer_receipt_probe::Probe>>,
     #[cfg(all(test, windows))]
     hosted_pointer_hold: OnceLock<Arc<windows::HostedPointerHold>>,
     #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -337,6 +341,8 @@ impl Default for CaptureGate {
             control: Arc::new(AtomicU64::new(if instance == 0 { STOPPED } else { 0 })),
             healthy: std::sync::atomic::AtomicBool::new(instance != 0),
             receive: OnceLock::new(),
+            #[cfg(all(test, target_os = "macos"))]
+            hosted_pointer_receipt: OnceLock::new(),
             #[cfg(all(test, windows))]
             hosted_pointer_hold: OnceLock::new(),
             #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -1354,9 +1360,15 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
             return Err(NativeFailure::PermissionLost);
         }
         // Failure must leave protection unpublished; publish_mode is one CAS.
-        self.gate
+        let epoch = self
+            .gate
             .enter_receiving()
-            .ok_or(NativeFailure::BeforeSubmission)
+            .ok_or(NativeFailure::BeforeSubmission)?;
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(probe) = self.gate.0.hosted_pointer_receipt.get() {
+            probe.open(epoch);
+        }
+        Ok(epoch)
     }
     fn is_current(&self, epoch: CaptureEpoch) -> bool {
         self.gate.receiving_epoch() == Some(epoch)
