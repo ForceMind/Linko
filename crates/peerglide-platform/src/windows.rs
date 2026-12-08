@@ -106,6 +106,54 @@ impl WheelState {
 }
 thread_local! { static WHEEL:RefCell<WheelState>=const {RefCell::new(WheelState{route:None,remainder:[0;2]})}; }
 #[cfg(test)]
+#[derive(Default)]
+pub(super) struct HostedPointerHold {
+    armed: std::sync::Mutex<bool>,
+    entered: std::sync::atomic::AtomicBool,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl HostedPointerHold {
+    pub(super) fn wait_if_armed(&self) {
+        let mut armed = self.armed.lock().unwrap();
+        if *armed {
+            self.entered.store(true, Ordering::Release);
+            while *armed {
+                armed = self.wake.wait(armed).unwrap();
+            }
+        }
+    }
+
+    fn arm(&self) -> HostedPointerGuard<'_> {
+        self.entered.store(false, Ordering::Release);
+        *self.armed.lock().unwrap() = true;
+        HostedPointerGuard(self)
+    }
+
+    async fn entered(&self) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !self.entered.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+struct HostedPointerGuard<'a>(&'a HostedPointerHold);
+
+#[cfg(test)]
+impl Drop for HostedPointerGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.armed.lock().unwrap() = false;
+        self.0.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
 enum HostedInput {
     Key { usage: u16, down: bool },
     Motion,
@@ -1422,6 +1470,8 @@ mod tests {
         gate.0.shared_keyboard.store(true, Ordering::Relaxed);
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
         assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
+        let pointer_hold = Arc::new(HostedPointerHold::default());
+        assert!(gate.0.hosted_pointer_hold.set(pointer_hold.clone()).is_ok());
         let wake = Arc::new(ReceiveWake::default());
         let notify = Arc::clone(&wake);
         let (mut driver, engine) =
@@ -1463,6 +1513,7 @@ mod tests {
             inject(Input::Key { usage: RSHIFT, down: false })?;
             await_native_test_holds((false, false)).await?;
             println!("Windows shared keyboard: local and remote key reached native injection; after retirement physical Up was local");
+            hosted_pointer_stop_receipt(&mut driver, &wake, &pointer_hold).await?;
             crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
                 ensure!(hosted_event(&wake, HostedInput::Motion).await?);
                 Ok(())
@@ -1480,6 +1531,98 @@ mod tests {
         }
         result?;
         shutdown?;
+        Ok(())
+    }
+
+    async fn hosted_pointer_stop_receipt(
+        driver: &mut ReceiveDriver,
+        wake: &ReceiveWake,
+        pointer_hold: &HostedPointerHold,
+    ) -> Result<()> {
+        const RSHIFT: u16 = 0xe5;
+        let initial = ReceivePoint { x: 0.5, y: 0.5 };
+        let stale = ReceivePoint { x: 0.8, y: 0.8 };
+        let epoch = driver.begin().await?;
+
+        {
+            let hold = pointer_hold.arm();
+            driver.pointer(epoch, initial).await?;
+            pointer_hold.entered().await?;
+            let stop = driver.stop_pointer(epoch);
+            tokio::pin!(stop);
+            tokio::select! {
+                result = &mut stop => anyhow::bail!("in-flight pointer produced an early receipt: {result:?}"),
+                result = async {
+                    ensure!(hosted_key(wake, RSHIFT, true).await?);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Ok::<_, anyhow::Error>(())
+                } => result?,
+            }
+            drop(hold);
+            stop.await?;
+        }
+        await_native_test_holds((true, false)).await?;
+        let position = cursor_position().context("missing Windows pointer readback")?;
+        ensure!(
+            driver.pointer(epoch, stale).await == Err(ReceiveError::PointerStopped),
+            "stopped pointer still accepted a position"
+        );
+        driver
+            .input(
+                epoch,
+                Input::Key {
+                    usage: RSHIFT,
+                    down: true,
+                },
+                stale,
+            )
+            .await?;
+        ensure!(hosted_key(wake, RSHIFT, false).await?);
+        ensure!(
+            native_test_holds().0,
+            "local Up released the remote owner's key"
+        );
+        driver
+            .input(
+                epoch,
+                Input::Key {
+                    usage: RSHIFT,
+                    down: false,
+                },
+                stale,
+            )
+            .await?;
+        await_native_test_holds((false, false)).await?;
+        ensure!(
+            cursor_position() == Some(position),
+            "keyboard anchor moved the pointer"
+        );
+        driver.release(epoch, Some(stale)).await?;
+        await_retired(driver, epoch).await?;
+        ensure!(
+            cursor_position() == Some(position),
+            "terminal anchor moved the pointer"
+        );
+
+        let timed_out = driver.begin().await?;
+        {
+            let hold = pointer_hold.arm();
+            driver.pointer(timed_out, initial).await?;
+            pointer_hold.entered().await?;
+            let result = driver.stop_pointer(timed_out).await;
+            drop(hold);
+            ensure!(
+                result == Err(ReceiveError::Timeout),
+                "held pointer unexpectedly confirmed: {result:?}"
+            );
+        }
+        await_retired(driver, timed_out).await?;
+        let fresh = driver.begin().await?;
+        ensure!(driver.stop_pointer(timed_out).await == Err(ReceiveError::Stale));
+        ensure!(driver.pointer(fresh, initial).await? == ReceiveAck::Submitted);
+        driver.release(fresh, None).await?;
+        await_retired(driver, fresh).await?;
+        println!("Windows pointer stop receipt: in-flight wait, anchored/shared keys, timeout recovery and stale epoch passed");
         Ok(())
     }
 
