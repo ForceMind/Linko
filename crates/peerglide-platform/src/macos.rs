@@ -546,7 +546,27 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
         });
         return event;
     }
-    if CGEventGetIntegerValueField(event, 42) == TAG {
+    let tag = CGEventGetIntegerValueField(event, 42);
+    #[cfg(test)]
+    if let Some(ordinal) = macos_pointer_receipt_probe::ordinal(tag) {
+        if matches!(kind, 5..=7 | 27) {
+            const SOURCE_UNIX_PROCESS_ID: u32 = 41;
+            let pid = CGEventGetIntegerValueField(event, SOURCE_UNIX_PROCESS_ID);
+            STATE.with_borrow(|state| {
+                if let Some((probe, epoch)) = state.as_ref().and_then(|state| {
+                    Some((
+                        state.gate.0.hosted_pointer_receipt.get()?,
+                        state.gate.receiving_epoch()?,
+                    ))
+                }) {
+                    probe.observe(epoch, pid, ordinal);
+                }
+            });
+        }
+        // Even an old test injection must stay out of the physical route.
+        return event;
+    }
+    if tag == TAG {
         if matches!(kind, 5..=7 | 22 | 27) {
             STATE.with(|state| {
                 if let Ok(state) = state.try_borrow() {
@@ -718,8 +738,12 @@ impl OwnedEvent {
         }
     }
     unsafe fn submit(&self, flags: u64) {
+        self.submit_tagged(flags, TAG);
+    }
+
+    unsafe fn submit_tagged(&self, flags: u64, tag: i64) {
         CGEventSetFlags(self.0, flags);
-        CGEventSetIntegerValueField(self.0, 42, TAG);
+        CGEventSetIntegerValueField(self.0, 42, tag);
         // CGEventPost has no result. This is an SDK request, never confirmation
         // that the OS/app accepted it or that a physical key has been released.
         CGEventPost(0, self.0);
@@ -822,7 +846,15 @@ fn receive_global_pointer(
         let modifiers = MODIFIERS
             .lock()
             .map_err(|_| NativeFailure::BeforeSubmission)?;
-        event.submit(modifier_flags(*modifiers));
+        #[cfg(test)]
+        let tracked_tag = STATE.with_borrow(|state| {
+            let gate = &state.as_ref()?.gate;
+            let probe = gate.0.hosted_pointer_receipt.get()?;
+            probe.publish(gate.receiving_epoch()?)
+        });
+        #[cfg(not(test))]
+        let tracked_tag: Option<i64> = None;
+        event.submit_tagged(modifier_flags(*modifiers), tracked_tag.unwrap_or(TAG));
         Ok(())
     }
 }
@@ -1252,16 +1284,72 @@ mod tests {
         {
             return Ok(());
         }
+        for mapped in [false, true] {
+            hosted_pointer_probes(mapped).await?;
+        }
+        Ok(())
+    }
+
+    async fn hosted_pointer_probes(mapped: bool) -> Result<()> {
         let gate = CaptureGate::default();
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
+        let tap = Arc::new(macos_pointer_receipt_probe::Probe::new());
         assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
+        assert!(gate.0.hosted_pointer_receipt.set(tap.clone()).is_ok());
+        let display = if mapped {
+            Some(Arc::new(ReceiveDisplay::select((0.0, 0.0))?))
+        } else {
+            None
+        };
         let (events, _received) = capture_event_channel();
-        let mut session = capture_with_gate(events, input_capabilities(), None, None, gate)?;
+        let mut session = capture_with_gate(events, input_capabilities(), None, display, gate)?;
         let mut driver = session
             .take_receive_driver()?
             .context("missing macOS receive driver")?;
-        let result = crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
-            unsafe {
+        let result: Result<()> = async {
+            let epoch = driver.begin().await?;
+            ensure!(tap.latest(epoch).is_none());
+            for x in [0.55, 0.65] {
+                ensure!(
+                    driver.pointer(epoch, ReceivePoint { x, y: 0.55 }).await?
+                        == ReceiveAck::Submitted
+                );
+            }
+            let receipt = tap.latest(epoch).context("missing submitted macOS pointer ordinal")?;
+            tokio::time::timeout(std::time::Duration::from_millis(700), async {
+                while !tap.observed(receipt) {
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                }
+            })
+            .await
+            .context("the existing macOS tap did not observe the final pointer ordinal")?;
+            ensure!(driver.is_current(epoch));
+            driver.release(epoch, None).await?;
+            tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                }
+            })
+            .await?;
+            let fresh = driver.begin().await?;
+            ensure!(!tap.observed(receipt));
+            ensure!(tap.latest(fresh).is_none());
+            driver.release(fresh, None).await?;
+            tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                while driver.snapshot(fresh) != ReceiveSnapshot::Retired {
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                }
+            })
+            .await?;
+            std::io::Write::write_all(
+                &mut std::io::stdout().lock(),
+                format!("macOS pointer tap receipt: mapped={mapped} last_observed=true old_epoch_rejected=true\n").as_bytes(),
+            )?;
+            if mapped {
+                return Ok(());
+            }
+            crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
+                unsafe {
                 let cursor =
                     OwnedEvent::created(CGEventCreate(null_mut())).map_err(ReceiveError::Native)?;
                 let Point { x, y } = CGEventGetLocation(cursor.0);
@@ -1275,8 +1363,10 @@ mod tests {
                 CGEventSetIntegerValueField(motion.0, 4, 4);
                 CGEventPost(0, motion.0);
             }
-            Ok(())
-        })
+                Ok(())
+            })
+            .await
+        }
         .await;
         let shutdown = session.shutdown();
         result?;
