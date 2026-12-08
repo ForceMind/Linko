@@ -1173,7 +1173,11 @@ mod implementation {
             }) {
                 return Err(ReceiveError::Invalid);
             }
-            if self.active.as_ref().is_some_and(|active| active.pointer_cutoff.is_some()) {
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.pointer_cutoff.is_some())
+            {
                 let Some(key @ Input::Key { .. }) = event else {
                     return Err(ReceiveError::PointerStopped);
                 };

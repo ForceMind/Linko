@@ -1567,15 +1567,42 @@ mod tests {
             driver.pointer(epoch, stale).await == Err(ReceiveError::PointerStopped),
             "stopped pointer still accepted a position"
         );
-        driver.input(epoch, Input::Key { usage: RSHIFT, down: true }, stale).await?;
+        driver
+            .input(
+                epoch,
+                Input::Key {
+                    usage: RSHIFT,
+                    down: true,
+                },
+                stale,
+            )
+            .await?;
         ensure!(hosted_key(wake, RSHIFT, false).await?);
-        ensure!(native_test_holds().0, "local Up released the remote owner's key");
-        driver.input(epoch, Input::Key { usage: RSHIFT, down: false }, stale).await?;
+        ensure!(
+            native_test_holds().0,
+            "local Up released the remote owner's key"
+        );
+        driver
+            .input(
+                epoch,
+                Input::Key {
+                    usage: RSHIFT,
+                    down: false,
+                },
+                stale,
+            )
+            .await?;
         await_native_test_holds((false, false)).await?;
-        ensure!(cursor_position() == Some(position), "keyboard anchor moved the pointer");
+        ensure!(
+            cursor_position() == Some(position),
+            "keyboard anchor moved the pointer"
+        );
         driver.release(epoch, Some(stale)).await?;
         await_retired(driver, epoch).await?;
-        ensure!(cursor_position() == Some(position), "terminal anchor moved the pointer");
+        ensure!(
+            cursor_position() == Some(position),
+            "terminal anchor moved the pointer"
+        );
 
         let timed_out = driver.begin().await?;
         {
@@ -1584,7 +1611,10 @@ mod tests {
             pointer_hold.entered().await?;
             let result = driver.stop_pointer(timed_out).await;
             drop(hold);
-            ensure!(result == Err(ReceiveError::Timeout), "held pointer unexpectedly confirmed: {result:?}");
+            ensure!(
+                result == Err(ReceiveError::Timeout),
+                "held pointer unexpectedly confirmed: {result:?}"
+            );
         }
         await_retired(driver, timed_out).await?;
         let fresh = driver.begin().await?;

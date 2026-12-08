@@ -559,7 +559,10 @@ mod tests {
         assert_eq!(pending_while_held, Ok(false));
         assert_eq!(complete_with_key_pending, Ok(true));
         assert!(key_pending);
-        assert_eq!(rig.log(), [Seen::Pointer(10), Seen::Pointer(30), Seen::Key(4, true)]);
+        assert_eq!(
+            rig.log(),
+            [Seen::Pointer(10), Seen::Pointer(30), Seen::Key(4, true)]
+        );
     }
 
     #[test]
@@ -569,7 +572,10 @@ mod tests {
         rig.thread.push(EPOCH, pointer(10)).unwrap();
         let cutoff = rig.thread.pointer_cutoff();
         rig.settle();
-        assert_eq!(rig.thread.pointer_complete(cutoff), Err(NativeFailure::UnknownOutcome));
+        assert_eq!(
+            rig.thread.pointer_complete(cutoff),
+            Err(NativeFailure::UnknownOutcome)
+        );
         assert!(rig.log().is_empty());
     }
 
