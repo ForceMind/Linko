@@ -37,9 +37,12 @@ impl Probe {
             return None;
         }
         let ordinal = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
             .ok()?;
-        self.signal.store(u64::from(ordinal) << 1, Ordering::Release);
+        self.signal
+            .store(u64::from(ordinal) << 1, Ordering::Release);
         Some((PREFIX | u64::from(ordinal)) as i64)
     }
 
@@ -78,8 +81,14 @@ pub(super) fn ordinal(tag: i64) -> Option<u32> {
 #[test]
 fn older_foreign_and_unobserved_events_cannot_confirm_the_current_pointer() {
     let probe = Probe::new();
-    let first = CaptureEpoch { instance: 1, generation: 2 };
-    let fresh = CaptureEpoch { generation: 3, ..first };
+    let first = CaptureEpoch {
+        instance: 1,
+        generation: 2,
+    };
+    let fresh = CaptureEpoch {
+        generation: 3,
+        ..first
+    };
     probe.open(first);
     assert!(probe.latest(first).is_none());
     let older = ordinal(probe.publish(first).unwrap()).unwrap();
