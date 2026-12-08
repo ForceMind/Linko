@@ -42,6 +42,7 @@ pub enum ReceiveSnapshot {
 pub enum ReceiveError {
     Invalid,
     Busy,
+    PointerStopped,
     QueueFull,
     Closed,
     Stale,
@@ -226,6 +227,10 @@ mod implementation {
 
     enum Kind {
         Begin,
+        #[cfg(windows)]
+        StopPointer {
+            epoch: CaptureEpoch,
+        },
         Pointer {
             epoch: CaptureEpoch,
             point: ReceivePoint,
@@ -249,7 +254,7 @@ mod implementation {
         fn diagnostic_kind(&self) -> Option<ReceiveCommand> {
             match self {
                 Self::Begin => Some(ReceiveCommand::Begin),
-                Self::Pointer { .. } => Some(ReceiveCommand::Pointer),
+                Self::Pointer { .. } | Self::StopPointer { .. } => Some(ReceiveCommand::Pointer),
                 Self::Input { .. } => Some(ReceiveCommand::Input),
                 Self::Release { .. } => Some(ReceiveCommand::Release),
                 Self::Heartbeat { .. } => None,
@@ -259,6 +264,8 @@ mod implementation {
         fn epoch(&self) -> Option<CaptureEpoch> {
             match self {
                 Self::Begin => None,
+                #[cfg(windows)]
+                Self::StopPointer { epoch } => Some(*epoch),
                 Self::Pointer { epoch, .. }
                 | Self::Input { epoch, .. }
                 | Self::Release { epoch, .. }
@@ -269,6 +276,8 @@ mod implementation {
     enum Reply {
         Begun(CaptureEpoch),
         Ack(ReceiveAck),
+        #[cfg(windows)]
+        PointerStopped(bool),
     }
     struct Command {
         request: u64,
@@ -317,6 +326,23 @@ mod implementation {
                         }
                     }
                 }
+                self.control.wake_loop();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    struct RecoverPointerOnDrop {
+        control: ReceiveControl,
+        epoch: CaptureEpoch,
+        armed: bool,
+    }
+
+    #[cfg(windows)]
+    impl Drop for RecoverPointerOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.control.request_recovery(self.epoch);
                 self.control.wake_loop();
             }
         }
@@ -399,6 +425,37 @@ mod implementation {
                 _ => Err(ReceiveError::Invalid),
             }
         }
+        /// Seal the receive epoch's pointer submissions, then wait for the
+        /// Windows injector's SDK receipt. Keys retain the same receive owner.
+        /// No successful receipt can be used after this epoch retires.
+        #[cfg(windows)]
+        pub async fn stop_pointer(&mut self, epoch: CaptureEpoch) -> Result<(), ReceiveError> {
+            if !self.is_current(epoch) {
+                return Err(ReceiveError::Stale);
+            }
+            let mut recovery = RecoverPointerOnDrop {
+                control: self.control.clone(),
+                epoch,
+                armed: true,
+            };
+            let result = tokio::time::timeout(COMMAND_TIMEOUT, async {
+                loop {
+                    match self.command(Kind::StopPointer { epoch }).await? {
+                        Reply::PointerStopped(true) if self.is_current(epoch) => return Ok(()),
+                        Reply::PointerStopped(true) => return Err(ReceiveError::Stale),
+                        Reply::PointerStopped(false) => {
+                            tokio::time::sleep(Duration::from_millis(4)).await;
+                        }
+                        _ => return Err(ReceiveError::Invalid),
+                    }
+                }
+            })
+            .await
+            .unwrap_or(Err(ReceiveError::Timeout));
+            recovery.armed = !matches!(result, Ok(()) | Err(ReceiveError::Busy));
+            result
+        }
+
         pub async fn pointer(
             &mut self,
             epoch: CaptureEpoch,
@@ -555,6 +612,14 @@ mod implementation {
         /// transitions and fenced earlier effects before handing held keys back.
         fn transfer_shared_keys(&mut self, _epoch: CaptureEpoch, _retained: &Keys) {}
         fn pointer(&mut self, point: ReceivePoint) -> Result<(), NativeFailure>;
+        #[cfg(windows)]
+        fn pointer_cutoff(&self) -> Result<u64, NativeFailure> {
+            Err(NativeFailure::BeforeSubmission)
+        }
+        #[cfg(windows)]
+        fn pointer_complete(&self, _cutoff: u64) -> Result<bool, NativeFailure> {
+            Err(NativeFailure::BeforeSubmission)
+        }
         fn input(&mut self, event: Input) -> Result<(), NativeFailure>;
         fn leave_receiving(&mut self, epoch: CaptureEpoch) -> Result<(), NativeFailure>;
         /// Clear only protection/admissions, preserve old Consumed Up ownership,
@@ -692,6 +757,7 @@ mod implementation {
         #[cfg(all(test, any(windows, target_os = "macos")))]
         probe_point: Option<ReceivePoint>,
         ledger: Ledger,
+        pointer_cutoff: Option<u64>,
         keyboard: Option<KeyOwners>,
         draining: bool,
         protected: bool,
@@ -880,6 +946,10 @@ mod implementation {
                 reply,
             } = command;
             let result = match kind {
+                #[cfg(windows)]
+                Kind::StopPointer { epoch } => {
+                    self.stop_pointer(backend, epoch, Stamp { request, expires }, now)
+                }
                 Kind::Heartbeat { epoch, observed_at } => {
                     if self.control.shared.snapshot(epoch) == ReceiveSnapshot::Active {
                         if let Some(active) = &mut self.active {
@@ -898,7 +968,11 @@ mod implementation {
                     // A terminal cursor is only valid while still receiving; never
                     // move after a takeover/watchdog has already retired this epoch.
                     if let Some(active) = &self.active {
-                        if active.epoch == epoch && !active.draining && !self.poisoned {
+                        if active.epoch == epoch
+                            && !active.draining
+                            && !self.poisoned
+                            && active.pointer_cutoff.is_none()
+                        {
                             if let Some(point) = cursor {
                                 if self.data_guard(backend, epoch, request, expires, now)
                                     && backend.pointer(point).is_err()
@@ -971,6 +1045,7 @@ mod implementation {
                                         #[cfg(all(test, any(windows, target_os = "macos")))]
                                         probe_point: None,
                                         ledger: Ledger::default(),
+                                        pointer_cutoff: None,
                                         keyboard: backend
                                             .shared_keyboard()
                                             .then(KeyOwners::default),
@@ -1038,6 +1113,34 @@ mod implementation {
                 let _ = reply.send(result);
             }
         }
+        #[cfg(windows)]
+        fn stop_pointer(
+            &mut self,
+            backend: &impl ReceiveBackend,
+            epoch: CaptureEpoch,
+            stamp: Stamp,
+            now: u64,
+        ) -> Result<Reply, ReceiveError> {
+            if !self.data_guard(backend, epoch, stamp.request, stamp.expires, now) {
+                return Err(ReceiveError::Stale);
+            }
+            let active = self.active.as_mut().ok_or(ReceiveError::Stale)?;
+            if active.keyboard.is_none() || active.ledger.buttons != 0 {
+                return Err(ReceiveError::Busy);
+            }
+            let cutoff = match active.pointer_cutoff {
+                Some(cutoff) => cutoff,
+                None => {
+                    let cutoff = backend.pointer_cutoff().map_err(ReceiveError::Native)?;
+                    active.pointer_cutoff = Some(cutoff);
+                    cutoff
+                }
+            };
+            backend
+                .pointer_complete(cutoff)
+                .map(Reply::PointerStopped)
+                .map_err(ReceiveError::Native)
+        }
         fn apply(
             &mut self,
             backend: &mut impl ReceiveBackend,
@@ -1069,6 +1172,13 @@ mod implementation {
                     })
             }) {
                 return Err(ReceiveError::Invalid);
+            }
+            if self.active.as_ref().is_some_and(|active| active.pointer_cutoff.is_some()) {
+                let Some(key @ Input::Key { .. }) = event else {
+                    return Err(ReceiveError::PointerStopped);
+                };
+                self.submit_input(backend, key, false)?;
+                return Ok(Reply::Ack(ReceiveAck::Submitted));
             }
             if let Err(error) = backend.pointer(cursor) {
                 self.fail();

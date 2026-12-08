@@ -253,6 +253,8 @@ struct GateState {
     control: Arc<AtomicU64>,
     healthy: std::sync::atomic::AtomicBool,
     receive: OnceLock<ReceiveControl>,
+    #[cfg(all(test, windows))]
+    hosted_pointer_hold: OnceLock<Arc<windows::HostedPointerHold>>,
     #[cfg(all(test, any(windows, target_os = "macos")))]
     mouse_handoff_probe: OnceLock<Arc<mouse_handoff_probe::Probe>>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -335,6 +337,8 @@ impl Default for CaptureGate {
             control: Arc::new(AtomicU64::new(if instance == 0 { STOPPED } else { 0 })),
             healthy: std::sync::atomic::AtomicBool::new(instance != 0),
             receive: OnceLock::new(),
+            #[cfg(all(test, windows))]
+            hosted_pointer_hold: OnceLock::new(),
             #[cfg(all(test, any(windows, target_os = "macos")))]
             mouse_handoff_probe: OnceLock::new(),
             #[cfg(any(windows, target_os = "macos"))]
@@ -1274,7 +1278,13 @@ impl inject_thread::Sink for ReceiveSink {
         item: inject_thread::Item,
     ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
         match item {
-            inject_thread::Item::Pointer(point) => submit_pointer(&self.gate, point),
+            inject_thread::Item::Pointer(point) => {
+                #[cfg(test)]
+                if let Some(hold) = self.gate.0.hosted_pointer_hold.get() {
+                    hold.wait_if_armed();
+                }
+                submit_pointer(&self.gate, point)
+            }
             inject_thread::Item::Input(event) => submit_input(&self.gate, event),
         }
     }
@@ -1443,6 +1453,25 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
                 GuardFailure::Modifiers => Count::GuardModifiers,
             });
         }
+    }
+    #[cfg(windows)]
+    fn pointer_cutoff(
+        &self,
+    ) -> std::result::Result<u64, peerglide_actions::execution::NativeFailure> {
+        self.inject
+            .as_ref()
+            .map(inject_thread::InjectThread::pointer_cutoff)
+            .ok_or(peerglide_actions::execution::NativeFailure::BeforeSubmission)
+    }
+    #[cfg(windows)]
+    fn pointer_complete(
+        &self,
+        cutoff: u64,
+    ) -> std::result::Result<bool, peerglide_actions::execution::NativeFailure> {
+        self.inject
+            .as_ref()
+            .ok_or(peerglide_actions::execution::NativeFailure::BeforeSubmission)?
+            .pointer_complete(cutoff)
     }
     #[cfg(windows)]
     fn effects_pending(&mut self) -> bool {

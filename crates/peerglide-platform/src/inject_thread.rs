@@ -28,9 +28,18 @@ pub(crate) trait Sink: Send + 'static {
 
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
+struct Queued {
+    epoch: CaptureEpoch,
+    item: Item,
+    pointer_serial: Option<u64>,
+}
+
 struct State {
-    items: VecDeque<(CaptureEpoch, Item)>,
+    items: VecDeque<Queued>,
     busy: bool,
+    pointer_queued: u64,
+    pointer_done: u64,
+    pointer_discarded: bool,
     unreported: bool,
     poisoned: bool,
     waiting: bool,
@@ -77,30 +86,34 @@ fn run<S: Sink>(mut sink: S, shared: Arc<Shared>, wake: Wake) {
     let _exit = Exit(shared.clone());
     sink.start();
     loop {
-        let (epoch, item, skip) = {
+        let (work, skip) = {
             let mut state = shared.lock();
             loop {
                 if state.stop {
                     return;
                 }
-                if let Some((epoch, item)) = state.items.pop_front() {
+                if let Some(work) = state.items.pop_front() {
                     state.busy = true;
-                    break (epoch, item, state.poisoned && release(item).is_none());
+                    let skip = state.poisoned && release(work.item).is_none();
+                    break (work, skip);
                 }
                 state = shared.wait(state);
             }
         };
         // No lock is held across the SDK call. After a failure the synchronous
         // owner would not have issued later presses/moves; releases still run.
-        let failed = !skip && (!sink.admit(epoch) || sink.submit(item).is_err());
+        let failed = !skip && (!sink.admit(work.epoch) || sink.submit(work.item).is_err());
         let notify = {
             let mut state = shared.lock();
             state.busy = false;
             let mut notify = false;
+            if let Some(serial) = work.pointer_serial.filter(|_| !failed && !skip) {
+                state.pointer_done = serial;
+            }
             if failed {
                 state.unreported = true;
                 state.poisoned = true;
-                match release(item) {
+                match release(work.item) {
                     Some(Input::Key { usage, .. }) => {
                         state.failed_keys[usize::from(usage / 64)] |= 1 << (usage % 64);
                     }
@@ -139,6 +152,9 @@ pub(crate) fn spawn<S: Sink>(
         state: Mutex::new(State {
             items: VecDeque::with_capacity(capacity),
             busy: false,
+            pointer_queued: 0,
+            pointer_done: 0,
+            pointer_discarded: false,
             unreported: false,
             poisoned: false,
             waiting: false,
@@ -172,24 +188,54 @@ impl InjectThread {
         if state.stop || state.exited || (state.poisoned && release(item).is_none()) {
             return Err(NativeFailure::BeforeSubmission);
         }
-        if let Item::Pointer(point) = item {
-            // Only the newest position matters; a later key keeps its own
-            // preceding snapshot because only the unstarted tail is replaced.
-            if let Some((tail_epoch, Item::Pointer(tail))) = state.items.back_mut() {
-                if *tail_epoch == epoch {
-                    *tail = point;
-                    return Ok(());
-                }
-            }
-        }
-        if state.items.len() >= self.capacity {
+        // Only replace an unstarted pointer for this epoch. Its replacement
+        // then accounts for both positions when the actual SDK call returns.
+        let pointer = matches!(item, Item::Pointer(_));
+        let replace = pointer
+            && state
+                .items
+                .back()
+                .is_some_and(|tail| tail.epoch == epoch && tail.pointer_serial.is_some());
+        if !replace && state.items.len() >= self.capacity {
             return Err(NativeFailure::BeforeSubmission);
         }
-        state.items.push_back((epoch, item));
+        let pointer_serial = if pointer {
+            let serial = state
+                .pointer_queued
+                .checked_add(1)
+                .ok_or(NativeFailure::BeforeSubmission)?;
+            state.pointer_queued = serial;
+            Some(serial)
+        } else {
+            None
+        };
+        if replace {
+            state.items.pop_back();
+        }
+        state.items.push_back(Queued {
+            epoch,
+            item,
+            pointer_serial,
+        });
         drop(state);
         self.shared.work.notify_one();
         Ok(())
     }
+    /// Snapshot after the receive owner has sealed the epoch's pointer input.
+    pub(crate) fn pointer_cutoff(&self) -> u64 {
+        self.shared.lock().pointer_queued
+    }
+
+    /// The SDK accepted the last pointer request at this cutoff. Input effects
+    /// submitted after the cutoff do not extend it.
+    pub(crate) fn pointer_complete(&self, cutoff: u64) -> Result<bool, NativeFailure> {
+        let state = self.shared.lock();
+        if state.stop || state.exited || state.poisoned || state.pointer_discarded {
+            return Err(NativeFailure::UnknownOutcome);
+        }
+        Ok(state.pointer_done >= cutoff)
+    }
+
     /// True while an accepted effect has not returned; requests a completion wake.
     pub(crate) fn pending(&self) -> bool {
         let mut state = self.shared.lock();
@@ -224,6 +270,8 @@ impl InjectThread {
     /// Drops every unstarted item. True when no SDK call is still in flight.
     pub(crate) fn discard(&self) -> bool {
         let mut state = self.shared.lock();
+        let discarded_pointer = state.items.iter().any(|work| work.pointer_serial.is_some());
+        state.pointer_discarded |= discarded_pointer;
         state.items.clear();
         let busy = state.busy;
         state.waiting |= busy;
@@ -304,6 +352,7 @@ mod tests {
     struct Controls {
         log: Mutex<Vec<Seen>>,
         held: Mutex<bool>,
+        hold_keys: AtomicBool,
         open: Condvar,
         refuse: AtomicBool,
         fail_key: Mutex<Option<u16>>,
@@ -323,7 +372,10 @@ mod tests {
         fn submit(&mut self, item: Item) -> Result<(), NativeFailure> {
             let _ = self.entered.send(());
             let mut held = self.controls.held.lock().unwrap();
-            while *held {
+            while *held
+                || (matches!(item, Item::Input(Input::Key { .. }))
+                    && self.controls.hold_keys.load(Ordering::Acquire))
+            {
                 held = self.controls.open.wait(held).unwrap();
             }
             drop(held);
@@ -478,6 +530,47 @@ mod tests {
             .expect("the completed effect wakes the loop");
         assert!(rig.thread.discard());
         assert_eq!(rig.log(), [Seen::Key(4, false)]);
+    }
+
+    #[test]
+    fn pointer_receipt_waits_for_coalesced_motion_but_not_a_later_keyboard_call() {
+        let rig = rig(16);
+        rig.hold(true);
+        rig.controls.hold_keys.store(true, Ordering::Release);
+        rig.thread.push(EPOCH, pointer(10)).unwrap();
+        rig.in_flight();
+        rig.thread.push(EPOCH, pointer(20)).unwrap();
+        rig.thread.push(EPOCH, pointer(30)).unwrap();
+        let cutoff = rig.thread.pointer_cutoff();
+        rig.thread.push(EPOCH, key(4, true)).unwrap();
+        let pending_while_held = rig.thread.pointer_complete(cutoff);
+        rig.hold(false);
+        // First the coalesced pointer, then a keyboard SDK call can start.
+        rig.in_flight();
+        rig.in_flight();
+        let complete_with_key_pending = rig.thread.pointer_complete(cutoff);
+        let key_pending = rig.thread.pending();
+        {
+            let _held = rig.controls.held.lock().unwrap();
+            rig.controls.hold_keys.store(false, Ordering::Release);
+            rig.controls.open.notify_all();
+        }
+        rig.settle();
+        assert_eq!(pending_while_held, Ok(false));
+        assert_eq!(complete_with_key_pending, Ok(true));
+        assert!(key_pending);
+        assert_eq!(rig.log(), [Seen::Pointer(10), Seen::Pointer(30), Seen::Key(4, true)]);
+    }
+
+    #[test]
+    fn rejected_pointer_does_not_produce_a_successful_receipt() {
+        let rig = rig(16);
+        rig.controls.refuse.store(true, Ordering::Release);
+        rig.thread.push(EPOCH, pointer(10)).unwrap();
+        let cutoff = rig.thread.pointer_cutoff();
+        rig.settle();
+        assert_eq!(rig.thread.pointer_complete(cutoff), Err(NativeFailure::UnknownOutcome));
+        assert!(rig.log().is_empty());
     }
 
     #[test]
