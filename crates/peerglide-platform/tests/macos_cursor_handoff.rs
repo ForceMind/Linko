@@ -70,19 +70,43 @@ mod mac {
         let mut capture = capture(tx, peerglide_platform::input_capabilities())?;
         let first = request(&capture).await?;
         ensure!(
-            capture.restore_at_boundary(first)? && visible(),
-            "edge return did not restore the cursor"
+            capture.gate.source_cursor_hidden_at(first),
+            "missing current Mac source cursor receipt"
+        );
+        let off_thread = capture.gate.clone();
+        ensure!(
+            !std::thread::spawn(move || off_thread.source_cursor_hidden_at(first))
+                .join()
+                .map_err(|_| anyhow::anyhow!("off-thread receipt query panicked"))?,
+            "a thread without the Mac host confirmed the cursor"
+        );
+        ensure!(
+            capture.gate.source_cursor_hidden_at(first),
+            "off-thread query changed the current cursor owner"
+        );
+        ensure!(
+            capture.restore_at_boundary(first)? && visible()
+                && !capture.gate.source_cursor_hidden_at(first),
+            "edge return did not restore the cursor and retire the receipt"
         );
         println!("mac cursor host: native receipt before commit and edge return restored");
 
         let second = request(&capture).await?;
         ensure!(second != first, "outbound restoration reused a generation");
+        ensure!(
+            !capture.gate.source_cursor_hidden_at(first)
+                && capture.gate.source_cursor_hidden_at(second),
+            "an old receipt was accepted or invalidated the replacement"
+        );
         // This is the shutdown path used by the worker after releasing input
         // for both connected stop and closed connections.
         capture.shutdown()?;
-        ensure!(visible(), "capture shutdown did not restore the cursor");
+        ensure!(
+            visible() && !capture.gate.source_cursor_hidden_at(second),
+            "capture shutdown did not restore the cursor and retire the receipt"
+        );
         drop(capture);
-        println!("mac cursor host: capture shutdown restored");
+        println!("mac cursor host: source receipt current-only, wrong thread rejected, shutdown restored");
 
         let (tx, _next_events) = capture_event_channel();
         let capture = peerglide_platform::capture(tx, peerglide_platform::input_capabilities())?;

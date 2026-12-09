@@ -537,6 +537,20 @@ impl CaptureGate {
             && self.0.deadline.load(Ordering::Acquire) > now_ms();
         live.then(|| self.epoch_from(word))
     }
+    /// Observe the exact source epoch's hidden cursor and preserved foreground.
+    /// Call outside input callbacks on the worker main thread. The observation
+    /// is instantaneous. A later handoff must revalidate that epoch.
+    pub fn source_cursor_hidden_at(&self, epoch: CaptureEpoch) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_cursor_host::source_cursor_hidden_at(self, epoch)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = epoch;
+            false
+        }
+    }
     fn source_commit_current(&self, epoch: CaptureEpoch) -> bool {
         let word = self.0.control.load(Ordering::Acquire);
         self.0.healthy.load(Ordering::Acquire)
@@ -1729,6 +1743,16 @@ fn release_source_cursor() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_source_cursor_host_does_not_confirm_or_revoke_the_epoch() {
+        let gate = CaptureGate::default();
+        let epoch = gate.publish(true).unwrap();
+        gate.0.deadline.store(now_ms() + 1_000, Ordering::Release);
+        assert!(!gate.source_cursor_hidden_at(epoch));
+        assert!(gate.source_commit_current(epoch));
+    }
+
     #[test]
     fn layout_change_retires_local_events_and_preserves_active_or_held_contexts() {
         let gate = CaptureGate::default();
