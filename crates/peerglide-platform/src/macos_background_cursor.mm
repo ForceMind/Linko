@@ -42,6 +42,39 @@ double monotonicTime() {
     return NSProcessInfo.processInfo.systemUptime;
 }
 
+struct FocusObservation {
+    bool frontMatches;
+    bool ownerIsFront;
+    bool panelIsKey;
+    bool panelIsMain;
+
+    bool preserved() const {
+        return frontMatches && !panelIsKey && !panelIsMain;
+    }
+
+    void report(const char *phase) const {
+        // Report only state, never application identifiers or input.
+        std::fprintf(stderr,
+                    "mac_cursor_focus phase=%s front_matches=%d owner_front=%d "
+                    "panel_key=%d panel_main=%d\n",
+                    phase, frontMatches, ownerIsFront, panelIsKey, panelIsMain);
+    }
+};
+
+struct VisibilityObservation {
+    unsigned samples = 0;
+    unsigned visibleSamples = 0;
+    unsigned transitions = 0;
+    bool last = false;
+
+    void observe(bool visible) {
+        transitions += samples != 0 && visible != last;
+        ++samples;
+        visibleSamples += visible;
+        last = visible;
+    }
+};
+
 class CursorOwner {
 public:
     CursorOwner(CursorVisibility readVisibility, SetConnectionProperty setProperty, int32_t connection)
@@ -96,8 +129,10 @@ public:
             runAppKitTurn(0.005);
         }
         const bool panelHit = ownsCursorPoint();
-        if (!panelHit || !focusPreserved() || monotonicTime() >= deadline) {
-            std::fprintf(stderr, "panel_hit=%d same_front_app=%d\n", panelHit, focusPreserved());
+        const FocusObservation panelFocus = observeFocus();
+        if (!panelHit || !panelFocus.preserved() || monotonicTime() >= deadline) {
+            std::fprintf(stderr, "panel_hit=%d same_front_app=%d\n", panelHit, panelFocus.preserved());
+            panelFocus.report("before_hide");
             return false;
         }
 
@@ -119,7 +154,11 @@ public:
         panel_.contentView.needsDisplay = YES;
         [panel_ displayIfNeeded];
         const bool hidden = waitForVisibility(false, deadline, true);
-        const bool front = focusPreserved();
+        const FocusObservation hiddenFocus = observeFocus();
+        const bool front = hiddenFocus.preserved();
+        if (!front) {
+            hiddenFocus.report("after_hide");
+        }
         std::fprintf(stderr, "generation=%llu panel_hit=%d hidden=%d same_front_app=%d "
                     "property=%d hide=%d disassociate=%d\n",
                     static_cast<unsigned long long>(generation), panelHit, hidden, front,
@@ -139,10 +178,13 @@ public:
         if (generation == 0 || generation != current_) {
             return false;
         }
+        const bool beforeRestore = readVisibility_() != 0;
         const CGError association = associationOwed_
             ? CGAssociateMouseAndMouseCursorPosition(true)
             : kCGErrorSuccess;
-        const CGError show = hideOwed_ ? CGDisplayShowCursor(display_) : kCGErrorSuccess;
+        const bool showRequested = hideOwed_;
+        const CGError show = showRequested ? CGDisplayShowCursor(display_) : kCGErrorSuccess;
+        const bool afterShow = readVisibility_() != 0;
         // A successful native effect has one matching recovery. Keep failures
         // owed so the destructor can retry rather than acknowledge recovery.
         associationOwed_ = association != kCGErrorSuccess;
@@ -153,11 +195,21 @@ public:
         if (!hideOwed_) {
             propertyOwed_ = property != kCGErrorSuccess;
         }
+        const bool afterProperty = readVisibility_() != 0;
         [panel_ orderOut:nil];
         const bool panelRetired = !panel_.isVisible;
         [panel_ close];
         panel_ = nil;
-        const bool restored = waitForVisibility(true, monotonicTime() + 0.25, false);
+        const bool afterPanel = readVisibility_() != 0;
+        VisibilityObservation visible;
+        const bool restored = waitForVisibility(true, monotonicTime() + 0.25, false, &visible);
+        std::fprintf(stderr,
+                    "mac_cursor_restore generation=%llu before=%d show_requested=%d after_show=%d "
+                    "after_property=%d after_panel=%d samples=%u visible_samples=%u "
+                    "transitions=%u last_visible=%d\n",
+                    static_cast<unsigned long long>(generation), beforeRestore, showRequested,
+                    afterShow, afterProperty, afterPanel, visible.samples, visible.visibleSamples,
+                    visible.transitions, visible.last);
         const bool front = focusPreserved();
         if (!associationOwed_ && !hideOwed_ && !propertyOwed_ && restored && panelRetired) {
             current_ = 0;
@@ -181,16 +233,28 @@ private:
                  belowWindowWithWindowNumber:0] == panel_.windowNumber;
     }
 
+    FocusObservation observeFocus() const {
+        const pid_t current = frontApplication();
+        return {current == front_, current == getpid(),
+                panel_.isKeyWindow != NO, panel_.isMainWindow != NO};
+    }
+
     bool focusPreserved() const {
         return frontApplication() == front_ && !panel_.isKeyWindow && !panel_.isMainWindow;
     }
 
-    bool waitForVisibility(bool visible, double deadline, bool preserveFocus) const {
+    bool waitForVisibility(
+        bool visible, double deadline, bool preserveFocus,
+        VisibilityObservation *observation = nullptr) const {
         double stableSince = 0;
         while (monotonicTime() < deadline && (!preserveFocus || focusPreserved())) {
             runAppKitTurn(0.005);
             const double now = monotonicTime();
-            if ((readVisibility_() != 0) != visible) {
+            const bool currentVisibility = readVisibility_() != 0;
+            if (observation != nullptr) {
+                observation->observe(currentVisibility);
+            }
+            if (currentVisibility != visible) {
                 stableSince = 0;
             } else if (stableSince == 0) {
                 stableSince = now;

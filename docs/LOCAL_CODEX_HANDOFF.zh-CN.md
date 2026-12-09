@@ -30,6 +30,8 @@ PR #180 的 `1440` 双向拒绝已由两端摘要定位到 Mac 的普通键按�
 
 Mac 隔离原型从独立分支 `mac-background-cursor-prototype` 的 `peerglide-platform/tests/mac_background_cursor.rs` 继续。现有工作区测试只在 GitHub 托管 macOS 上用临时文件构建 standalone AppKit fixture。先核对三个代次的隐藏与清理、过期代次拒绝、前台焦点和独立进程退出回读，对应 [PR #405 验证](https://github.com/ForceMind/Linko/actions/runs/47811136510/job/146601510427)。用户已批准在 PR #180 接入：从 `macos_cursor_host.rs`、`macos_background_cursor.mm` 和会话的 `advance_pending` 继续核对首包和回程、断线及退出。任何缺失能力或负面读数都在同一候选的 Actions 记录。
 
+Mac 原生光标故障诊断从基于 [#411](https://github.com/ForceMind/Linko/pull/411) 的 `mac-cursor-transition-diagnostics` 分支继续。用 `mac_cursor_focus` 区分前台变化和面板焦点，用 `mac_cursor_restore` 找到可见性丢失的阶段。只读取原生状态，保持既有验收断言。编译及测试只在 GitHub Actions 执行。
+
 源端光标回执从基于 [#410](https://github.com/ForceMind/Linko/pull/410) 的 `source-cursor-observation` 分支继续。Mac 查询入口为 `CaptureGate::source_cursor_hidden_at`，由当前 AppKit 所有者同步核对代次和系统状态。Windows 缺少等价确认，后续不能用“停止移动”当作“光标已隐藏”。只在 Actions 验证，双机归 #3/C06。
 
 macOS 指针回执从基于 [#409](https://github.com/ForceMind/Linko/pull/409) 的 `macos-pointer-tap-receipt` 分支继续。探针验证最后一次实际提交是否被现有 tap 观察到。后续须把这项证据接入有界停流与源端光标状态验证，物理 #3/C06 保留。
