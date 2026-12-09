@@ -85,7 +85,8 @@ mod mac {
             "off-thread query changed the current cursor owner"
         );
         ensure!(
-            capture.restore_at_boundary(first)? && visible()
+            capture.restore_at_boundary(first)?
+                && visible()
                 && !capture.gate.source_cursor_hidden_at(first),
             "edge return did not restore the cursor and retire the receipt"
         );
