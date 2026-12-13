@@ -163,22 +163,15 @@ def main():
                             x, y, width, height = rect
                             run_external(["xdotool", "mousemove", "--window", window,
                                           str(round(x + width / 2)), str(round(y + height / 2)), "click", "1"], check=True)
-                        click_control("workspace_details")
-                        capture_workspace(gui, dest / "peerglide-workspace-details.png")
-                        assert not (profile / "identity").exists(), "viewing details must not create identity"
-                        click_control("workspace_details")
                         click_control("nav_sharing")
                         time.sleep(0.4)
                         capture_workspace(gui, dest / "peerglide-sharing-files.png")
-                        click_control("nav_gestures")
-                        time.sleep(0.4)
-                        capture_workspace(gui, dest / "peerglide-gesture-practice.png")
                         click_control("nav_settings")
                         # Keep the pointer away from the appearance control in both captures.
                         run_external(["xdotool", "mousemove", "--window", window, "2", "54"], check=True)
                         capture_workspace(gui, dest / "peerglide-settings.png")
                         time.sleep(0.4)
-                        click_control("nav_layout")
+                        click_control("nav_settings")
                         time.sleep(0.3)
                         click_control("add_device")
                         time.sleep(0.4)

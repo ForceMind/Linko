@@ -313,6 +313,7 @@ enum SettingsSection {
     General,
     Permissions,
     Advanced,
+    Experimental,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContextMenuTarget {
@@ -747,7 +748,7 @@ impl App {
             display_inventory: display_inventory::Panel::default(),
             #[cfg(any(windows, target_os = "macos"))]
             route_plan: route_plan::Panel::default(),
-            sidebar_open: false,
+            sidebar_open: true,
             page_motion: motion::Retrigger::default(),
             capsule_motion: motion::Retrigger::default(),
             notice_details: false,

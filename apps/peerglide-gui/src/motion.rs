@@ -588,7 +588,11 @@ mod tests {
         // Sensitivity: the animations above really did ask for frames.
         assert!(requests.load(Ordering::SeqCst) > 0);
         assert!(close(scene.hover, 1.0), "hover {}", scene.hover);
-        assert!(close(scene.width, 240.0), "width {}", scene.width);
+        assert!(
+            close(scene.width, tokens::SIDEBAR_EXPANDED_W),
+            "width {}",
+            scene.width
+        );
         assert!(close(scene.height, 300.0), "height {}", scene.height);
 
         // The last pending request is consumed by these frames; after that nothing is asked.
@@ -603,7 +607,11 @@ mod tests {
         let before = requests.load(Ordering::SeqCst);
         clock.frames(120, |ctx| scene.drive(ctx, false));
         assert_eq!(requests.load(Ordering::SeqCst), before);
-        assert!(close(scene.width, 64.0), "width {}", scene.width);
+        assert!(
+            close(scene.width, tokens::SIDEBAR_COLLAPSED_W),
+            "width {}",
+            scene.width
+        );
     }
 
     #[test]
@@ -891,7 +899,7 @@ mod shell_budget_tests {
     use std::time::Duration;
 
     const FRAME_SECS: f64 = 1.0 / 60.0;
-    const CONSENT: &str = "我明确同意本次使用真实键鼠协同";
+    const CONSENT: &str = "我已确认，开启本次跨屏键鼠";
 
     fn compact() -> egui::Vec2 {
         egui::vec2(920.0, 700.0)
@@ -1140,7 +1148,7 @@ mod shell_budget_tests {
         window.frames(&mut app, 3);
         // The topmost occurrence is the title bar control.
         let stop = window
-            .find_all(&mut app, "停止协同")
+            .find_all(&mut app, "停止")
             .into_iter()
             .min_by(|a, b| a.y.total_cmp(&b.y))
             .context("title bar stop control not painted")?;
@@ -1159,9 +1167,17 @@ mod shell_budget_tests {
         registered(&mut app);
         let mut window = Window::new(&app, compact(), animation_time);
         window.frames(&mut app, 20);
-        // At 920 points the sidebar hides names, so the first "B" is the canvas screen.
-        let start = window.find(&mut app, "B")?;
-        let local = window.find(&mut app, desktop_ui::local_device_name())?;
+        let sidebar_w = crate::desktop_style::tokens::SIDEBAR_EXPANDED_W;
+        let start = window
+            .find_all(&mut app, "B")
+            .into_iter()
+            .find(|pos| pos.x >= sidebar_w)
+            .context("canvas peer screen B not painted")?;
+        let local = window
+            .find_all(&mut app, desktop_ui::local_device_name())
+            .into_iter()
+            .find(|pos| pos.x >= sidebar_w)
+            .context("canvas local screen not painted")?;
         let end = egui::pos2(local.x - (start.x - local.x) * 0.65, start.y);
         let press = vec![egui::Event::PointerMoved(start), pointer(start, true)];
         window.step(&mut app, press);

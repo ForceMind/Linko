@@ -437,53 +437,56 @@ impl Panel {
             Phase::Verified | Phase::WaitingPeer => "pairing-confirm",
             _ => "pairing-body",
         };
-        let width = ui.available_width().min(660.0);
+        let width = ui.available_width().min(540.0);
         let room = ui.available_height();
-        let top_gap = ((room - height - 108.0) * 0.45).clamp(8.0, 72.0);
-        let body_height = (height + 12.0).min(room - top_gap - 128.0).max(1.0);
+        let top_gap = ((room - height - 110.0) * 0.35).clamp(6.0, 42.0);
+        let body_height = (height + 16.0)
+            .min((room - top_gap - 140.0).max(120.0))
+            .max(1.0);
         let footer_width = if phase == Phase::Verified {
-            320.0
+            300.0
         } else {
-            220.0
+            240.0
         };
         ui.vertical_centered(|ui| {
             ui.add_space(top_gap);
-            let title = match phase {
-                Phase::Listening => "配对码",
-                Phase::Verified => "确认设备",
-                Phase::WaitingPeer => "等待另一台确认",
-                Phase::Completed => "已配对",
-                _ if entering_code => "输入八位码",
-                _ => "配对",
-            };
-            ui.label(egui::RichText::new(title).size(34.0).strong());
-            ui.add_space(12.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, body_height + 64.0),
-                egui::Layout::top_down(egui::Align::Center),
-                |ui| {
-                    ui.set_width(width);
-                    egui::ScrollArea::vertical()
-                        .id_salt(body_id)
-                        .max_height(body_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.vertical_centered(|ui| self.body(app, ui, needs_identity));
-                        });
-                    if phase == Phase::Verified {
-                        ui.label("两台分别确认。接收、键鼠和自动重连仍关闭。");
-                        if app.config.fingerprint.is_some() {
-                            ui.weak("若身份不同，这会替换原设备登记。");
+            desktop_style::card(ui)
+                .inner_margin(egui::Margin::symmetric(24, 20))
+                .show(ui, |ui| {
+                    ui.set_width((width - 48.0).max(240.0));
+                    ui.vertical_centered(|ui| {
+                        let title = match phase {
+                            Phase::Listening => "本机配对码",
+                            Phase::Verified => "确认新设备",
+                            Phase::WaitingPeer => "等待另一台确认",
+                            Phase::Completed => "配对完成",
+                            _ if entering_code => "输入八位配对码",
+                            _ => "添加另一台电脑",
+                        };
+                        ui.label(desktop_style::heading_text(title));
+                        ui.add_space(10.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(body_id)
+                            .max_height(body_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| self.body(app, ui, needs_identity));
+                            });
+                        if phase == Phase::Verified {
+                            ui.add_space(4.0);
+                            ui.weak("两端均确认后完成配对；跨屏键鼠默认关闭。");
+                            if app.config.fingerprint.is_some() {
+                                ui.weak("若身份不同，将替换当前已配对设备。");
+                            }
                         }
-                    }
-                    ui.add_space(16.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(footer_width, 40.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| self.footer(app, ui, now, needs_identity, entering_code),
-                    );
-                },
-            );
+                        ui.add_space(14.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(footer_width, 38.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| self.footer(app, ui, now, needs_identity, entering_code),
+                        );
+                    });
+                });
         });
     }
 
@@ -495,17 +498,18 @@ impl Panel {
             _ => Icon::Link,
         };
         let art_height = match phase {
-            Phase::Verified | Phase::WaitingPeer => 124.0,
-            _ if self.join_entry && !needs_identity => 76.0,
-            _ => 194.0,
+            Phase::Verified | Phase::WaitingPeer => 100.0,
+            _ if self.join_entry && !needs_identity => 60.0,
+            _ => 128.0,
         };
         super::visual_assets::handoff_art_with_height(ui, symbol, art_height);
         if !self.supervisor.needs_poll() && self.supervisor.phase() != Phase::Completed {
             if needs_identity {
-                ui.label("先创建本机安全身份，协同仍关闭。");
+                ui.weak("首次配对需先为本机生成安全凭证，跨屏控制保持关闭。");
             } else {
-                ui.small("两台电脑需在同一局域网");
+                ui.weak("请确保两台电脑连接在同一局域网。");
             }
+            ui.add_space(6.0);
             if let Some(join) = entry_cards(ui, self.join_entry) {
                 self.select_entry(join);
             }
@@ -518,9 +522,9 @@ impl Panel {
                 } else {
                     self.offer_controls(app, ui);
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if ui
-                    .button("高级配对…")
+                    .small_button("高级：手动交换连接卡…")
                     .on_hover_text("独立核对公开连接信息")
                     .clicked()
                 {
@@ -595,7 +599,7 @@ impl Panel {
             && !app.quit_check_mode
             && !app.recording_mode;
         if ui
-            .add_enabled(can_prepare, egui::Button::new("准备这台电脑"))
+            .add_enabled(can_prepare, desktop_style::primary("准备这台电脑"))
             .clicked()
         {
             self.message = match Identity::create(&app.identity_dir()) {
@@ -1632,7 +1636,11 @@ mod tests {
                         },
                         |root| app.desktop(root),
                     );
-                    let labels = ["准备这台电脑", "关闭", "先创建本机安全身份，协同仍关闭。"];
+                    let labels = [
+                        "准备这台电脑",
+                        "关闭",
+                        "首次配对需先为本机生成安全凭证，跨屏控制保持关闭。",
+                    ];
                     let controls: Vec<_> = labels
                         .into_iter()
                         .map(|label| {
