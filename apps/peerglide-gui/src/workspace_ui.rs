@@ -425,7 +425,11 @@ impl App {
             );
             ui.add_enabled_ui(self.idle_writable(), |ui| {
                 let primary = self.workspace_view().action == desktop_state::Action::AddDevice;
-                let label = if primary { "添加另一台电脑" } else { "＋" };
+                let label = if primary {
+                    "添加另一台电脑"
+                } else {
+                    "＋"
+                };
                 let response = ui.put(add, egui::Button::new(label).frame(false));
                 self.record_layout_control("add_device", &response, ui.clip_rect());
                 if primary {
