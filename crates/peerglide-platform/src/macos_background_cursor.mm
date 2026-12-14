@@ -322,17 +322,16 @@ bool initializeAppKit() {
     }
     const pid_t front = frontApplication();
     NSApplication *application = NSApplication.sharedApplication;
-    // Accessory applications can still activate during launch. Complete
-    // startup without windows before allowing the nonactivating source panel.
-    if (![application setActivationPolicy:NSApplicationActivationPolicyProhibited]) {
-        return false;
-    }
-    [application finishLaunching];
-    if (frontApplication() != front ||
-        ![application setActivationPolicy:NSApplicationActivationPolicyAccessory]) {
+    // This worker owns a manual event pump, not an NSApplication run loop.
+    // Only prepare the nonactivating panel; do not launch a foreground app.
+    if (![application setActivationPolicy:NSApplicationActivationPolicyAccessory]) {
+        std::fprintf(stderr, "mac_cursor_init accessory=0\n");
         return false;
     }
     appStarted = frontApplication() == front;
+    if (!appStarted) {
+        std::fprintf(stderr, "mac_cursor_init front_changed=1\n");
+    }
     return appStarted;
 }
 } // namespace
@@ -355,10 +354,12 @@ extern "C" bool linko_mac_cursor_begin(uint64_t generation, uint32_t budgetMs) {
                 return false;
             }
             if (!initializeAppKit() || monotonicTime() >= deadline) {
+                std::fprintf(stderr, "mac_cursor_init deadline=%d\n", monotonicTime() >= deadline);
                 return false;
             }
             const int32_t ownConnection = connection();
             if (ownConnection <= 0) {
+                std::fprintf(stderr, "mac_cursor_init connection=0\n");
                 return false;
             }
             cursorOwner = std::make_unique<CursorOwner>(read, setProperty, ownConnection);
