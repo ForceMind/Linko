@@ -1103,7 +1103,7 @@ mod shell_budget_tests {
         app.desktop_preferences.reduce_motion = reduced_motion;
         let mut window = Window::new(&app, wide(), animation_time);
         window.frames(&mut app, 3);
-        let add = window.find(&mut app, "＋\n添加另一台电脑")?;
+        let add = window.find(&mut app, "添加另一台电脑")?;
         window.click(&mut app, add);
         let add_opened_pairing = app.pairing_open && app.pairing_panel.open;
         let mut granted = app.config.native || app.config.allow;

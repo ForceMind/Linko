@@ -199,6 +199,8 @@ impl App {
         // The remaining viewport already accounts for any recovery banner above the canvas.
         let footer_height = if self.workspace_attention().is_some() {
             176.0
+        } else if self.compact_workspace() {
+            88.0
         } else {
             124.0
         };
@@ -422,8 +424,13 @@ impl App {
                 stroke,
             );
             ui.add_enabled_ui(self.idle_writable(), |ui| {
-                let response = ui.put(add, egui::Button::new("＋\n添加另一台电脑").frame(false));
+                let primary = self.workspace_view().action == desktop_state::Action::AddDevice;
+                let label = if primary { "添加另一台电脑" } else { "＋" };
+                let response = ui.put(add, egui::Button::new(label).frame(false));
                 self.record_layout_control("add_device", &response, ui.clip_rect());
+                if primary {
+                    self.record_layout_control("primary_action", &response, ui.clip_rect());
+                }
                 if response.clicked() {
                     self.open_setup();
                 }
@@ -452,10 +459,19 @@ impl App {
 
     /// Keep the main action and details entry in view without reserving columns below the canvas.
     fn workspace_device_detail(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.separator();
+        let compact = self.compact_workspace();
+        let view = self.workspace_view();
+        if !compact {
+            ui.add_space(4.0);
+            ui.separator();
+        }
         ui.horizontal_wrapped(|ui| {
-            self.context_primary(ui);
+            if view.action != desktop_state::Action::AddDevice {
+                self.context_primary(ui);
+            }
+            if self.inline_connection_status() {
+                ui.small(view.title).on_hover_text(view.detail);
+            }
             let open = self.connection_details_open;
             let label = if open {
                 "收起连接详情"
@@ -612,9 +628,22 @@ impl App {
         }
     }
 
+    fn inline_connection_status(&self) -> bool {
+        self.compact_workspace()
+            && self.connected
+            && self.child.is_some()
+            && matches!(self.workspace_view().tone, Tone::Good)
+            && !self.last_failure
+            && !self.peer_wait_expired
+            && !self.pairing_pending()
+    }
+
     /// Reserve room beside the canvas for states whose explanation needs to stay visible.
     fn workspace_attention(&self) -> Option<desktop_state::View> {
         let view = self.workspace_view();
+        if self.inline_connection_status() {
+            return None;
+        }
         let needs_attention = matches!(view.tone, Tone::Warning | Tone::Danger)
             || view.action == desktop_state::Action::None
             || self.last_failure
@@ -1454,7 +1483,7 @@ fn draw_workspace_device(
     ring: f32,
     focused: bool,
 ) -> egui::Rect {
-    let label_height = node.height() * 0.26;
+    let label_height = node.height() * 0.20;
     let image_area =
         egui::Rect::from_min_max(node.min, egui::pos2(node.max.x, node.max.y - label_height));
     let artwork = match kind {
@@ -1562,7 +1591,12 @@ fn workspace_rects(
         1.0
     };
     let scale = scale * zoom;
-    let size = Vec2::new(220.0, 220.0) * scale;
+    let width = if !vertical && canvas.width() >= 740.0 {
+        252.0
+    } else {
+        220.0
+    };
+    let size = Vec2::new(width, 220.0) * scale;
     let delta = if vertical {
         Vec2::new(0.0, (size.y + 20.0 * scale) / 2.0)
     } else {
@@ -2590,7 +2624,7 @@ mod tests {
         let at = output
             .shapes
             .iter()
-            .find_map(|s| text_center(&s.shape, "＋\n添加另一台电脑"))
+            .find_map(|s| text_center(&s.shape, "添加另一台电脑"))
             .context("canvas add button absent")?;
         output.drop_without_applying_deltas();
         click(&mut app, &ctx, at);
