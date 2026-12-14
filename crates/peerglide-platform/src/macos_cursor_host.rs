@@ -215,6 +215,19 @@ pub(super) fn committed(gate: &CaptureGate, token: CaptureCommitToken, epoch: Ca
     });
 }
 
+pub(super) fn source_cursor_hidden_at(gate: &CaptureGate, epoch: CaptureEpoch) -> bool {
+    HOST.with_borrow(|slot| {
+        let Some(job) = slot.as_ref().and_then(|host| host.job.as_ref()) else {
+            return false;
+        };
+        job.belongs_to(gate)
+            && matches!(job.phase, Phase::Active(active) if active == epoch)
+            && gate.remote_live() == Some(epoch)
+            && job.ready()
+            && gate.remote_live() == Some(epoch)
+    })
+}
+
 pub(super) fn release(gate: &CaptureGate, pending_only: bool) -> Result<()> {
     HOST.with_borrow_mut(|slot| {
         if let Some(job) = slot.as_mut().and_then(|host| host.job.as_mut()) {
