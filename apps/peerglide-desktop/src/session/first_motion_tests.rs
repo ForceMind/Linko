@@ -221,8 +221,13 @@ async fn exercise(
     let (installed, gate) = oneshot::channel();
     let source_capture = native.then_some(SourceCapture { events, installed });
     let buttons = 1 << (MIDDLE_BUTTON - 1);
-    let capabilities = InputCapabilities::new(&[LETTER_USAGE, F13_USAGE], true, buttons, false)
-        .map_err(anyhow::Error::msg)?;
+    let capabilities = InputCapabilities::new(
+        &[LETTER_USAGE, F13_USAGE],
+        true,
+        buttons,
+        end == End::ReleaseDuringTransfer,
+    )
+    .map_err(anyhow::Error::msg)?;
     let trial = async {
         let address = peers.listener.local_addr()?;
         let relay = if end == End::PacketLoss {
@@ -262,6 +267,18 @@ async fn exercise(
                         press_inputs_before_cut(&mut tx, first).await?;
                     } else if end.releases() {
                         if end == End::ReleaseDuringTransfer {
+                            send(
+                                &mut tx,
+                                &Message::Input {
+                                    lease: first.lease,
+                                    event: Input::Scroll { x: 0, y: 120 },
+                                    cursor: Motion {
+                                        sequence: first.sequence + 1,
+                                        ..first
+                                    },
+                                },
+                            )
+                            .await?;
                             send(&mut tx, &Message::Ping { lease: first.lease }).await?;
                             ensure!(
                                 matches!(transport::receive(&mut rx).await?, Message::Pong { lease } if lease == first.lease),
@@ -376,6 +393,16 @@ async fn exercise(
                     && snapshot.lease().count(LeaseCount::KeyApplied) == 1,
                 "target did not count the key before recovering after packet loss"
             );
+        }
+        if end == End::ReleaseDuringTransfer {
+            let snapshot = diagnostics.snapshot(Phase::End);
+            if outbound {
+                ensure!(snapshot.count(Count::ScrollSent) == 1);
+                ensure!(snapshot.count(Count::EdgeReturn) == 1);
+            } else {
+                ensure!(snapshot.count(Count::ScrollApplied) == 1);
+                ensure!(snapshot.count(Count::ReliableFailed) == 0);
+            }
         }
         if native && outbound && end == End::Release {
             let snapshot = diagnostics.snapshot(Phase::End);
@@ -650,7 +677,12 @@ async fn probe_source(
         if end == End::Release && round == 1 {
             verify_ordinary_key_forwarding(tx, rx, &events, route, motion).await?;
         }
-        if end == End::Release && round == 0 {
+        let transfer = end == End::ReleaseDuringTransfer;
+        if transfer {
+            verify_scroll_forwarding(tx, rx, &events, route, motion).await?;
+        }
+        if round == 0 {
+            let jitter_sequence = if transfer { 3 } else { 2 };
             let back = if right { -1.0 } else { 1.0 };
             events
                 .send(Captured::Motion {
@@ -665,7 +697,9 @@ async fn probe_source(
                     .context("a small return-edge overshoot did not preserve forwarding")??;
             let jitter: Motion = decode(&packet).map_err(anyhow::Error::msg)?;
             ensure!(
-                jitter.lease == lease && jitter.sequence == 2 && gate.is_current(route),
+                jitter.lease == lease
+                    && jitter.sequence == jitter_sequence
+                    && gate.is_current(route),
                 "a small overshoot returned control before a deliberate push"
             );
             events
@@ -686,7 +720,8 @@ async fn probe_source(
                             cursor: Some(cursor),
                         } if active == lease
                             && cursor.lease == lease
-                            && (3..=4).contains(&cursor.sequence) =>
+                            && (jitter_sequence + 1..=jitter_sequence + 2)
+                                .contains(&cursor.sequence) =>
                         {
                             return Ok(());
                         }
@@ -743,6 +778,42 @@ async fn probe_source(
         }
     }
     first_packet.context("no granted motion packet")
+}
+
+async fn verify_scroll_forwarding(
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    events: &mpsc::Sender<Captured>,
+    route: CaptureRoute,
+    first: Motion,
+) -> Result<()> {
+    let event = Input::Scroll { x: 0, y: 120 };
+    events.send(Captured::Input { event, route }).await?;
+    tokio::time::timeout(Duration::from_millis(800), async {
+        loop {
+            match transport::receive(rx).await? {
+                Message::Ping { lease } if lease == first.lease => {
+                    send(tx, &Message::Pong { lease }).await?;
+                }
+                Message::Input {
+                    lease,
+                    event: forwarded,
+                    cursor,
+                } if forwarded == event
+                    && lease == first.lease
+                    && cursor.lease == lease
+                    && cursor.sequence == first.sequence + 1
+                    && cursor.x == first.x
+                    && cursor.y == first.y =>
+                {
+                    return Ok(());
+                }
+                _ => anyhow::bail!("scroll lost its active lease during file transfer"),
+            }
+        }
+    })
+    .await
+    .context("wait for scroll while the file is transferring")?
 }
 
 async fn verify_ordinary_key_forwarding(

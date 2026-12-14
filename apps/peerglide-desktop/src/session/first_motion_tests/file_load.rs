@@ -20,6 +20,8 @@ pub(super) async fn verify(native: bool) -> Result<()> {
     let source = fixture.0.join("test-transfer.bin");
     fs::File::create(&source)?.set_len(FILE_SIZE)?;
 
+    let expected = digest(&source)?;
+
     // Files travel left to right. Put the input source on each end in turn.
     for (source_dials, edge, name) in [
         (true, Edge::Right, "input-with-file"),
@@ -101,12 +103,19 @@ pub(super) async fn verify(native: bool) -> Result<()> {
             fs::metadata(destination.join(file.name()))?.len(),
             FILE_SIZE
         );
+        ensure!(digest(&destination.join(file.name()))? == expected);
         writeln!(
             std::io::stdout().lock(),
-            "input with active file transfer: source_dials={source_dials} native={native} start={started} after_source={after_source} after_target={after_target} committed=true"
+            "input with active file transfer: source_dials={source_dials} native={native} start={started} after_source={after_source} after_target={after_target} committed=true digest_verified=true scroll_applied=true"
         )?;
     }
     Ok(())
+}
+
+fn digest(path: &std::path::Path) -> Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok(hasher.finalize())
 }
 
 async fn advancing_progress(receiver: &file::Job, previous: u64) -> Result<u64> {
