@@ -52,14 +52,19 @@ def find_baseline(root, current):
     current_run = int(os.environ["GITHUB_RUN_ID"])
     branches = dict.fromkeys((os.environ["GITHUB_HEAD_REF"], os.environ["GITHUB_BASE_REF"]))
     for branch in branches:
-        runs = gh_json(
+        query = (
             f"repos/{repo}/actions/workflows/ci.yml/runs", "--method", "GET",
-            "-f", f"branch={branch}", "-f", "event=pull_request", "-f", "status=success",
-            "-f", "per_page=6",
-        )["workflow_runs"]
+            "-f", f"branch={branch}", "-f", "event=pull_request", "-f", "per_page=6",
+        )
+        runs = gh_json(*query, "-f", "status=success")["workflow_runs"]
+        if not runs:
+            # The success index can omit a completed run that the same branch
+            # query returns. Validate each candidate below in either case.
+            runs = gh_json(*query)["workflow_runs"]
         for run in runs:
             run_id, head = run["id"], run["head_sha"]
             if (run_id >= current_run or head == current["review_commit"]
+                    or run["event"] != "pull_request" or run["status"] != "completed"
                     or run["head_branch"] != branch
                     or (run.get("head_repository") or {}).get("full_name") != repo
                     or run["conclusion"] != "success"):
