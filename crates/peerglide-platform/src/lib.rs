@@ -72,9 +72,9 @@ pub mod macos_native_drop;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-mod windows_cursor_host;
-#[cfg(windows)]
 pub mod windows_audio;
+#[cfg(windows)]
+mod windows_cursor_host;
 
 #[cfg(windows)]
 mod windows_display;
