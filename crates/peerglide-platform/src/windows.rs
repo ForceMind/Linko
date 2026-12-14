@@ -1060,6 +1060,103 @@ mod tests {
         }
     }
 
+    fn cursor_info() -> CURSORINFO {
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..CURSORINFO::default()
+        };
+        // SAFETY: the output storage has the size specified by cbSize.
+        assert_ne!(unsafe { GetCursorInfo(&mut info) }, 0);
+        info
+    }
+
+    struct ProbeCursor {
+        panel: HWND,
+        previous: HCURSOR,
+    }
+
+    impl Drop for ProbeCursor {
+        fn drop(&mut self) {
+            // SAFETY: the creating thread still owns the panel. Never replace
+            // another window's cursor after the pointer has left this panel.
+            unsafe {
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point) != 0
+                    && WindowFromPoint(point) == self.panel
+                    && GetCursor().is_null()
+                {
+                    SetCursor(self.previous);
+                }
+                DestroyWindow(self.panel);
+            }
+        }
+    }
+
+    fn exercise_source_cursor(target: HWND, early_exit: bool) -> Result<()> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        let before = cursor_info();
+        ensure!(before.flags == CURSOR_SHOWING && !before.hCursor.is_null());
+        let point = before.ptScreenPos;
+        // SAFETY: use the registered fixture class on its owning thread, with
+        // no capture or input hook. Never change the shared display count.
+        unsafe {
+            ensure!(WindowFromPoint(point) == target && GetForegroundWindow() == target);
+            let panel = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows_sys::w!("LinkoHostedWheelTarget"),
+                std::ptr::null(),
+                WS_POPUP,
+                point.x - 5,
+                point.y - 5,
+                11,
+                11,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            );
+            ensure!(!panel.is_null(), "create source cursor panel");
+            let owner = ProbeCursor {
+                panel,
+                previous: before.hCursor,
+            };
+            ShowWindow(panel, SW_SHOWNOACTIVATE);
+            ensure!(WindowFromPoint(point) == panel && GetForegroundWindow() == target);
+            ensure!(SetCursor(null_mut()) == before.hCursor);
+            for _ in 0..6 {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, panel, 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                let hidden = cursor_info();
+                ensure!(hidden.flags == 0 && hidden.hCursor.is_null(), "cursor visible");
+                ensure!(WindowFromPoint(hidden.ptScreenPos) == panel);
+                ensure!(GetForegroundWindow() == target, "cursor panel stole focus");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if early_exit {
+                return Ok(());
+            }
+            drop(owner);
+        }
+        Ok(())
+    }
+
+    fn hosted_source_cursor(target: HWND) {
+        let initial = cursor_info();
+        for early_exit in [false, true] {
+            exercise_source_cursor(target, early_exit).unwrap();
+            let restored = cursor_info();
+            assert_eq!(restored.flags, CURSOR_SHOWING);
+            assert_eq!(restored.hCursor, initial.hCursor);
+            assert_eq!(unsafe { GetForegroundWindow() }, target);
+            assert_eq!(unsafe { WindowFromPoint(restored.ptScreenPos) }, target);
+        }
+        println!("Windows source cursor: hidden, focus preserved, normal and early exit restored");
+    }
+
+
     fn wheel_target() -> WheelTarget {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -1124,6 +1221,7 @@ mod tests {
         );
         assert!(context::capture_source_available());
         let target = wheel_target();
+        hosted_source_cursor(target.0);
 
         for pressure in [false, true] {
             let diagnostics = Arc::new(InputDiagnostics::default());
