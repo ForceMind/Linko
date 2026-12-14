@@ -1,0 +1,228 @@
+//! Source cursor ownership lives exclusively on the existing capture thread.
+//! The session publishes one epoch, then waits outside all hook callbacks.
+use super::*;
+use std::mem::size_of;
+use std::ptr::null_mut;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[cfg(test)]
+pub(super) static REJECT_NEXT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+const CLASS: *const u16 = windows_sys::w!("LinkoActiveSourceCursor");
+
+fn info() -> Option<CURSORINFO> {
+    let mut state = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..CURSORINFO::default()
+    };
+    // SAFETY: caller-owned storage with a matching size.
+    (unsafe { GetCursorInfo(&mut state) } != 0).then_some(state)
+}
+
+unsafe extern "system" fn panel_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_SETCURSOR && wparam == hwnd as usize && lparam as u16 == HTCLIENT as u16 {
+        SetCursor(null_mut());
+        return 1;
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+struct Panel {
+    hwnd: HWND,
+    front: HWND,
+    previous: HCURSOR,
+    since: u64,
+}
+
+impl Panel {
+    unsafe fn open() -> Option<Self> {
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
+        let module = GetModuleHandleW(std::ptr::null());
+        if !*REGISTERED.get_or_init(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(panel_proc),
+                hInstance: module,
+                lpszClassName: CLASS,
+                ..WNDCLASSW::default()
+            };
+            RegisterClassW(&class) != 0
+        }) {
+            return None;
+        }
+        let before = info()?;
+        let front = GetForegroundWindow();
+        if front.is_null() || before.flags != CURSOR_SHOWING || before.hCursor.is_null() {
+            return None;
+        }
+        let point = before.ptScreenPos;
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            CLASS,
+            std::ptr::null(),
+            WS_POPUP,
+            point.x.saturating_sub(5),
+            point.y.saturating_sub(5),
+            11,
+            11,
+            null_mut(),
+            null_mut(),
+            module,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        let panel = Self {
+            hwnd,
+            front,
+            previous: before.hCursor,
+            since: now_ms(),
+        };
+        // Zero alpha would also remove the window from hit testing.
+        if SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) == 0 {
+            return None;
+        }
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if GetForegroundWindow() != front || WindowFromPoint(info()?.ptScreenPos) != hwnd {
+            return None;
+        }
+        SetCursor(null_mut());
+        #[cfg(test)]
+        if REJECT_NEXT.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(panel)
+    }
+
+    fn hidden(&self) -> bool {
+        // SAFETY: read-only observations of our live window on its owning thread.
+        info().is_some_and(|state| unsafe {
+            state.flags == 0
+                && state.hCursor.is_null()
+                && WindowFromPoint(state.ptScreenPos) == self.hwnd
+                && GetForegroundWindow() == self.front
+        })
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // SAFETY: same thread as creation. Do not overwrite a new cursor
+        // selected by another window. No ShowCursor counter is modified.
+        unsafe {
+            if info().is_some_and(|s| WindowFromPoint(s.ptScreenPos) == self.hwnd)
+                && GetCursor().is_null()
+            {
+                SetCursor(self.previous);
+            }
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+// Zero is idle. Even tokens request ownership, the low bit acknowledges it.
+// Gate instances never share this slot and committed generations start at one.
+pub(super) fn confirmed(gate: &CaptureGate, epoch: CaptureEpoch) -> bool {
+    gate.remote_live() == Some(epoch)
+        && gate.0.cursor_request.load(Ordering::Acquire) == ((epoch.generation << 1) | 1)
+        && info().is_some_and(|s| s.flags == 0 && s.hCursor.is_null())
+        && gate.remote_live() == Some(epoch)
+}
+
+fn wake(gate: &CaptureGate) {
+    if let Some(control) = gate.0.receive.get() {
+        control.wake_loop();
+    }
+}
+
+pub(super) fn acquire(gate: &CaptureGate, epoch: CaptureEpoch) -> bool {
+    let slot = &gate.0.cursor_request;
+    let request = epoch.generation << 1;
+    if gate.remote_live() != Some(epoch)
+        || slot
+            .compare_exchange(0, request, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    wake(gate);
+    let until = now_ms().saturating_add(250);
+    while gate.remote_live() == Some(epoch) && now_ms() < until {
+        if slot.load(Ordering::Acquire) != request {
+            return confirmed(gate, epoch);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+pub(super) fn restored(gate: &CaptureGate) -> bool {
+    let slot = &gate.0.cursor_request;
+    if slot.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    wake(gate);
+    let until = now_ms().saturating_add(250);
+    while slot.load(Ordering::Acquire) != 0 {
+        if now_ms() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+#[derive(Default)]
+pub(super) struct Owner {
+    panel: Option<Panel>,
+}
+
+impl Owner {
+    pub(super) fn tick(&mut self, gate: &CaptureGate, stopping: bool) {
+        let slot = &gate.0.cursor_request;
+        let token = slot.load(Ordering::Acquire);
+        if token == 0 {
+            return;
+        }
+        let epoch = CaptureEpoch {
+            instance: gate.0.instance,
+            generation: token >> 1,
+        };
+        if !stopping && gate.remote_live() == Some(epoch) {
+            if self.panel.is_none() && token & 1 == 0 {
+                // SAFETY: called from the hook owner's ordinary message loop,
+                // never inside a hook callback or with STATE borrowed.
+                self.panel = unsafe { Panel::open() };
+            }
+            if let Some(panel) = &self.panel {
+                if panel.hidden() && gate.remote_live() == Some(epoch) {
+                    if token & 1 == 0 && now_ms().saturating_sub(panel.since) >= 20 {
+                        slot.store(token | 1, Ordering::Release);
+                    }
+                    return;
+                }
+                if token & 1 == 0 && now_ms().saturating_sub(panel.since) < 50 {
+                    return;
+                }
+            }
+        }
+        if gate.source_commit_current(epoch) {
+            gate.disable();
+        }
+        drop(self.panel.take());
+        if info().is_some_and(|s| s.flags == CURSOR_SHOWING && !s.hCursor.is_null()) {
+            slot.store(0, Ordering::Release);
+        } else if stopping {
+            gate.source_lost();
+        }
+    }
+}

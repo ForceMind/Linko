@@ -289,7 +289,9 @@ fn capture_impl(
                     diagnostics.set_receive_phase(phase);
                 }
             };
+            let mut cursor = windows_cursor_host::Owner::default();
             let unexpected = loop {
+                cursor.tick(&receive_gate, stop.load(Ordering::Acquire));
                 super::note_loop_gap(&receive_gate, &mut last_turn);
                 if receive.is_some() {
                     mark_receive(ReceiveLoopPhase::Desktop);
@@ -386,6 +388,7 @@ fn capture_impl(
                     }
                 }
             };
+            cursor.tick(&receive_gate, true);
             mark_receive(ReceiveLoopPhase::Shutdown);
             STATE.with_borrow_mut(|state| {
                 if let Some(s) = state {
@@ -1216,6 +1219,123 @@ mod tests {
         Ok(())
     }
 
+    fn source_grant(session: &CaptureSession) -> Result<CaptureEpoch> {
+        let Some(CaptureRoute::Local(local)) = session.gate.route() else {
+            anyhow::bail!("expected local capture");
+        };
+        let token = session.gate.prepare_commit(local).context("arm grant")?;
+        let deadline = now_ms() + 900;
+        loop {
+            match session.begin_routed_from(token, deadline, 0.5, 0.5)? {
+                CaptureCommit::Committed(epoch) => {
+                    ensure!(session.gate.source_cursor_hidden_at(epoch));
+                    return Ok(epoch);
+                }
+                CaptureCommit::Retry if now_ms() < deadline => std::thread::yield_now(),
+                other => anyhow::bail!("source admission: {other:?}"),
+            }
+        }
+    }
+
+    fn cursor_child(mode: &str) -> Result<()> {
+        let (tx, _events) = capture_event_channel();
+        let mut session = crate::capture(tx, input_capabilities())?;
+        if mode == "normal" {
+            windows_cursor_host::REJECT_NEXT.store(true, Ordering::Release);
+            ensure!(source_grant(&session).is_err());
+            ensure!(!windows_cursor_host::REJECT_NEXT.load(Ordering::Acquire));
+            ensure!(matches!(session.gate.route(), Some(CaptureRoute::Local(_))));
+            ensure!(cursor_info().flags == CURSOR_SHOWING);
+        }
+        let first = source_grant(&session)?;
+        if mode == "kill" {
+            // The parent observes our hidden cursor and terminates only its
+            // own disposable fixture. Bound the child if the parent exits.
+            for _ in 0..100 {
+                session.gate.refresh();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            anyhow::bail!("parent did not terminate fixture");
+        }
+        ensure!(session.restore_at_boundary(first)?);
+        ensure!(cursor_info().flags == CURSOR_SHOWING);
+        let expired = source_grant(&session)?;
+        ensure!(!session.gate.source_cursor_hidden_at(first));
+        let until = now_ms() + 2_000;
+        while session.gate.active() || cursor_info().flags != CURSOR_SHOWING {
+            ensure!(now_ms() < until, "source expiry did not restore cursor");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.restore_checked()?;
+        ensure!(!session.gate.source_cursor_hidden_at(expired));
+        let disconnected = source_grant(&session)?;
+        session.restore_checked()?;
+        ensure!(!session.gate.source_cursor_hidden_at(disconnected));
+        source_grant(&session)?;
+        session.shutdown()?;
+        ensure!(cursor_info().flags == CURSOR_SHOWING);
+        Ok(())
+    }
+
+    fn hosted_cursor_process(target: HWND, mode: &str) {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "windows::tests::hosted_windows_native_receive_reports_command_deadlines",
+                "--nocapture",
+            ])
+            .env("LINKO_CURSOR_CHILD", mode)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .unwrap();
+        let until = now_ms() + 12_000;
+        let mut hidden = false;
+        let mut focus = true;
+        let status = loop {
+            // Keep the independent foreground client responsive to hit tests.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, target, 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                focus &= GetForegroundWindow() == target;
+            }
+            if let Some(result) = child.try_wait().unwrap() {
+                break result;
+            }
+            if cursor_info().flags == 0 {
+                hidden = true;
+                if mode == "kill" {
+                    child.kill().unwrap();
+                    break child.wait().unwrap();
+                }
+            }
+            if now_ms() >= until {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("source cursor child timeout");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.success(), mode != "kill");
+        assert!(hidden && focus, "hidden={hidden} focus={focus}");
+        let until = now_ms() + 1_000;
+        while cursor_info().flags != CURSOR_SHOWING {
+            assert!(now_ms() < until, "cursor remained hidden after {mode}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let point = cursor_info().ptScreenPos;
+        unsafe {
+            assert_eq!(GetForegroundWindow(), target);
+            assert_ne!(SetCursorPos(point.x + 3, point.y), 0);
+            assert_eq!(cursor_info().ptScreenPos.x, point.x + 3);
+            assert_ne!(SetCursorPos(point.x, point.y), 0);
+        }
+        println!("Windows source child {mode}: hidden, focus preserved, visible and movable");
+    }
+
     fn hosted_source_cursor(target: HWND) {
         // Give the existing foreground fixture a defined client cursor after
         // positioning it. The desktop may still show the previous app's cursor.
@@ -1310,8 +1430,14 @@ mod tests {
             Ok("github-hosted")
         );
         assert!(context::capture_source_available());
+        if let Ok(mode) = std::env::var("LINKO_CURSOR_CHILD") {
+            cursor_child(&mode).unwrap();
+            return;
+        }
         let target = wheel_target();
         hosted_source_cursor(target.0);
+        hosted_cursor_process(target.0, "normal");
+        hosted_cursor_process(target.0, "kill");
 
         for pressure in [false, true] {
             let diagnostics = Arc::new(InputDiagnostics::default());

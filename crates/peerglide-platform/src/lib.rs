@@ -72,6 +72,8 @@ pub mod macos_native_drop;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_cursor_host;
+#[cfg(windows)]
 pub mod windows_audio;
 
 #[cfg(windows)]
@@ -245,6 +247,8 @@ impl ReceiveDisplay {
 }
 
 struct GateState {
+    #[cfg(windows)]
+    cursor_request: AtomicU64,
     instance: u64,
     deadline: AtomicU64,
     primary_stamp: AtomicU64,
@@ -325,6 +329,8 @@ impl Default for CaptureGate {
             }
         };
         Self(Arc::new(GateState {
+            #[cfg(windows)]
+            cursor_request: AtomicU64::new(0),
             instance,
             deadline: AtomicU64::new(0),
             primary_stamp: AtomicU64::new(0),
@@ -513,7 +519,7 @@ impl CaptureGate {
     }
     /// Pure read for source cursor reconciliation outside callbacks. An expired
     /// watchdog deadline already means Local, even before an event disables it.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn remote_live(&self) -> Option<CaptureEpoch> {
         let word = self.0.control.load(Ordering::Acquire);
         let live = self.0.healthy.load(Ordering::Acquire)
@@ -529,7 +535,11 @@ impl CaptureGate {
         {
             macos_cursor_host::source_cursor_hidden_at(self, epoch)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            windows_cursor_host::confirmed(self, epoch)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = epoch;
             false
@@ -981,11 +991,20 @@ impl CaptureSession {
             // Windows derives relative movement from hook coordinates and
             // needs room beyond the edge. macOS reads native event deltas.
             #[cfg(windows)]
-            pointer(0.5, 0.5)?;
+            {
+                pointer(0.5, 0.5)?;
+                anyhow::ensure!(
+                    windows_cursor_host::acquire(&self.gate, epoch),
+                    "Windows source cursor not confirmed"
+                );
+            }
             freeze_source_cursor(&self.gate, epoch);
             Ok(Some(epoch))
         })();
         if result.is_err() {
+            #[cfg(windows)]
+            self.restore_checked()?;
+            #[cfg(not(windows))]
             self.gate.disable();
         }
         result
@@ -1090,7 +1109,13 @@ impl CaptureSession {
             // motion stream. Its displacement can affect the next event.
             // macOS instead disconnects the cursor; event deltas stay valid.
             #[cfg(windows)]
-            pointer(0.5, 0.5)?;
+            {
+                pointer(0.5, 0.5)?;
+                anyhow::ensure!(
+                    windows_cursor_host::acquire(&self.gate, epoch),
+                    "Windows source cursor not confirmed"
+                );
+            }
             #[cfg(target_os = "macos")]
             if macos_cursor_host::installed() {
                 macos_cursor_host::committed(&self.gate, token, epoch);
@@ -1102,6 +1127,9 @@ impl CaptureSession {
             Ok(())
         })();
         if effect.is_err() {
+            #[cfg(windows)]
+            self.restore_checked()?;
+            #[cfg(not(windows))]
             self.gate.disable();
         }
         effect?;
@@ -1147,6 +1175,11 @@ impl CaptureSession {
         self.gate.disable();
         #[cfg(target_os = "macos")]
         macos_cursor_host::release(&self.gate, false)?;
+        #[cfg(windows)]
+        anyhow::ensure!(
+            windows_cursor_host::restored(&self.gate),
+            "Windows source cursor restoration unconfirmed"
+        );
         // Reconnecting is recovery, not a pointer request: it also runs after
         // source loss and before the receiving early return.
         // A failed reconnect is retried by the capture loop while Local; it must
@@ -1673,7 +1706,7 @@ pub fn cursor_position() -> Option<[f64; 2]> {
     }
 }
 
-/// Outside callbacks only. Windows keeps its existing parked cursor instead.
+/// Outside callbacks only. Windows handles its panel on the capture thread.
 fn freeze_source_cursor(gate: &CaptureGate, epoch: CaptureEpoch) {
     #[cfg(target_os = "macos")]
     native::freeze_source_cursor(
