@@ -137,6 +137,9 @@ impl Receiver {
     pub fn expired(&self, now: u64) -> bool {
         self.lease.is_some() && now >= self.deadline
     }
+    pub fn dragging(&self) -> bool {
+        !self.buttons.is_empty()
+    }
     pub fn active(&self) -> Option<u64> {
         self.lease
     }

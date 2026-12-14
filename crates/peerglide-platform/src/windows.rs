@@ -1779,6 +1779,8 @@ mod tests {
                 driver.pointer(epoch, cursor).await?;
                 driver.stop_pointer(epoch).await?;
                 ensure!(driver.pointer(epoch, cursor).await == Err(ReceiveError::PointerStopped));
+                driver.resume_pointer(epoch).await?;
+                ensure!(driver.pointer(epoch, cursor).await? == ReceiveAck::Submitted);
                 driver.release(epoch, None).await?;
                 await_retired(&driver, epoch).await?;
                 println!("Windows pointer stop without shared keyboard passed");

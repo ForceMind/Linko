@@ -144,6 +144,123 @@ async fn workers(source_offer: bool, target_offer: bool) -> Result<(Worker, Work
     Ok((source_worker, target_worker, source_mutual))
 }
 
+async fn exchange_pointer(from: &mut Worker, to: &mut Worker, message: Message) -> Result<Message> {
+    send(&mut from.tx, &message).await?;
+    tokio::time::timeout(TIMEOUT, transport::receive(&mut to.rx)).await?
+}
+
+#[tokio::test]
+async fn negotiated_handoff_round_trip_on_both_authenticated_roles() -> Result<()> {
+    use super::handoff::Handoff;
+    use peerglide_protocol::input_hello::Offers;
+    for reverse in [false, true] {
+        let (mut a, mut b, _) = workers(false, false).await?;
+        let (source, target) = if reverse {
+            (&mut b, &mut a)
+        } else {
+            (&mut a, &mut b)
+        };
+        let offer = Offers {
+            pointer_stop: true,
+            ..Offers::default()
+        };
+        let hello = async |worker: &mut Worker| {
+            super::super::exchange_hello_features(
+                &mut worker.tx,
+                &mut worker.rx,
+                InputCapabilities::default(),
+                offer,
+            )
+            .await
+        };
+        let (left, right) = tokio::try_join!(hello(source), hello(target))?;
+        assert_eq!(left.1, offer);
+        assert_eq!(right.1, offer);
+        let mut owner = Handoff::default();
+        let mut receiver = Handoff::default();
+        owner.begin(LEASE, 10);
+        receiver.begin(LEASE, 10);
+        assert!(receiver.candidate(509, false).is_none());
+        assert!(receiver.candidate(510, true).is_none());
+        receiver.moved(511);
+        assert!(receiver.candidate(1010, false).is_none());
+        let candidate = receiver.candidate(1011, false).unwrap();
+        let Message::PointerStop { lease, request } =
+            exchange_pointer(target, source, candidate).await?
+        else {
+            anyhow::bail!("expected pointer request");
+        };
+        assert_eq!(lease, LEASE);
+        let busy = owner.stop(request, 1012, 1011, false).unwrap();
+        let Message::PointerStopped { accepted, .. } = exchange_pointer(source, target, busy).await?
+        else {
+            anyhow::bail!("expected refusal");
+        };
+        assert!(!accepted);
+        assert!(!receiver.receipt(request, accepted, 1013));
+        let candidate = receiver.candidate(1511, false).unwrap();
+        let Message::PointerStop { request, .. } = exchange_pointer(target, source, candidate).await?
+        else {
+            anyhow::bail!("missing idle request");
+        };
+        let reply = owner.stop(request, 1512, 1011, false).unwrap();
+        assert!(owner.sealed());
+        let Message::PointerStopped { accepted, .. } = exchange_pointer(source, target, reply).await?
+        else {
+            anyhow::bail!("missing receipt");
+        };
+        assert!(!receiver.receipt(request - 1, true, 1513));
+        assert!(receiver.receipt(request, accepted, 1513));
+        assert!(receiver.sealed());
+        assert!(receiver.local(request, 1514));
+        let local = Message::PointerLocal { lease, request };
+        let Message::PointerLocal { request, .. } = exchange_pointer(target, source, local).await?
+        else {
+            anyhow::bail!("missing local confirmation");
+        };
+        assert!(owner.local(request, 1515));
+        assert!(owner.ask_return(2.0, 1.0, 2014).is_none());
+        let returning = owner.ask_return(2.0, 1.0, 2015).unwrap();
+        let Message::PointerReturn { attempt, .. } =
+            exchange_pointer(source, target, returning).await?
+        else {
+            anyhow::bail!("missing return request");
+        };
+        let ready = receiver
+            .respond(request, attempt, 2016, 1514, || Ok(Some([0.3, 0.2])))?
+            .unwrap();
+        let Message::PointerReady { position, .. } = exchange_pointer(target, source, ready).await?
+        else {
+            anyhow::bail!("missing return anchor");
+        };
+        assert_eq!(
+            owner.ready(request, attempt, position, 2017)?,
+            Some((2.0, 1.0))
+        );
+        let resume = Message::PointerResume {
+            request,
+            attempt,
+            cursor: motion(99, 0.4),
+        };
+        let Message::PointerResume { cursor, .. } = exchange_pointer(source, target, resume).await?
+        else {
+            anyhow::bail!("missing first motion");
+        };
+        assert!(receiver.resume(request, attempt, cursor, 2018));
+        assert!(!receiver.resume(request, attempt, cursor, 2019));
+        let mut ledger = peerglide_core::Receiver::default();
+        assert!(ledger.acquire(lease, 2017, true));
+        assert!(ledger.motion(cursor, 2018));
+        assert!(!ledger.motion(motion(98, 0.1), 2019));
+        assert!(receiver.candidate(2518, false).is_some());
+        assert!(receiver.expired(3268));
+        assert!(!receiver.receipt(request + 1, true, 3268));
+        receiver.begin(lease + 1, 4000);
+        assert!(!receiver.resume(request, attempt, cursor, 4001));
+    }
+    Ok(())
+}
+
 struct SourcePointer {
     outbox: MotionOutbox,
     stopped: bool,

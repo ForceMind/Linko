@@ -425,6 +425,9 @@ struct Options {
     /// Let both keyboards type on the active target when both peers opt in.
     #[arg(long, requires = "native")]
     shared_keyboard: bool,
+    /// Permit idle pointer handoff only when both native receivers consent.
+    #[arg(long, requires_all = ["native", "allow_control"])]
+    pointer_handoff: bool,
     /// Enable real OS capture/injection; without this flag the endpoint provides connection diagnostics only.
     #[arg(long)]
     native: bool,
@@ -1330,7 +1333,7 @@ async fn run_inner(
     let offer = peerglide_protocol::input_hello::Offers {
         diagnostics: o.input_diagnostics && !probe,
         shared_keyboard: o.native && o.shared_keyboard && !probe,
-        pointer_stop: false,
+        pointer_stop: o.native && o.allow_control && o.pointer_handoff && !probe && cfg!(any(windows, target_os = "macos")),
     };
     let (peer_capabilities, features) = exchange_hello_features(&mut tx, &mut rx, local.clone(), offer).await?;
     Ok::<_, anyhow::Error>((c, tx, rx, local, peer_capabilities, features))

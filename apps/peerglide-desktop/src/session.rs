@@ -22,6 +22,7 @@ mod data_isolation_tests;
 mod first_motion_tests;
 #[cfg(test)]
 mod mouse_stop_receipt_tests;
+mod handoff;
 mod recovery;
 pub(super) mod routed_source;
 #[cfg(target_os = "linux")]
@@ -498,6 +499,21 @@ pub(super) async fn run_with_diagnostics(
             "The selected receive display is no longer current. Select it again before restarting."
         );
     }
+    let pointer_stop = pointer_stop && allow && native;
+    let pointer_bounds = receive_display
+        .as_ref()
+        .and_then(|display| display.bounds())
+        .or_else(|| {
+            let layout = topology.as_ref()?;
+            layout
+                .displays()
+                .iter()
+                .find(|display| display.id == layout.primary())
+                .map(|display| display.bounds)
+        });
+    let mut handoff = handoff::Handoff::default();
+    let mut pointer_tick = tokio::time::interval(Duration::from_millis(20));
+    pointer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut display_change = Box::pin(watch_display_layout(topology.as_ref()));
     let mut capture = if native {
         match platform::capture_with_input_modes(
@@ -587,6 +603,18 @@ pub(super) async fn run_with_diagnostics(
             return if invalid_frame.load(std::sync::atomic::Ordering::Acquire) {Err(transport::InvalidMessageFrame.into())} else {connection_end(closed)};
         }
         if messages.is_closed() && messages.is_empty(){return Ok(());}
+        if pointer_stop && (outgoing.is_some() || recovery.receiver.active().is_some()) && handoff.expired(now_ms()) {
+            edge_gate.require_interior();
+            if let Some(owner)=outgoing.take() {
+                motion_outbox.latest=None;
+                input_status.restore(capture.as_ref())?;
+                send(&mut tx,&Message::Release{lease:owner.lease,cursor:None}).await?;
+            } else if let Some(lease)=recovery.receiver.active(){
+                input_status.release(&mut recovery).await?;
+                send(&mut tx,&Message::Release{lease,cursor:None}).await?;
+            }
+            continue;
+        }
         if pending.is_none() && outgoing.is_none() {
             if let Some(cap) = &capture {
                 input_status.checked(cap.cancel_pending_source())?;
@@ -682,6 +710,7 @@ pub(super) async fn run_with_diagnostics(
             PendingStep::Waiting=>{},
             PendingStep::Committed{lease,epoch}=>{
                 count(Count::Committed);
+                handoff.begin(lease,now_ms());
                 motion_outbox.latest=None;
                 return_pressure=0.0;
                 input_status.reporter.switch(super::WorkerSwitchState::Idle);edge_gate.require_interior();outgoing=Some(Outgoing{lease,epoch});sequence=0;last_pong=now_ms();
@@ -849,6 +878,15 @@ pub(super) async fn run_with_diagnostics(
                 let held=capture.as_ref().map_or(0,|cap|cap.gate.held_inputs());
                 if let (Some(peer),Some(frame))=(&diagnostic_peer,diag.tick(now_ms(),held,pending.is_some(),outgoing.is_some())) {peer.offer(frame);}
             },
+            _=pointer_tick.tick(),if pointer_stop && recovery.receiver.active().is_some()=>{
+                if let Some(cap)=&capture {
+                    let activity=cap.gate.pointer_activity();
+                    let busy=recovery.receiver.dragging() || cap.gate.held_inputs()!=0 || recovery.snapshot()!=ReceiveSnapshot::Active;
+                    if let Some(request)=handoff.candidate(activity,busy) {
+                        send(&mut tx,&request).await?;
+                    }
+                }
+            },
             m=messages.recv()=>{
                 if session_stopping(&stop) {return Ok(());}
                 let Some(m)=m else{return Ok(());};
@@ -895,6 +933,7 @@ pub(super) async fn run_with_diagnostics(
                         }
                         if granted {
                             input_status.reporter.switch(super::WorkerSwitchState::Idle);
+                            handoff.begin(lease,now_ms());
                             send(&mut tx,&Message::Granted{lease}).await?;
                         }else{send(&mut tx,&Message::Denied{lease}).await?;}
                         if !*stop.borrow() {
@@ -944,7 +983,76 @@ pub(super) async fn run_with_diagnostics(
                         }
                     },
                     Message::Denied{lease}=>{if pending.is_some_and(|request|request.lease==lease){count(Count::DeniedReceived);pending=None;edge_gate.require_interior();input_status.reporter.switch(super::WorkerSwitchState::Denied);}},
+                    Message::PointerStop{lease,request}=>{
+                        anyhow::ensure!(pointer_stop, "unnegotiated pointer handoff");
+                        let Some(owner)=outgoing.filter(|o|o.lease==lease) else {continue;};
+                        let gate=&capture.as_ref().ok_or_else(||anyhow::anyhow!("missing capture"))?.gate;
+                        let busy=file_lease.is_some() || gate.held_inputs()!=0 || !input.is_empty()
+                            || motion_outbox.latest.is_some() || !gate.source_cursor_hidden_at(owner.epoch);
+                        if let Some(reply)=handoff.stop(request,now,gate.pointer_activity(),busy) {
+                            if handoff.sealed() {
+                                motion_outbox.latest=None;
+                                return_pressure=0.0;
+                            }
+                            send(&mut tx,&reply).await?;
+                        }
+                    },
+                    Message::PointerStopped{lease,request,accepted}=>{
+                        anyhow::ensure!(pointer_stop, "unnegotiated pointer handoff");
+                        if !recovery.receiver.accepts(lease,now) || !handoff.receipt(request,accepted,now) {continue;}
+                        let epoch=recovery.receive_epoch.ok_or_else(||anyhow::anyhow!("missing receiver epoch"))?;
+                        let driver=recovery.driver.as_mut().ok_or_else(||anyhow::anyhow!("missing receiver"))?;
+                        driver.stop_pointer(epoch).await?;
+                        anyhow::ensure!(!session_stopping(&stop) && c.close_reason().is_none()
+                            && recovery.receiver.accepts(lease,now_ms()) && handoff.local(request,now_ms())
+                            && capture.as_ref().is_some_and(|cap|cap.gate.admit_local_pointer(epoch)),
+                            "pointer handoff retired");
+                        last_received_motion=None;
+                        send(&mut tx,&Message::PointerLocal{lease,request}).await?;
+                    },
+                    Message::PointerLocal{lease,request}=>{
+                        anyhow::ensure!(pointer_stop, "unnegotiated pointer handoff");
+                        if outgoing.is_some_and(|o|o.lease==lease) {
+                            handoff.local(request,now);
+                        }
+                    },
+                    Message::PointerReturn{lease,request,attempt}=>{
+                        anyhow::ensure!(pointer_stop, "unnegotiated pointer handoff");
+                        if !recovery.receiver.accepts(lease,now) {continue;}
+                        let Some(epoch)=recovery.receive_epoch else {continue;};
+                        let gate=&capture.as_ref().ok_or_else(||anyhow::anyhow!("missing capture"))?.gate;
+                        let activity=gate.pointer_activity();
+                        if let Some(reply)=handoff.respond(request,attempt,now,activity,||{
+                            if !gate.pause_local_pointer(epoch,activity) {return Ok(None);}
+                            handoff::anchor(pointer_bounds).map(Some)
+                        })? {
+                            send(&mut tx,&reply).await?;
+                        }
+                    },
+                    Message::PointerReady{lease,request,attempt,position:anchor}=>{
+                        anyhow::ensure!(pointer_stop, "unnegotiated pointer handoff");
+                        let Some(owner)=outgoing.filter(|o|o.lease==lease) else {continue;};
+                        let Some(delta)=handoff.ready(request,attempt,anchor,now)? else {continue;};
+                        let Some([x,y])=anchor else {continue;};
+                        anyhow::ensure!(capture.as_ref().is_some_and(|cap|cap.gate.source_cursor_hidden_at(owner.epoch)),
+                            "source cursor no longer hidden");
+                        position=departure.advance((x,y),delta,size,&mut return_pressure);
+                        sequence=sequence.checked_add(1).ok_or_else(||anyhow::anyhow!("input sequence exhausted"))?;
+                        let cursor=Motion{lease,sequence,x:position.0,y:position.1};
+                        send(&mut tx,&Message::PointerResume{request,attempt,cursor}).await?;
+                    },
+                    Message::PointerResume{request,attempt,cursor}=>{
+                        anyhow::ensure!(pointer_stop, "unnegotiated pointer handoff");
+                        if !recovery.receiver.accepts(cursor.lease,now) || !handoff.resume(request,attempt,cursor,now) {continue;}
+                        anyhow::ensure!(recovery.receiver.motion(cursor,now),"invalid handoff sequence");
+                        let epoch=recovery.receive_epoch.ok_or_else(||anyhow::anyhow!("missing receiver epoch"))?;
+                        recovery.driver.as_mut().ok_or_else(||anyhow::anyhow!("missing receiver"))?.resume_pointer(epoch).await?;
+                        anyhow::ensure!(!session_stopping(&stop) && c.close_reason().is_none() && recovery.receiver.accepts(cursor.lease,now_ms()));
+                        anyhow::ensure!(input_status.checked(recovery.pointer(cursor.x,cursor.y).await)?,"handoff first movement retired");
+                        last_received_motion=Some(cursor);
+                    },
                     Message::Input{lease,event,cursor}=>{
+                        if handoff.sealed() && !matches!(event,Input::Key{..}) {continue;}
                         count(Count::ReliableReceived);
                         let key = matches!(event, Input::Key { .. });
                         if let Some(diagnostics) = diagnostics.filter(|_| key) {
@@ -1042,6 +1150,7 @@ pub(super) async fn run_with_diagnostics(
             },
             d=c.read_datagram()=>{
                 let d=match d {Ok(d)=>d,Err(_) if normal_close(&c)=>return Ok(()),Err(e)=>return Err(e.into())};
+                if handoff.sealed() {continue;}
                 let motion=read_motion_batch(&c,&mut recovery.receiver,&d,&stop,&count).await;
                 if session_stopping(&stop) {return Ok(());}
                 if let Some(m)=motion {
@@ -1062,6 +1171,9 @@ pub(super) async fn run_with_diagnostics(
                     });
                     if session_stopping(&stop) && recovery.outcome()!=ReceiveAck::RecoveryRequired{return Ok(());}
                     if input_status.checked(result)? {
+                        if point.is_some_and(|p| last_received_motion.is_none_or(|last| last.x!=p.x || last.y!=p.y)) {
+                            handoff.moved(now_ms());
+                        }
                         last_received_motion = point;
                     }
                 }
@@ -1214,6 +1326,13 @@ pub(super) async fn run_with_diagnostics(
                         }}
                     },
                     Captured::Motion{dx,dy,route}=>{if let Some(lease)=capture.as_ref().and_then(|cap|forwarding_lease(route,outgoing,&cap.gate)) {
+                        if handoff.sealed() {
+                            if let Some(request)=handoff.ask_return(dx,dy,now_ms()) {
+                                send(&mut tx,&request).await?;
+                            }
+                            continue;
+                        }
+                        handoff.moved(now_ms());
                         // Sign tallies only; displacement values are never recorded.
                         if dx>0.0 {count(Count::MovePositive);} else if dx<0.0 {count(Count::MoveNegative);}
                         position=departure.advance(position,(dx,dy),size,&mut return_pressure);
@@ -1231,6 +1350,7 @@ pub(super) async fn run_with_diagnostics(
                         }
                     }else{count(Count::NoLease);}},
                     Captured::Input{event,route}=>{if let Some(lease)=capture.as_ref().and_then(|cap|forwarding_lease(route,outgoing,&cap.gate)){
+                        if handoff.sealed() && !matches!(event,Input::Key{..}) {continue;}
                         if is_zero_scroll(event){count(Count::ScrollZero);continue;}
                         if !peer.supports(event) { count(Count::CapabilityStop);input_status.restore(capture.as_ref())?; outgoing=None; send(&mut tx,&Message::Release{lease,cursor:None}).await?; continue; }
                         sequence=sequence.checked_add(1).ok_or_else(||anyhow::anyhow!("input sequence exhausted"))?;let cursor=Motion{lease,sequence,x:position.0,y:position.1};

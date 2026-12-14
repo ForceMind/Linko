@@ -1328,6 +1328,12 @@ mod tests {
             let receipt = tap.latest(epoch).context("missing submitted macOS pointer ordinal")?;
             ensure!(tap.observed(receipt));
             ensure!(driver.is_current(epoch));
+            driver.resume_pointer(epoch).await?;
+            ensure!(
+                driver.pointer(epoch, ReceivePoint { x: 0.75, y: 0.55 }).await?
+                    == ReceiveAck::Submitted
+            );
+            driver.stop_pointer(epoch).await?;
             driver.release(epoch, None).await?;
             tokio::time::timeout(std::time::Duration::from_millis(500), async {
                 while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
