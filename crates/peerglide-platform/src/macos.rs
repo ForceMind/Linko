@@ -1288,7 +1288,9 @@ mod tests {
             return Ok(());
         }
         for mapped in [false, true] {
-            hosted_pointer_probes(mapped).await?;
+            hosted_pointer_probes(mapped)
+                .await
+                .with_context(|| format!("macOS handoff mapped={mapped}"))?;
         }
         Ok(())
     }
@@ -1311,17 +1313,17 @@ mod tests {
             .take_receive_driver()?
             .context("missing macOS receive driver")?;
         let result: Result<()> = async {
-            let epoch = driver.begin().await?;
+            let epoch = driver.begin().await.context("receipt begin")?;
             let tap = observer.0.pointer_receipt.get().context("missing tap")?;
             ensure!(tap.latest(epoch).is_none());
             ensure!(!observer.admit_local_pointer(epoch));
-            for x in [0.55, 0.65] {
+            for (index, x) in [0.55, 0.65].into_iter().enumerate() {
                 ensure!(
-                    driver.pointer(epoch, ReceivePoint { x, y: 0.55 }).await?
+                    driver.pointer(epoch, ReceivePoint { x, y: 0.55 }).await.with_context(|| format!("initial post {index}"))?
                         == ReceiveAck::Submitted
                 );
             }
-            driver.stop_pointer(epoch).await?;
+            driver.stop_pointer(epoch).await.context("initial stop")?;
             ensure!(
                 driver.pointer(epoch, ReceivePoint { x: 0.75, y: 0.55 }).await
                     == Err(ReceiveError::PointerStopped)
@@ -1331,27 +1333,27 @@ mod tests {
             ensure!(driver.is_current(epoch));
             ensure!(observer.admit_local_pointer(epoch));
             ensure!(observer.pause_local_pointer(epoch, observer.pointer_activity()));
-            driver.resume_pointer(epoch).await?;
+            driver.resume_pointer(epoch).await.context("resume")?;
             ensure!(!observer.admit_local_pointer(epoch));
             ensure!(
-                driver.pointer(epoch, ReceivePoint { x: 0.75, y: 0.55 }).await?
+                driver.pointer(epoch, ReceivePoint { x: 0.75, y: 0.55 }).await.context("resumed post")?
                     == ReceiveAck::Submitted
             );
-            driver.stop_pointer(epoch).await?;
-            driver.release(epoch, None).await?;
+            driver.stop_pointer(epoch).await.context("resumed stop")?;
+            driver.release(epoch, None).await.context("receipt release")?;
             tokio::time::timeout(std::time::Duration::from_millis(500), async {
                 while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
                     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
                 }
             })
             .await?;
-            let fresh = driver.begin().await?;
+            let fresh = driver.begin().await.context("receipt fresh begin")?;
             ensure!(!tap.observed(receipt));
             ensure!(!observer.admit_local_pointer(epoch));
             ensure!(tap.latest(fresh).is_none());
             ensure!(driver.stop_pointer(epoch).await == Err(ReceiveError::Stale));
-            driver.stop_pointer(fresh).await?;
-            driver.release(fresh, None).await?;
+            driver.stop_pointer(fresh).await.context("fresh stop")?;
+            driver.release(fresh, None).await.context("receipt fresh release")?;
             tokio::time::timeout(std::time::Duration::from_millis(500), async {
                 while driver.snapshot(fresh) != ReceiveSnapshot::Retired {
                     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
