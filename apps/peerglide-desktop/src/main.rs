@@ -1330,6 +1330,7 @@ async fn run_inner(
     let offer = peerglide_protocol::input_hello::Offers {
         diagnostics: o.input_diagnostics && !probe,
         shared_keyboard: o.native && o.shared_keyboard && !probe,
+        pointer_stop: false,
     };
     let (peer_capabilities, features) = exchange_hello_features(&mut tx, &mut rx, local.clone(), offer).await?;
     Ok::<_, anyhow::Error>((c, tx, rx, local, peer_capabilities, features))
@@ -1412,6 +1413,7 @@ async fn run_inner(
             diagnostic_output: diagnostics.as_ref().map(|window| window.output()),
             peer_diagnostics,
             shared_keyboard: features.shared_keyboard,
+            pointer_stop: features.pointer_stop,
             layout: Some(&o.layout),
             file_drop: (o.managed && o.native).then_some(file_drop_control::Config {
                 controller: &o.file_drop,
@@ -1465,6 +1467,7 @@ async fn exchange_hello_offer(
     let local_offers = peerglide_protocol::input_hello::Offers {
         diagnostics: offer,
         shared_keyboard: false,
+        pointer_stop: false,
     };
     let (peer, features) = exchange_hello_features(tx, rx, local, local_offers).await?;
     Ok((peer, features.diagnostics))

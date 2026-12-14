@@ -15,6 +15,7 @@ pub fn hello_with_offer(capabilities: &InputCapabilities) -> Result<Vec<u8>, ser
         Offers {
             diagnostics: true,
             shared_keyboard: false,
+            pointer_stop: false,
         },
     )
 }

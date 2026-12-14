@@ -1718,7 +1718,8 @@ mod tests {
             );
             assert!(!summary.contains("first_rx_to="));
         }
-        hosted_shared_keyboard().await.unwrap();
+        hosted_input_modes(false).await.unwrap();
+        hosted_input_modes(true).await.unwrap();
     }
 
     async fn hosted_event(wake: &ReceiveWake, event: HostedInput) -> Result<bool> {
@@ -1737,7 +1738,7 @@ mod tests {
         hosted_event(wake, HostedInput::Key { usage, down }).await
     }
 
-    async fn hosted_shared_keyboard() -> Result<()> {
+    async fn hosted_input_modes(shared: bool) -> Result<()> {
         const RSHIFT: u16 = 0xe5;
         ensure!(
             native_test_holds() == (false, false),
@@ -1745,7 +1746,8 @@ mod tests {
         );
         let (events, _input) = capture_event_channel();
         let gate = CaptureGate::default();
-        gate.0.shared_keyboard.store(true, Ordering::Relaxed);
+        gate.0.shared_keyboard.store(shared, Ordering::Relaxed);
+        gate.0.pointer_stop.store(true, Ordering::Relaxed);
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
         assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
         let pointer_hold = Arc::new(HostedPointerHold::default());
@@ -1773,6 +1775,15 @@ mod tests {
         let result: Result<()> = async {
             let epoch = driver.begin().await?;
             let cursor = ReceivePoint { x: 0.5, y: 0.5 };
+            if !shared {
+                driver.pointer(epoch, cursor).await?;
+                driver.stop_pointer(epoch).await?;
+                ensure!(driver.pointer(epoch, cursor).await == Err(ReceiveError::PointerStopped));
+                driver.release(epoch, None).await?;
+                await_retired(&driver, epoch).await?;
+                println!("Windows pointer stop without shared keyboard passed");
+                return Ok(());
+            }
             ensure!(hosted_key(&wake, RSHIFT, true).await?, "shared local Down not consumed");
             await_native_test_holds((true, false)).await?;
             driver.input(epoch, Input::Key { usage: RSHIFT, down: true }, cursor).await?;

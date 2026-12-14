@@ -1296,7 +1296,8 @@ mod tests {
     async fn hosted_pointer_probes(mapped: bool) -> Result<()> {
         let gate = CaptureGate::default();
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
-        gate.0.shared_keyboard.store(true, Ordering::Relaxed);
+        gate.0.shared_keyboard.store(!mapped, Ordering::Relaxed);
+        gate.0.pointer_stop.store(true, Ordering::Relaxed);
         assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
         let observer = gate.clone();
         let display = if mapped {
