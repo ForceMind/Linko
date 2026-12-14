@@ -83,6 +83,63 @@ fn shared_keyboard_requires_the_selected_verified_native_peer() -> Result<()> {
 }
 
 #[test]
+fn pointer_handoff_is_persisted_separately_and_only_for_the_selected_peer() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut app = App::load(fixture.path.clone());
+    let peer = Identity::generate()?;
+    let pin = peer.fingerprint();
+    let flags = |app: &App, mode, selected: &str| {
+        let cmd = app.worker_command(
+            PathBuf::from("not-executed-worker"),
+            PathBuf::from("public-test.crt"),
+            mode,
+            false,
+            ("test-local", selected),
+        );
+        (
+            cmd.get_args().any(|arg| arg == "--pointer-handoff"),
+            cmd.get_args().any(|arg| arg == "--shared-keyboard"),
+        )
+    };
+    Identity::create(&app.identity_dir())?;
+    std::fs::write(fixture.path.join("trusted-peer.crt.der"), &peer.certificate)?;
+    app.config.fingerprint = Some(pin.clone());
+    app.config.allow = true;
+    assert_eq!(flags(&app, SessionMode::Native, &pin), (false, false));
+    assert!(serde_json::to_value(&app.config)?
+        .get("pointer_handoff")
+        .is_none());
+    let previous = app.config.clone();
+    app.config.pointer_handoff = true;
+    app.save_device_permissions(previous);
+    drop(app);
+    let mut app = App::load(fixture.path.clone());
+    assert_eq!(flags(&app, SessionMode::Native, &pin), (true, false));
+    assert_eq!(flags(&app, SessionMode::Native, "other"), (false, false));
+    assert_eq!(flags(&app, SessionMode::Probe, &pin), (false, false));
+    assert_eq!(
+        flags(&app, SessionMode::Communication, &pin),
+        (false, false)
+    );
+    app.config.shared_keyboard = true;
+    assert_eq!(flags(&app, SessionMode::Native, &pin), (true, true));
+    app.config.allow = false;
+    assert_eq!(flags(&app, SessionMode::Native, &pin), (false, false));
+    app.config.allow = true;
+    app.revoke()?;
+    assert!(!app.config.pointer_handoff && !app.config.shared_keyboard);
+    drop(app);
+    let mut app = App::load(fixture.path.clone());
+    assert!(!app.config.allow && !app.config.pointer_handoff);
+    let previous = app.config.clone();
+    app.config_store = None;
+    app.config.pointer_handoff = true;
+    app.save_device_permissions(previous.clone());
+    assert!(app.config == previous && !app.notice.is_empty());
+    Ok(())
+}
+
+#[test]
 fn resend_stop_really_writes_again_without_resetting_recovery_deadline() -> Result<()> {
     use std::io::Read;
     let fixture = Fixture::new()?;
@@ -912,8 +969,10 @@ fn replacing_a_peer_never_inherits_its_control_grant_and_second_gui_cannot_write
         app.import_path = candidate.display().to_string();
         app.confirmed_fingerprint = Some(peer.fingerprint());
         app.config.allow = true;
+        app.config.pointer_handoff = true;
         app.enroll()?;
         assert!(!app.config.allow);
+        assert!(!app.config.pointer_handoff);
     }
     let mut second = App::load(fixture.path.clone());
     assert!(second.instance_lock.is_none());

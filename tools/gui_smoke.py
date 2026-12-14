@@ -163,6 +163,13 @@ def main():
                             x, y, width, height = rect
                             run_external(["xdotool", "mousemove", "--window", window,
                                           str(round(x + width / 2)), str(round(y + height / 2)), "click", "1"], check=True)
+                        click_control("local_screen")
+                        run_external(["xdotool", "mousemove", "--window", window, "2", "54"], check=True)
+                        capture_workspace(gui, dest / "peerglide-workspace-permissions.png")
+                        time.sleep(0.4)
+                        assert not (profile / "identity").exists(), "viewing permissions must not enroll"
+                        click_control("local_screen")
+                        time.sleep(0.3)
                         click_control("workspace_details")
                         capture_workspace(gui, dest / "peerglide-workspace-details.png")
                         assert not (profile / "identity").exists(), "viewing details must not create identity"

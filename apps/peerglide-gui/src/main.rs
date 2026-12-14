@@ -170,6 +170,8 @@ struct Config {
     allow: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     shared_keyboard: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pointer_handoff: bool,
     native: bool,
     reconnect: bool,
     edge: String,
@@ -186,6 +188,7 @@ impl Default for Config {
             listen: true,
             allow: false,
             shared_keyboard: false,
+            pointer_handoff: false,
             native: false,
             reconnect: false,
             edge: "right".into(),
@@ -1075,6 +1078,7 @@ impl App {
         next.fingerprint = Some(transport::fingerprint(&bytes));
         next.allow = false;
         next.shared_keyboard = false;
+        next.pointer_handoff = false;
         next.native = false;
         next.pairing_receipt = None;
         self.stop_data_jobs();
@@ -1277,11 +1281,15 @@ impl App {
         } else if mode == SessionMode::Native {
             if self.config.allow {
                 cmd.arg("--allow-control");
-                if self.config.shared_keyboard
-                    && self.config.fingerprint.as_deref() == Some(fingerprints.1)
+                if self.config.fingerprint.as_deref() == Some(fingerprints.1)
                     && !self.pairing_pending()
                 {
-                    cmd.arg("--shared-keyboard");
+                    if self.config.shared_keyboard {
+                        cmd.arg("--shared-keyboard");
+                    }
+                    if self.config.pointer_handoff {
+                        cmd.arg("--pointer-handoff");
+                    }
                 }
             }
             cmd.arg("--native");
@@ -1422,6 +1430,7 @@ impl App {
         self.config.fingerprint = None;
         self.config.allow = false;
         self.config.shared_keyboard = false;
+        self.config.pointer_handoff = false;
         self.config.native = false;
         self.config.pairing_receipt = None;
         let result = self
