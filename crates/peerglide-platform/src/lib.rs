@@ -392,6 +392,11 @@ impl CaptureGate {
     pub fn local_pointer(&self, epoch: CaptureEpoch) -> bool {
         self.0.pointer_local.load(Ordering::Acquire) == epoch.generation
             && self.is_current(CaptureRoute::Receiving(epoch))
+            && self
+                .0
+                .receive
+                .get()
+                .is_some_and(|control| control.pointer_stopped(epoch))
     }
 
     /// Fence physical mouse movement before sampling the new remote anchor.
@@ -418,7 +423,7 @@ impl CaptureGate {
                 .0
                 .receive
                 .get()
-                .is_some_and(|control| control.snapshot(epoch) == ReceiveSnapshot::Active)
+                .is_some_and(|control| control.pointer_stopped(epoch))
         {
             return false;
         }

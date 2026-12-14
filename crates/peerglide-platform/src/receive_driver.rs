@@ -95,6 +95,7 @@ mod implementation {
         phase: AtomicU8,
         instance: AtomicU64,
         generation: AtomicU64,
+        pointer_stopped: AtomicU64,
         admission_request: AtomicU64,
         retired_through: AtomicU64,
         recovery: AtomicU64,
@@ -110,6 +111,7 @@ mod implementation {
                 phase: AtomicU8::new(IDLE),
                 instance: AtomicU64::new(0),
                 generation: AtomicU64::new(0),
+                pointer_stopped: AtomicU64::new(0),
                 admission_request: AtomicU64::new(0),
                 retired_through: AtomicU64::new(0),
                 recovery: AtomicU64::new(0),
@@ -166,6 +168,10 @@ mod implementation {
     impl ReceiveControl {
         pub fn snapshot(&self, epoch: CaptureEpoch) -> ReceiveSnapshot {
             self.shared.snapshot(epoch)
+        }
+        pub(crate) fn pointer_stopped(&self, epoch: CaptureEpoch) -> bool {
+            self.shared.pointer_stopped.load(Ordering::Acquire) == epoch.generation
+                && self.snapshot(epoch) == ReceiveSnapshot::Active
         }
         /// CaptureSession keeps a clone after the Driver is taken, so shutdown can
         /// retain a final failure even after the receiving mode/epoch is no longer
@@ -426,6 +432,13 @@ mod implementation {
             }
         }
         pub async fn resume_pointer(&mut self, epoch: CaptureEpoch) -> Result<(), ReceiveError> {
+            if !self.control.pointer_stopped(epoch) {
+                return Err(ReceiveError::Stale);
+            }
+            self.control
+                .shared
+                .pointer_stopped
+                .store(0, Ordering::Release);
             match self.command(Kind::ResumePointer { epoch }).await? {
                 Reply::Ack(ReceiveAck::Submitted) if self.is_current(epoch) => Ok(()),
                 _ => Err(ReceiveError::Stale),
@@ -458,6 +471,12 @@ mod implementation {
             })
             .await
             .unwrap_or(Err(ReceiveError::Timeout));
+            if result.is_ok() {
+                self.control
+                    .shared
+                    .pointer_stopped
+                    .store(epoch.generation, Ordering::Release);
+            }
             recovery.armed = !matches!(result, Ok(()) | Err(ReceiveError::Busy));
             result
         }
@@ -3250,6 +3269,9 @@ mod unsupported {
         stop: Arc<AtomicBool>,
     }
     impl ReceiveControl {
+        pub(crate) fn pointer_stopped(&self, _epoch: CaptureEpoch) -> bool {
+            false
+        }
         pub fn snapshot(&self, _epoch: CaptureEpoch) -> ReceiveSnapshot {
             ReceiveSnapshot::RecoveryRequired
         }
