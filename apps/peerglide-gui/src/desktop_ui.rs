@@ -403,27 +403,36 @@ impl App {
         }
     }
     pub(super) fn device_permissions(&mut self, ui: &mut egui::Ui) {
-        ui.heading("让另一台电脑控制我");
-        ui.label("只影响这台电脑接收键鼠；对方是否接受你的控制，需要它自己同意。");
+        ui.strong("本机权限");
+        ui.weak("仅允许已核验的电脑控制本机。");
         ui.add_enabled_ui(
             self.idle_writable() && self.config.fingerprint.is_some() && !self.pairing_pending(),
             |ui| {
-                if ui
-                    .checkbox(&mut self.config.allow, "允许已核验的电脑控制本机键鼠")
-                    .changed()
-                {
+                let previous = self.config.clone();
+                let receive = preference_switch(ui, &mut self.config.allow, "允许控制");
+                if receive.changed() {
+                    self.config.shared_keyboard = false;
+                }
+                let shared = ui.add_enabled_ui(self.config.allow, |ui| {
+                    preference_switch(ui, &mut self.config.shared_keyboard, "双键盘")
+                });
+                if receive.changed() || shared.inner.changed() {
                     self.native_confirmation = false;
-                    self.save();
+                    if let Err(error) = self.save_config() {
+                        self.config = previous;
+                        self.notice = error.to_string();
+                    }
                 }
             },
         );
-        ui.weak("修改用于下一次键鼠会话，不会自动开启控制。");
+        ui.weak("双键盘跟随鼠标。两端都开启后，下次连接生效。");
         if self.child.is_some()
             && self.active_mode == Some(SessionMode::Native)
             && self.config.allow
             && ui.button("撤回接收许可并停止协同").clicked()
         {
             self.config.allow = false;
+            self.config.shared_keyboard = false;
             self.stop();
             let result = self.save_config();
             self.feedback(result, "接收许可已撤回，正在结束原有会话。");
@@ -433,6 +442,7 @@ impl App {
         ui.strong("更多协作方式");
         ui.label("文件和剪贴板共享需要两端各自确认。");
         if ui.button("打开文件与剪贴板").clicked() {
+            self.device_tab = DeviceTab::Device;
             self.navigate_to(Page::Transfers);
         }
     }
@@ -1032,12 +1042,13 @@ impl App {
                         ui.checkbox(&mut self.wizard_allow, "允许另一台把键鼠输入发送到本机");
                         ui.weak("不能替另一台授权本机控制它。剪贴板/文件尚未提供，默认不开放。");
                         if ui.button("保存本机许可并继续").clicked() {
-                            let old = self.config.allow;
+                            let old = self.config.clone();
                             self.config.allow = self.wizard_allow;
+                            self.config.shared_keyboard &= self.wizard_allow;
                             let result = self.save_config();
                             let success = result.is_ok();
                             if !success {
-                                self.config.allow = old;
+                                self.config = old;
                             }
                             self.feedback(result, "已保存本机接收偏好，尚未启用键鼠。");
                             if success {
@@ -1170,6 +1181,9 @@ impl App {
                         self.child.is_some(),
                     )
                 };
+                if !routed && self.config.allow && self.config.shared_keyboard {
+                    ui.label("双键盘已选。双方开启后，控制另一台时两把键盘都向该屏幕输入。");
+                }
                 for point in points {
                     safety_point(ui, point);
                 }
@@ -1402,13 +1416,16 @@ impl App {
         if self.dialog.is_some() || self.wizard.is_some() || self.pairing_panel.open {
             return;
         }
-        if (self.context_menu.is_some() || self.connection_details_open)
+        if (self.context_menu.is_some()
+            || self.connection_details_open
+            || self.device_tab == DeviceTab::Permissions)
             && ctx.input_mut(|input| {
                 input.modifiers == egui::Modifiers::NONE
                     && input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
             })
         {
             if self.context_menu.take().is_none() {
+                self.device_tab = DeviceTab::Device;
                 self.connection_details_open = false;
             }
             return;
@@ -1754,7 +1771,10 @@ const SETTINGS_SECTIONS: [(SettingsSection, Icon, &str); 3] = [
 ];
 /// Selectable miniature windows use the same foreground and surface tokens as the app.
 fn motion_switch(ui: &mut egui::Ui, enabled: &mut bool) -> egui::Response {
-    let label = "减少界面动效";
+    preference_switch(ui, enabled, "减少界面动效")
+}
+
+fn preference_switch(ui: &mut egui::Ui, enabled: &mut bool, label: &str) -> egui::Response {
     let (row, mut response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), egui::Sense::click());
     if response.clicked() {
