@@ -238,7 +238,7 @@ pub(super) fn canvas_wash(painter: &egui::Painter, rect: egui::Rect, dark: bool)
     let dots = if dark {
         Color32::from_rgb(82, 91, 136)
     } else {
-        Color32::from_rgb(180, 184, 231)
+        Color32::from_rgb(220, 221, 235)
     };
     let step = 20.0_f32.max((rect.area() / 1600.0).sqrt());
     let mut mesh = egui::Mesh::default();

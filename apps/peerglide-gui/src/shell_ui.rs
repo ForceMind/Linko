@@ -46,8 +46,10 @@ impl App {
                 if toggle.clicked() {
                     self.sidebar_open = !expanded;
                 }
-                desktop_style::brand_mark(ui);
-                ui.label(desktop_style::semibold("屏跃", 17.0));
+                if expanded || !self.on_home() {
+                    desktop_style::brand_mark(ui);
+                    ui.label(desktop_style::semibold("屏跃", 17.0));
+                }
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 40.0),
                     egui::Layout::right_to_left(egui::Align::Center),
@@ -76,7 +78,11 @@ impl App {
         let width = galley.size().x + LABEL_PADDING;
         let half = width / 2.0;
         let lowest = free.left() + half;
-        let center_x = (window_width / 2.0).clamp(lowest, (free.right() - half).max(lowest));
+        let center_x = if self.on_home() && !self.sidebar_open {
+            lowest
+        } else {
+            (window_width / 2.0).clamp(lowest, (free.right() - half).max(lowest))
+        };
         let rect = egui::Rect::from_center_size(
             egui::pos2(center_x, free.center().y),
             Vec2::new(width, CAPSULE_HEIGHT),
@@ -133,7 +139,11 @@ impl App {
         let registered = self.config.fingerprint.is_some();
         let local = desktop_ui::local_device_name();
         let local_selected = self.on_home() && (!self.workspace_peer_selected || !registered);
-        let row = device_row(ui, local, "本机", Tone::Accent, local_selected, alpha);
+        let row = if expanded {
+            device_row(ui, local, "本机", Tone::Accent, local_selected, alpha)
+        } else {
+            icon_control(ui, Icon::Device, "工作区", false, self.on_home(), false)
+        };
         self.record_layout_control("nav_layout", &row, ui.clip_rect());
         if row.clicked() {
             self.workspace_peer_selected = false;
@@ -150,7 +160,7 @@ impl App {
         if expanded {
             self.sidebar_local_capabilities(ui, alpha);
         }
-        if registered {
+        if expanded && registered {
             let (status, tone) = if self.pairing_pending() {
                 ("核验尚未完成", Tone::Warning)
             } else if self.connected && self.child.is_some() {
@@ -173,9 +183,7 @@ impl App {
                     .unwrap_or_else(|| peer_row.rect.center());
                 self.open_context_menu(ContextMenuTarget::Peer, at);
             }
-            if expanded {
-                self.sidebar_peer_capabilities(ui, alpha);
-            }
+            self.sidebar_peer_capabilities(ui, alpha);
         }
         ui.add_space(tokens::SPACE_SM);
         let add_label = if registered {

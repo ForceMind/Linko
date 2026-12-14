@@ -1488,8 +1488,15 @@ impl App {
             None => (),
         }
     }
-    /// Laid out right to left: emergency recovery stays in the top-right corner.
+    /// The compact canvas keeps recovery in the bottom bar, outside scrollable content.
     pub(super) fn safety_controls(&mut self, ui: &mut egui::Ui) {
+        if !self.compact_workspace() {
+            self.emergency_button(ui);
+        }
+        self.session_stop_button(ui);
+    }
+
+    fn emergency_button(&mut self, ui: &mut egui::Ui) {
         if shell_ui::icon_button(ui, Icon::Recover, "紧急恢复本机", true)
             .on_hover_text("Ctrl+Alt+Esc；立即请求停止，不等待二次确认")
             .clicked()
@@ -1497,11 +1504,19 @@ impl App {
             self.stop();
             self.gesture_lab.cancel();
         }
-        let stop = ui.add_enabled(self.child.is_some(), |ui: &mut egui::Ui| {
-            shell_ui::icon_button(ui, Icon::Stop, "停止协同", true)
-        });
-        if stop.clicked() {
-            self.stop();
+    }
+
+    fn session_stop_button(&mut self, ui: &mut egui::Ui) {
+        if self.child.is_some()
+            || self.sidebar_open
+            || !matches!(self.page, Page::Displays | Page::Devices)
+        {
+            let stop = ui.add_enabled(self.child.is_some(), |ui: &mut egui::Ui| {
+                shell_ui::icon_button(ui, Icon::Stop, "停止协同", true)
+            });
+            if stop.clicked() {
+                self.stop();
+            }
         }
         // The capsule carries the recovery state; this entry opens the full guidance.
         if (self.stopping.is_some() || self.recovery_blocked)
@@ -1551,8 +1566,17 @@ impl App {
             )
             .show(root, |ui| self.title_bar(ui, window_width));
         egui::Panel::bottom("status").show(root, |ui| {
+            if self.compact_workspace() {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 38.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| self.emergency_button(ui),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
-                ui.small("Linko / 屏跃");
+                if !self.compact_workspace() {
+                    ui.small("Linko / 屏跃");
+                }
                 if !self.notice.is_empty() {
                     ui.separator();
                     let mut summary: String = self.notice.chars().take(64).collect();
@@ -1573,13 +1597,10 @@ impl App {
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(42, 44, 73))
+                    .fill(tokens::canvas_color(self.config.dark))
                     .inner_margin(egui::Margin::symmetric(shell_ui::SIDEBAR_MARGIN, 8)),
             )
             .show(root, |ui| {
-                let rail = &mut ui.style_mut().visuals;
-                *rail = egui::Visuals::dark();
-                rail.override_text_color = Some(egui::Color32::from_rgb(231, 232, 247));
                 ui.add_enabled_ui(!self.pairing_panel.open, |ui| self.sidebar(ui, sidebar_mix));
             });
         if self.page != Page::GestureLab && self.page != Page::GestureRules
@@ -2844,6 +2865,7 @@ mod subpage_tests {
     fn former_layout_routes_still_open_the_home_canvas() -> Result<()> {
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
+        app.sidebar_open = true;
         // Rendering metadata only; this value never authenticates a peer.
         app.config.fingerprint = Some("layout-presentation-only".into());
         let original = app.config.clone();

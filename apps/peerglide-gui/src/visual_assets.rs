@@ -105,6 +105,19 @@ fn asset(kind: DeviceKind) -> Option<(&'static str, &'static [u8])> {
 
 pub(super) fn device_art(ctx: &egui::Context, kind: DeviceKind) -> Option<DeviceArt> {
     let (name, bytes) = asset(kind)?;
+    cached_art(ctx, name, bytes)
+}
+
+/// The illustration denotes the remote screen, never a hardware identification.
+pub(super) fn peer_screen(ctx: &egui::Context) -> Option<DeviceArt> {
+    cached_art(
+        ctx,
+        "linko-peer-screen",
+        include_bytes!("../assets/devices/peer-screen.png"),
+    )
+}
+
+fn cached_art(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> Option<DeviceArt> {
     let key = egui::Id::unique(name);
     if let Some(cached) = ctx.data(|memory| memory.get_temp::<Option<DeviceArt>>(key)) {
         return cached;
@@ -126,6 +139,8 @@ mod tests {
 
     #[test]
     fn fixed_device_assets_decode_to_bounded_transparent_images() {
+        let peer = decode(include_bytes!("../assets/devices/peer-screen.png")).unwrap();
+        assert!(peer.aspect > 1.0 && peer.aspect < 2.5);
         for kind in [DeviceKind::Laptop, DeviceKind::Desktop] {
             let (_, bytes) = asset(kind).unwrap();
             let source = decode(bytes).expect("bundled device image must decode");
