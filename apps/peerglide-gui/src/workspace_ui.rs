@@ -46,13 +46,25 @@ impl App {
     /// Home view: the screen canvas with a compact action bar. The device list lives
     /// in the sidebar, so the former device and layout pages share this one view; the
     /// layout tab that pairing and setup still select opens this same canvas.
+    pub(super) fn compact_workspace(&self) -> bool {
+        matches!(self.page, Page::Displays | Page::Devices)
+            && !self.sidebar_open
+            && !self.pairing_panel.open
+            && self.device_tab != DeviceTab::Layout
+    }
+
     pub(super) fn device_workspace(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| self.workspace_zoom_controls(ui));
+        let compact = self.compact_workspace();
+        if !compact {
+            ui.horizontal_wrapped(|ui| self.workspace_zoom_controls(ui));
+        }
         self.workspace_canvas(ui);
-        ui.horizontal_wrapped(|ui| {
-            self.workspace_direction_controls(ui);
-            ui.small(self.workspace_direction_note());
-        });
+        if !compact {
+            ui.horizontal_wrapped(|ui| {
+                self.workspace_direction_controls(ui);
+                ui.small(self.workspace_direction_note());
+            });
+        }
         self.layout_hint_row(ui);
         self.workspace_device_detail(ui);
     }
@@ -187,6 +199,8 @@ impl App {
         // The remaining viewport already accounts for any recovery banner above the canvas.
         let footer_height = if self.workspace_attention().is_some() {
             176.0
+        } else if self.compact_workspace() {
+            88.0
         } else {
             124.0
         };
@@ -281,7 +295,7 @@ impl App {
         }
         if registered {
             let stroke = if snapped.is_some() {
-                let ink = desktop_style::status_colors(self.config.dark, Tone::Good).1;
+                let ink = tokens::accent_color(self.config.dark);
                 egui::Stroke::new(2.5, ink)
             } else {
                 ui.visuals().widgets.noninteractive.bg_stroke
@@ -314,8 +328,8 @@ impl App {
             shown: shown_local,
             name: desktop_ui::local_device_name(),
             status,
-            hint: None,
-            kind: visual_assets::local_device_kind(),
+            hint: Some(SKETCH_HINT),
+            kind: Some(visual_assets::local_device_kind()),
             selected: !self.workspace_peer_selected || !registered,
             badge,
             badge_scale: motion::badge_scale(state.local_badge.tick(&ctx)),
@@ -367,7 +381,7 @@ impl App {
                 name: &self.config.peer_name,
                 status,
                 hint,
-                kind: visual_assets::DeviceKind::Unknown,
+                kind: None,
                 selected: self.workspace_peer_selected,
                 badge,
                 badge_scale: motion::badge_scale(state.peer_badge.tick(&ctx)),
@@ -410,14 +424,26 @@ impl App {
                 stroke,
             );
             ui.add_enabled_ui(self.idle_writable(), |ui| {
-                let response = ui.put(add, egui::Button::new("＋\n添加另一台电脑").frame(false));
+                let primary = self.workspace_view().action == desktop_state::Action::AddDevice;
+                let label = if primary {
+                    "添加另一台电脑"
+                } else {
+                    "＋"
+                };
+                let response = ui.put(add, egui::Button::new(label).frame(false));
                 self.record_layout_control("add_device", &response, ui.clip_rect());
+                if primary {
+                    self.record_layout_control("primary_action", &response, ui.clip_rect());
+                }
                 if response.clicked() {
                     self.open_setup();
                 }
             });
         }
         ctx.data_mut(|data| data.insert_temp(motion_id, state));
+        if self.compact_workspace() && !locked {
+            return;
+        }
         let corner = Vec2::splat(CHIP_INSET);
         let sketch = canvas.left_top() + corner;
         canvas_chip(
@@ -437,10 +463,19 @@ impl App {
 
     /// Keep the main action and details entry in view without reserving columns below the canvas.
     fn workspace_device_detail(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.separator();
+        let compact = self.compact_workspace();
+        let view = self.workspace_view();
+        if !compact {
+            ui.add_space(4.0);
+            ui.separator();
+        }
         ui.horizontal_wrapped(|ui| {
-            self.context_primary(ui);
+            if view.action != desktop_state::Action::AddDevice {
+                self.context_primary(ui);
+            }
+            if self.inline_connection_status() {
+                ui.small(view.title).on_hover_text(view.detail);
+            }
             let open = self.connection_details_open;
             let label = if open {
                 "收起连接详情"
@@ -452,14 +487,14 @@ impl App {
                 context_control_id("details"),
                 Icon::Info,
                 label,
-                Some("设备详情"),
+                (!self.compact_workspace()).then_some("设备详情"),
                 open,
             );
             self.record_layout_control("workspace_details", &response, ui.clip_rect());
             if response.clicked() {
                 self.connection_details_open = !open;
             }
-            if ui.button("文件与剪贴板").clicked() {
+            if !self.compact_workspace() && ui.button("文件与剪贴板").clicked() {
                 self.connection_details_open = false;
                 self.navigate_to(Page::Transfers);
             }
@@ -597,9 +632,22 @@ impl App {
         }
     }
 
+    fn inline_connection_status(&self) -> bool {
+        self.compact_workspace()
+            && self.connected
+            && self.child.is_some()
+            && matches!(self.workspace_view().tone, Tone::Good)
+            && !self.last_failure
+            && !self.peer_wait_expired
+            && !self.pairing_pending()
+    }
+
     /// Reserve room beside the canvas for states whose explanation needs to stay visible.
     fn workspace_attention(&self) -> Option<desktop_state::View> {
         let view = self.workspace_view();
+        if self.inline_connection_status() {
+            return None;
+        }
         let needs_attention = matches!(view.tone, Tone::Warning | Tone::Danger)
             || view.action == desktop_state::Action::None
             || self.last_failure
@@ -1186,7 +1234,7 @@ struct ScreenView<'a> {
     name: &'a str,
     status: &'a str,
     hint: Option<&'a str>,
-    kind: visual_assets::DeviceKind,
+    kind: Option<visual_assets::DeviceKind>,
     selected: bool,
     badge: Badge,
     badge_scale: f32,
@@ -1200,7 +1248,8 @@ fn canvas_screen(ui: &egui::Ui, painter: &egui::Painter, view: ScreenView<'_>) -
     let label = format!("{} · {}", view.name, view.status);
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &label));
-    let ring = motion::select_mix(ui.ctx(), view.id.with("select"), view.selected);
+    let selected = view.selected && (response.hovered() || response.has_focus());
+    let ring = motion::select_mix(ui.ctx(), view.id.with("select"), selected);
     let focused = response.has_focus();
     let frame = draw_workspace_device(ui, painter, view.shown, view.name, view.kind, ring, focused);
     let badge = (view.badge, view.badge_scale, view.spinner_head);
@@ -1434,17 +1483,24 @@ fn draw_workspace_device(
     painter: &egui::Painter,
     node: egui::Rect,
     name: &str,
-    kind: visual_assets::DeviceKind,
+    kind: Option<visual_assets::DeviceKind>,
     ring: f32,
     focused: bool,
 ) -> egui::Rect {
-    let label_height = node.height() * 0.26;
+    let label_height = node.height() * 0.20;
     let image_area =
         egui::Rect::from_min_max(node.min, egui::pos2(node.max.x, node.max.y - label_height));
-    let artwork = visual_assets::device_art(ui.ctx(), kind);
+    let artwork = match kind {
+        None => visual_assets::peer_screen(ui.ctx()),
+        Some(visual_assets::DeviceKind::Unknown) => {
+            visual_assets::device_art(ui.ctx(), visual_assets::DeviceKind::Laptop)
+        }
+        Some(kind) => visual_assets::device_art(ui.ctx(), kind),
+    };
+    let kind = kind.unwrap_or(visual_assets::DeviceKind::Desktop);
     let aspect = artwork.as_ref().map_or(4.0 / 3.0, |asset| asset.aspect);
     let illustration_scale = match kind {
-        visual_assets::DeviceKind::Laptop => 0.70,
+        visual_assets::DeviceKind::Laptop => 0.94,
         visual_assets::DeviceKind::Desktop => 1.0,
         visual_assets::DeviceKind::Unknown => 0.94,
     };
@@ -1532,18 +1588,23 @@ fn workspace_rects(
     let height_budget = if vertical { STACKED_LAYOUT_H } else { 240.0 };
     let scale = (canvas.width() / if vertical { 270.0 } else { SIDE_BY_SIDE_W })
         .min(canvas.height() / height_budget)
-        .clamp(0.0, 1.35);
+        .clamp(0.0, 1.85);
     let zoom = if zoom.is_finite() {
         zoom.clamp(0.6, 1.0)
     } else {
         1.0
     };
     let scale = scale * zoom;
-    let size = Vec2::new(220.0, 220.0) * scale;
+    let width = if !vertical && canvas.width() >= 740.0 {
+        252.0
+    } else {
+        220.0
+    };
+    let size = Vec2::new(width, 220.0) * scale;
     let delta = if vertical {
         Vec2::new(0.0, (size.y + 20.0 * scale) / 2.0)
     } else {
-        Vec2::new((size.x + 34.0 * scale) / 2.0, 0.0)
+        Vec2::new((size.x + 4.0 * scale) / 2.0, 0.0)
     };
     let delta = if paired && matches!(edge, "left" | "top") {
         -delta
@@ -1650,6 +1711,7 @@ mod tests {
         }
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
+        app.sidebar_open = true;
         let ctx = crate::tests::ui_context();
         app.theme(&ctx);
         for paired in [false, true] {
@@ -1923,6 +1985,7 @@ mod tests {
     fn arrow_buttons_set_direction_by_pointer_and_keyboard() -> Result<()> {
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
+        app.sidebar_open = true;
         app.config.fingerprint = Some("layout-presentation-only".into());
         app.save_config()?;
         let ctx = crate::tests::ui_context();
@@ -1967,6 +2030,7 @@ mod tests {
     fn locked_layout_dims_screens_shows_lock_and_disables_arrows() -> Result<()> {
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
+        app.sidebar_open = true;
         app.config.fingerprint = Some("layout-presentation-only".into());
         app.save_config()?;
         let path = app.dir.join("settings.json");
@@ -2377,6 +2441,7 @@ mod tests {
     fn direction_click_rolls_back_memory_when_the_real_store_digest_conflicts() -> Result<()> {
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
+        app.sidebar_open = true;
         app.config.fingerprint = Some("layout-presentation-only".into());
         app.save_config()?;
         let path = app.dir.join("settings.json");
@@ -2420,7 +2485,8 @@ mod tests {
         assert!(!path.exists() && app.layout_geometry.is_empty());
         app.layout_report = Some(path.clone());
         frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
-        let bytes = std::fs::read(&path)?;
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("visible controls: {:?}", app.layout_geometry.keys()))?;
         let report: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(report["version"], 2);
         assert_eq!(report["scope"], "isolated_gui_widget_geometry");
@@ -2531,6 +2597,7 @@ mod tests {
     fn view_zoom_changes_geometry_without_touching_direction_or_grants() -> Result<()> {
         let fixture = crate::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
+        app.sidebar_open = true;
         let original = app.config.clone();
         let ctx = crate::tests::ui_context();
         app.theme(&ctx);
@@ -2561,7 +2628,7 @@ mod tests {
         let at = output
             .shapes
             .iter()
-            .find_map(|s| text_center(&s.shape, "＋\n添加另一台电脑"))
+            .find_map(|s| text_center(&s.shape, "添加另一台电脑"))
             .context("canvas add button absent")?;
         output.drop_without_applying_deltas();
         click(&mut app, &ctx, at);
@@ -2714,6 +2781,14 @@ mod tests {
                     |root| app.desktop(root),
                 );
                 assert!(!output.shapes.is_empty());
+                assert!(painted(&output, "紧急恢复本机"));
+                assert!(!painted(&output, "100%"));
+                assert!(!painted(&output, "左侧"));
+                assert!(!painted(&output, "文件与剪贴板"));
+                if paired {
+                    assert!(painted(&output, &app.config.peer_name));
+                    assert!(painted(&output, desktop_ui::local_device_name()));
+                }
                 output.drop_without_applying_deltas();
                 assert!(app.child.is_none() && !app.config.native && !app.config.allow);
                 assert!(

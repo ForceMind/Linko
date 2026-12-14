@@ -438,15 +438,11 @@ impl Panel {
             Phase::Verified | Phase::WaitingPeer => "pairing-confirm",
             _ => "pairing-body",
         };
-        let width = ui.available_width().min(660.0);
+        let width = (ui.available_width() - 36.0).clamp(1.0, 560.0);
         let room = ui.available_height();
         let top_gap = ((room - height - 108.0) * 0.45).clamp(8.0, 72.0);
-        let body_height = (height + 12.0).min(room - top_gap - 128.0).max(1.0);
-        let footer_width = if phase == Phase::Verified {
-            320.0
-        } else {
-            220.0
-        };
+        let body_height = (height + 12.0).min(room - top_gap - 168.0).max(1.0);
+        let footer_width = 220.0;
         ui.vertical_centered(|ui| {
             ui.add_space(top_gap);
             let title = match phase {
@@ -457,7 +453,25 @@ impl Panel {
                 _ if entering_code => "输入八位码",
                 _ => "配对",
             };
-            ui.label(egui::RichText::new(title).size(34.0).strong());
+            let origin = ui.cursor().min.y;
+            let bounds = egui::Rect::from_center_size(
+                egui::pos2(
+                    ui.max_rect().center().x,
+                    origin + (body_height + 138.0) / 2.0,
+                ),
+                egui::vec2(width + 32.0, body_height + 152.0),
+            );
+            let dark = ui.visuals().dark_mode;
+            ui.painter()
+                .rect_filled(bounds, 16.0, tokens::surface_color(dark));
+            ui.painter().rect_stroke(
+                bounds,
+                16.0,
+                egui::Stroke::new(1.0, tokens::line_color(dark)),
+                egui::StrokeKind::Inside,
+            );
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(title).size(26.0).strong());
             ui.add_space(12.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(width, body_height + 64.0),
@@ -498,7 +512,7 @@ impl Panel {
         let art_height = match phase {
             Phase::Verified | Phase::WaitingPeer => 124.0,
             _ if self.join_entry && !needs_identity => 76.0,
-            _ => 194.0,
+            _ => 136.0,
         };
         super::visual_assets::handoff_art_with_height(ui, symbol, art_height);
         if !self.supervisor.needs_poll() && self.supervisor.phase() != Phase::Completed {
@@ -691,10 +705,12 @@ impl Panel {
             app.device_tab = super::DeviceTab::Layout;
             self.open = false;
         }
-        if self.supervisor.needs_poll() && ui.button("停止核验").clicked() {
-            self.cancel();
-        }
-        if ui.button("关闭").on_hover_text("Esc 关闭").clicked() {
+        let dismiss = match self.supervisor.phase() {
+            Phase::Verified => "拒绝",
+            _ if self.supervisor.needs_poll() => "取消",
+            _ => "关闭",
+        };
+        if ui.button(dismiss).on_hover_text("Esc 关闭").clicked() {
             self.close();
         }
     }
