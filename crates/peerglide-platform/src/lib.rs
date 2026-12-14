@@ -1523,7 +1523,10 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
         &self,
     ) -> std::result::Result<u64, peerglide_actions::execution::NativeFailure> {
         use peerglide_actions::execution::NativeFailure;
-        let epoch = self.gate.receiving_epoch().ok_or(NativeFailure::TargetLost)?;
+        let epoch = self
+            .gate
+            .receiving_epoch()
+            .ok_or(NativeFailure::TargetLost)?;
         let tap = self
             .gate
             .0
@@ -1538,7 +1541,10 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
         cutoff: u64,
     ) -> std::result::Result<bool, peerglide_actions::execution::NativeFailure> {
         use peerglide_actions::execution::NativeFailure;
-        let epoch = self.gate.receiving_epoch().ok_or(NativeFailure::TargetLost)?;
+        let epoch = self
+            .gate
+            .receiving_epoch()
+            .ok_or(NativeFailure::TargetLost)?;
         let tap = self
             .gate
             .0

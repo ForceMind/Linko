@@ -851,7 +851,9 @@ fn receive_global_pointer(
             };
             let gate = &state.gate;
             match (gate.0.pointer_receipt.get(), gate.receiving_epoch()) {
-                (Some(tap), Some(epoch)) => tap.publish(epoch).ok_or(NativeFailure::BeforeSubmission),
+                (Some(tap), Some(epoch)) => {
+                    tap.publish(epoch).ok_or(NativeFailure::BeforeSubmission)
+                }
                 _ => Ok(TAG),
             }
         })?;
