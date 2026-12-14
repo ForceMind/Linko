@@ -348,13 +348,21 @@ impl App {
             };
         }
         if self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open {
+            // Keep both wallpapers in view when the card is wider than a screen.
+            // The device hit areas and saved placement stay in canvas coordinates.
+            let card_width = 286.0;
+            let origin = if registered && local.center().x != peer.center().x {
+                egui::pos2(area.center().x - card_width / 2.0 - 14.0, local.top())
+            } else {
+                local.right_top() + egui::vec2(8.0, 0.0)
+            };
             let popup = egui::Area::new(context_control_id("local-permissions"))
                 .order(egui::Order::Middle)
-                .fixed_pos(local.right_top() + egui::vec2(8.0, 0.0))
+                .fixed_pos(origin)
                 .constrain_to(ui.clip_rect())
                 .show(ui.ctx(), |ui| {
                     card(ui).inner_margin(14.0).show(ui, |ui| {
-                        ui.set_width(286.0);
+                        ui.set_width(card_width);
                         self.device_permissions(ui);
                     });
                 });
