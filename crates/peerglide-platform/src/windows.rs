@@ -1130,7 +1130,10 @@ mod tests {
                     DispatchMessageW(&msg);
                 }
                 let hidden = cursor_info();
-                ensure!(hidden.flags == 0 && hidden.hCursor.is_null(), "cursor visible");
+                ensure!(
+                    hidden.flags == 0 && hidden.hCursor.is_null(),
+                    "cursor visible"
+                );
                 ensure!(WindowFromPoint(hidden.ptScreenPos) == panel);
                 ensure!(GetForegroundWindow() == target, "cursor panel stole focus");
                 std::thread::sleep(Duration::from_millis(10));
@@ -1155,7 +1158,6 @@ mod tests {
         }
         println!("Windows source cursor: hidden, focus preserved, normal and early exit restored");
     }
-
 
     fn wheel_target() -> WheelTarget {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
