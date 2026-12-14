@@ -1123,7 +1123,10 @@ mod tests {
             };
             ShowWindow(panel, SW_SHOWNOACTIVATE);
             ensure!(WindowFromPoint(point) == panel && GetForegroundWindow() == target);
-            ensure!(SetCursor(null_mut()) == before.hCursor);
+            // SetCursor returns the thread's previous cursor. The desktop
+            // cursor captured before showing the panel is the recovery target.
+            let thread_cursor = GetCursor();
+            ensure!(SetCursor(null_mut()) == thread_cursor);
             for _ in 0..6 {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, panel, 0, 0, PM_REMOVE) != 0 {
@@ -1132,7 +1135,9 @@ mod tests {
                 let hidden = cursor_info();
                 ensure!(
                     hidden.flags == 0 && hidden.hCursor.is_null(),
-                    "cursor visible"
+                    "cursor visible, flags={}, has_handle={}",
+                    hidden.flags,
+                    !hidden.hCursor.is_null()
                 );
                 ensure!(WindowFromPoint(hidden.ptScreenPos) == panel);
                 ensure!(GetForegroundWindow() == target, "cursor panel stole focus");
@@ -1147,6 +1152,15 @@ mod tests {
     }
 
     fn hosted_source_cursor(target: HWND) {
+        // Give the existing foreground fixture a defined client cursor after
+        // positioning it. The desktop may still show the previous app's cursor.
+        unsafe {
+            assert_eq!(GetForegroundWindow(), target);
+            assert_eq!(WindowFromPoint(cursor_info().ptScreenPos), target);
+            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+            assert!(!arrow.is_null());
+            SetCursor(arrow);
+        }
         let initial = cursor_info();
         for early_exit in [false, true] {
             exercise_source_cursor(target, early_exit).unwrap();
