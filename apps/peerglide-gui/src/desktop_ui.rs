@@ -455,7 +455,9 @@ impl App {
             && self.active_mode == Some(SessionMode::Native)
             && self.config.allow
             && ui
-                .button(egui::RichText::new("撤回许可并停止协同").color(ui.visuals().error_fg_color))
+                .button(
+                    egui::RichText::new("撤回许可并停止协同").color(ui.visuals().error_fg_color),
+                )
                 .clicked()
         {
             self.config.allow = false;

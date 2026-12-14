@@ -117,7 +117,10 @@ fn pointer_handoff_is_persisted_separately_and_only_for_the_selected_peer() -> R
     assert_eq!(flags(&app, SessionMode::Native, &pin), (true, false));
     assert_eq!(flags(&app, SessionMode::Native, "other"), (false, false));
     assert_eq!(flags(&app, SessionMode::Probe, &pin), (false, false));
-    assert_eq!(flags(&app, SessionMode::Communication, &pin), (false, false));
+    assert_eq!(
+        flags(&app, SessionMode::Communication, &pin),
+        (false, false)
+    );
     app.config.shared_keyboard = true;
     assert_eq!(flags(&app, SessionMode::Native, &pin), (true, true));
     app.config.allow = false;
