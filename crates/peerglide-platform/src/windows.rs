@@ -1242,7 +1242,12 @@ mod tests {
         let mut session = crate::capture(tx, input_capabilities())?;
         if mode == "normal" {
             windows_cursor_host::REJECT_NEXT.store(true, Ordering::Release);
-            ensure!(source_grant(&session).is_err());
+            let Some(CaptureRoute::Local(local)) = session.gate.route() else {
+                anyhow::bail!("expected initial local capture");
+            };
+            let token = session.gate.prepare_commit(local).context("arm rejection")?;
+            let result = session.begin_routed_from(token, now_ms() + 900, 0.5, 0.5)?;
+            ensure!(result == CaptureCommit::Cancelled);
             ensure!(!windows_cursor_host::REJECT_NEXT.load(Ordering::Acquire));
             ensure!(matches!(session.gate.route(), Some(CaptureRoute::Local(_))));
             ensure!(cursor_info().flags == CURSOR_SHOWING);

@@ -1109,13 +1109,7 @@ impl CaptureSession {
             // motion stream. Its displacement can affect the next event.
             // macOS instead disconnects the cursor; event deltas stay valid.
             #[cfg(windows)]
-            {
-                pointer(0.5, 0.5)?;
-                anyhow::ensure!(
-                    windows_cursor_host::acquire(&self.gate, epoch),
-                    "Windows source cursor not confirmed"
-                );
-            }
+            pointer(0.5, 0.5)?;
             #[cfg(target_os = "macos")]
             if macos_cursor_host::installed() {
                 macos_cursor_host::committed(&self.gate, token, epoch);
@@ -1133,6 +1127,13 @@ impl CaptureSession {
             self.gate.disable();
         }
         effect?;
+        #[cfg(windows)]
+        if !windows_cursor_host::acquire(&self.gate, epoch) {
+            // Reject this grant without ending a healthy authenticated session.
+            // Unconfirmed recovery remains a hard error.
+            self.restore_checked()?;
+            return Ok(CaptureCommit::Cancelled);
+        }
         if now_ms() >= deadline
             || !self.gate.source_commit_current(epoch)
             || self.receive_control.as_ref().is_some_and(|control| {
