@@ -322,10 +322,16 @@ bool initializeAppKit() {
     }
     const pid_t front = frontApplication();
     NSApplication *application = NSApplication.sharedApplication;
-    if (![application setActivationPolicy:NSApplicationActivationPolicyAccessory]) {
+    // Accessory applications can still activate during launch. Complete
+    // startup without windows before allowing the nonactivating source panel.
+    if (![application setActivationPolicy:NSApplicationActivationPolicyProhibited]) {
         return false;
     }
     [application finishLaunching];
+    if (frontApplication() != front ||
+        ![application setActivationPolicy:NSApplicationActivationPolicyAccessory]) {
+        return false;
+    }
     appStarted = frontApplication() == front;
     return appStarted;
 }
