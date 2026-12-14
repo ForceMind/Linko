@@ -213,6 +213,17 @@ public:
         // owed so the destructor can retry rather than acknowledge recovery.
         associationOwed_ = association != kCGErrorSuccess;
         hideOwed_ = show != kCGErrorSuccess;
+        // Keep this connection's background cursor ownership until WindowServer
+        // has had a chance to present the matching show. Never issue a second
+        // show for a successful request, even if presentation is asynchronous.
+        const double restoreDeadline = monotonicTime() + 0.25;
+        if (showRequested && !hideOwed_ && !afterShow) {
+            const double presentUntil = monotonicTime() + 0.04;
+            while (!readVisibility_() && monotonicTime() < presentUntil) {
+                runAppKitTurn(0.005);
+            }
+        }
+        const bool beforeReset = readVisibility_() != 0;
         const CGError property = propertyOwed_ && !hideOwed_
             ? updateConnection(kCFBooleanFalse)
             : kCGErrorSuccess;
@@ -226,13 +237,13 @@ public:
         panel_ = nil;
         const bool afterPanel = readVisibility_() != 0;
         VisibilityObservation visible;
-        const bool restored = waitForVisibility(true, monotonicTime() + 0.25, false, &visible);
+        const bool restored = waitForVisibility(true, restoreDeadline, false, &visible);
         std::fprintf(stderr,
                     "mac_cursor_restore generation=%llu before=%d show_requested=%d after_show=%d "
-                    "after_property=%d after_panel=%d samples=%u visible_samples=%u "
+                    "before_reset=%d after_property=%d after_panel=%d samples=%u visible_samples=%u "
                     "transitions=%u last_visible=%d\n",
                     static_cast<unsigned long long>(generation), beforeRestore, showRequested,
-                    afterShow, afterProperty, afterPanel, visible.samples, visible.visibleSamples,
+                    afterShow, beforeReset, afterProperty, afterPanel, visible.samples, visible.visibleSamples,
                     visible.transitions, visible.last);
         const bool front = focusPreserved();
         if (!associationOwed_ && !hideOwed_ && !propertyOwed_ && restored && panelRetired) {
