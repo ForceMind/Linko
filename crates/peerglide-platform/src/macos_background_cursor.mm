@@ -140,6 +140,7 @@ public:
         const FocusObservation panelFocus = observeFocus();
         if (!panelHit || !panelFocus.preserved() || monotonicTime() >= deadline) {
             std::fprintf(stderr, "panel_hit=%d same_front_app=%d\n", panelHit, panelFocus.preserved());
+            std::fprintf(stderr, "mac_cursor_panel deadline=%d\n", monotonicTime() >= deadline);
             panelFocus.report("before_hide");
             return false;
         }
@@ -335,6 +336,20 @@ bool initializeAppKit() {
     return appStarted;
 }
 } // namespace
+
+extern "C" void linko_mac_cursor_prepare_appkit() {
+    @autoreleasepool {
+        if (![NSThread isMainThread]) {
+            return;
+        }
+        // Resolve AppKit and enumerate screens before the first grant. No
+        // panel, background property or cursor state is acquired here.
+        const double start = monotonicTime();
+        const bool ready = initializeAppKit() && NSScreen.screens.count != 0;
+        std::fprintf(stderr, "mac_cursor_startup ready=%d elapsed_ms=%.1f\n",
+                     ready, (monotonicTime() - start) * 1000);
+    }
+}
 
 extern "C" bool linko_mac_cursor_begin(uint64_t generation, uint32_t budgetMs) {
     @autoreleasepool {
