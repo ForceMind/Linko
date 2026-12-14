@@ -75,6 +75,24 @@ struct VisibilityObservation {
     }
 };
 
+// Main thread only. A prepared panel is never ordered in before a grant.
+ProbePanel *preparedPanel = nil;
+
+ProbePanel *newCursorPanel(NSRect frame) {
+    ProbePanel *panel = [[ProbePanel alloc] initWithContentRect:frame
+                                                     styleMask:NSWindowStyleMaskBorderless |
+                                                               NSWindowStyleMaskNonactivatingPanel
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+    panel.releasedWhenClosed = NO;
+    panel.opaque = NO;
+    panel.backgroundColor = [NSColor colorWithWhite:0 alpha:0.02];
+    panel.hasShadow = NO;
+    panel.hidesOnDeactivate = NO;
+    panel.level = NSPopUpMenuWindowLevel;
+    return panel;
+}
+
 class CursorOwner {
 public:
     CursorOwner(CursorVisibility readVisibility, SetConnectionProperty setProperty, int32_t connection)
@@ -111,24 +129,25 @@ public:
             std::clamp(cursor.x - width / 2, NSMinX(bounds), NSMaxX(bounds) - width),
             std::clamp(cursor.y - height / 2, NSMinY(bounds), NSMaxY(bounds) - height),
             width, height);
-        panel_ = [[ProbePanel alloc] initWithContentRect:frame
-                                              styleMask:NSWindowStyleMaskBorderless |
-                                                        NSWindowStyleMaskNonactivatingPanel
-                                                backing:NSBackingStoreBuffered
-                                                  defer:NO];
+        const double panelStart = monotonicTime();
+        const bool prepared = preparedPanel != nil;
+        panel_ = prepared ? preparedPanel : newCursorPanel(frame);
+        preparedPanel = nil;
+        if (panel_ == nil) {
+            return false;
+        }
         [panel_ setFrame:frame display:NO];
-        panel_.releasedWhenClosed = NO;
-        panel_.opaque = NO;
-        panel_.backgroundColor = [NSColor colorWithWhite:0 alpha:0.02];
-        panel_.hasShadow = NO;
-        panel_.hidesOnDeactivate = NO;
-        panel_.level = NSPopUpMenuWindowLevel;
+        const double orderStart = monotonicTime();
         [panel_ orderFrontRegardless];
+        const double displayStart = monotonicTime();
         // A hit test can succeed synchronously before the panel has processed
         // its first display and cursor update. Flush those before hiding,
         // inside the original admission budget and before rechecking focus.
         [panel_ displayIfNeeded];
         [NSApp updateWindows];
+        std::fprintf(stderr, "mac_cursor_panel prepared=%d setup_ms=%.1f order_ms=%.1f display_ms=%.1f\n",
+                     prepared, (orderStart - panelStart) * 1000, (displayStart - orderStart) * 1000,
+                     (monotonicTime() - displayStart) * 1000);
         if (monotonicTime() < deadline) {
             runAppKitTurn(0.005);
         }
@@ -342,10 +361,23 @@ extern "C" void linko_mac_cursor_prepare_appkit() {
         if (![NSThread isMainThread]) {
             return;
         }
-        // Resolve AppKit and enumerate screens before the first grant. No
-        // panel, background property or cursor state is acquired here.
+        // Construct the first backing store off the admission path. Do not
+        // order the panel in or change any cursor property during startup.
         const double start = monotonicTime();
-        const bool ready = initializeAppKit() && NSScreen.screens.count != 0;
+        bool ready = initializeAppKit() && NSScreen.screens.count != 0;
+        if (ready && preparedPanel == nil) {
+            const pid_t front = frontApplication();
+            preparedPanel = newCursorPanel(NSMakeRect(0, 0, 10, 10));
+            [preparedPanel displayIfNeeded];
+            ready = preparedPanel != nil && !preparedPanel.isVisible &&
+                    !preparedPanel.isKeyWindow && !preparedPanel.isMainWindow &&
+                    front > 0 && front != getpid() && frontApplication() == front;
+            if (!ready) {
+                [preparedPanel orderOut:nil];
+                [preparedPanel close];
+                preparedPanel = nil;
+            }
+        }
         std::fprintf(stderr, "mac_cursor_startup ready=%d elapsed_ms=%.1f\n",
                      ready, (monotonicTime() - start) * 1000);
     }
