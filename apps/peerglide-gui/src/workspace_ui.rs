@@ -199,8 +199,6 @@ impl App {
         // The remaining viewport already accounts for any recovery banner above the canvas.
         let footer_height = if self.workspace_attention().is_some() {
             176.0
-        } else if self.compact_workspace() {
-            70.0
         } else {
             124.0
         };
@@ -2449,7 +2447,8 @@ mod tests {
         assert!(!path.exists() && app.layout_geometry.is_empty());
         app.layout_report = Some(path.clone());
         frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
-        let bytes = std::fs::read(&path)?;
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("visible controls: {:?}", app.layout_geometry.keys()))?;
         let report: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(report["version"], 2);
         assert_eq!(report["scope"], "isolated_gui_widget_geometry");

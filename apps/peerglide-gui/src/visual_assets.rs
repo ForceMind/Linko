@@ -77,7 +77,12 @@ pub(super) fn handoff_art_with_height(ui: &mut egui::Ui, symbol: super::icons::I
     let offset = (rect.width() * 0.26).min(190.0);
     let painter = ui.painter_at(rect);
     for (x, kind) in [(-offset, DeviceKind::Laptop), (offset, DeviceKind::Desktop)] {
-        if let Some(art) = device_art(ui.ctx(), kind) {
+        let image = if kind == DeviceKind::Desktop {
+            peer_screen(ui.ctx())
+        } else {
+            device_art(ui.ctx(), kind)
+        };
+        if let Some(art) = image {
             let height = (rect.height() * 0.84).min(offset * 1.62 / art.aspect);
             let size = egui::vec2(height * art.aspect, height);
             let bounds = Rect::from_center_size(center + egui::vec2(x, 0.0), size);
