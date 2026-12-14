@@ -547,15 +547,14 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
         return event;
     }
     let tag = CGEventGetIntegerValueField(event, 42);
-    #[cfg(test)]
-    if let Some(ordinal) = macos_pointer_receipt_probe::ordinal(tag) {
+    if let Some(ordinal) = macos_pointer_receipt::ordinal(tag) {
         if matches!(kind, 5..=7 | 27) {
             const SOURCE_UNIX_PROCESS_ID: u32 = 41;
             let pid = CGEventGetIntegerValueField(event, SOURCE_UNIX_PROCESS_ID);
             STATE.with_borrow(|state| {
                 if let Some((probe, epoch)) = state.as_ref().and_then(|state| {
                     Some((
-                        state.gate.0.hosted_pointer_receipt.get()?,
+                        state.gate.0.pointer_receipt.get()?,
                         state.gate.receiving_epoch()?,
                     ))
                 }) {
@@ -563,7 +562,7 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                 }
             });
         }
-        // Even an old test injection must stay out of the physical route.
+        // Even an old injection must stay out of the physical route.
         return event;
     }
     if tag == TAG {
@@ -846,16 +845,18 @@ fn receive_global_pointer(
         let modifiers = MODIFIERS
             .lock()
             .map_err(|_| NativeFailure::BeforeSubmission)?;
-        #[cfg(test)]
-        let tag = STATE
-            .with_borrow(|state| {
-                let gate = &state.as_ref()?.gate;
-                let probe = gate.0.hosted_pointer_receipt.get()?;
-                probe.publish(gate.receiving_epoch()?)
-            })
-            .unwrap_or(TAG);
-        #[cfg(not(test))]
-        let tag = TAG;
+        let tag = STATE.with_borrow(|state| {
+            let Some(state) = state else {
+                return Ok(TAG);
+            };
+            let gate = &state.gate;
+            match (gate.0.pointer_receipt.get(), gate.receiving_epoch()) {
+                (Some(tap), Some(epoch)) => {
+                    tap.publish(epoch).ok_or(NativeFailure::BeforeSubmission)
+                }
+                _ => Ok(TAG),
+            }
+        })?;
         event.submit_tagged(modifier_flags(*modifiers), tag);
         Ok(())
     }
@@ -1295,9 +1296,9 @@ mod tests {
     async fn hosted_pointer_probes(mapped: bool) -> Result<()> {
         let gate = CaptureGate::default();
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
-        let tap = Arc::new(macos_pointer_receipt_probe::Probe::new());
+        gate.0.shared_keyboard.store(true, Ordering::Relaxed);
         assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
-        assert!(gate.0.hosted_pointer_receipt.set(tap.clone()).is_ok());
+        let observer = gate.clone();
         let display = if mapped {
             Some(Arc::new(ReceiveDisplay::select((0.0, 0.0))?))
         } else {
@@ -1310,6 +1311,7 @@ mod tests {
             .context("missing macOS receive driver")?;
         let result: Result<()> = async {
             let epoch = driver.begin().await?;
+            let tap = observer.0.pointer_receipt.get().context("missing tap")?;
             ensure!(tap.latest(epoch).is_none());
             for x in [0.55, 0.65] {
                 ensure!(
@@ -1317,14 +1319,13 @@ mod tests {
                         == ReceiveAck::Submitted
                 );
             }
+            driver.stop_pointer(epoch).await?;
+            ensure!(
+                driver.pointer(epoch, ReceivePoint { x: 0.75, y: 0.55 }).await
+                    == Err(ReceiveError::PointerStopped)
+            );
             let receipt = tap.latest(epoch).context("missing submitted macOS pointer ordinal")?;
-            tokio::time::timeout(std::time::Duration::from_millis(700), async {
-                while !tap.observed(receipt) {
-                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
-                }
-            })
-            .await
-            .context("the existing macOS tap did not observe the final pointer ordinal")?;
+            ensure!(tap.observed(receipt));
             ensure!(driver.is_current(epoch));
             driver.release(epoch, None).await?;
             tokio::time::timeout(std::time::Duration::from_millis(500), async {
@@ -1336,6 +1337,8 @@ mod tests {
             let fresh = driver.begin().await?;
             ensure!(!tap.observed(receipt));
             ensure!(tap.latest(fresh).is_none());
+            ensure!(driver.stop_pointer(epoch).await == Err(ReceiveError::Stale));
+            driver.stop_pointer(fresh).await?;
             driver.release(fresh, None).await?;
             tokio::time::timeout(std::time::Duration::from_millis(500), async {
                 while driver.snapshot(fresh) != ReceiveSnapshot::Retired {
@@ -1345,7 +1348,7 @@ mod tests {
             .await?;
             std::io::Write::write_all(
                 &mut std::io::stdout().lock(),
-                format!("macOS pointer tap receipt: mapped={mapped} last_observed=true old_epoch_rejected=true\n").as_bytes(),
+                format!("macOS pointer tap receipt: mapped={mapped} last_observed=true old_epoch_rejected=true stopped=true\n").as_bytes(),
             )?;
             if mapped {
                 return Ok(());
