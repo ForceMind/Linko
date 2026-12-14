@@ -118,6 +118,16 @@ mod mac {
         );
         println!("mac cursor host: renewal held, expiry restored local control");
 
+        // The host restores visibility independently. The session still owes
+        // the original return position before another grant may be armed.
+        let Some(CaptureRoute::Local(local)) = capture.gate.route() else {
+            bail!("source did not stay local after expiry");
+        };
+        ensure!(
+            capture.gate.prepare_commit(local).is_none(),
+            "new grant admitted before session cleanup"
+        );
+        capture.restore_checked()?;
         let second = request(&capture).await?;
         ensure!(second != expired, "expired cursor generation was reused");
         ensure!(second != first, "outbound restoration reused a generation");
