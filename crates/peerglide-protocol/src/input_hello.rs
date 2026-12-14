@@ -94,7 +94,10 @@ mod tests {
         for local in 0..4 {
             for peer in 0..4 {
                 let frame = encode_hello(&caps, flags(peer)).unwrap();
-                assert!(matches!(decode::<Message>(&frame), Ok(Message::Hello { .. })));
+                assert!(matches!(
+                    decode::<Message>(&frame),
+                    Ok(Message::Hello { .. })
+                ));
                 assert_eq!(
                     flags(local).mutually_offered(offers(&frame)),
                     flags(local & peer)
