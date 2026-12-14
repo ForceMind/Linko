@@ -248,6 +248,7 @@ impl Panel {
             self.name.clone()
         };
         next.allow = false;
+        next.shared_keyboard = false;
         next.native = false;
         next.reconnect = false;
         next.listen = connect.is_none();

@@ -168,6 +168,8 @@ struct Config {
     address: String,
     listen: bool,
     allow: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    shared_keyboard: bool,
     native: bool,
     reconnect: bool,
     edge: String,
@@ -183,6 +185,7 @@ impl Default for Config {
             address: String::new(),
             listen: true,
             allow: false,
+            shared_keyboard: false,
             native: false,
             reconnect: false,
             edge: "right".into(),
@@ -1071,6 +1074,7 @@ impl App {
         let mut next = self.config.clone();
         next.fingerprint = Some(transport::fingerprint(&bytes));
         next.allow = false;
+        next.shared_keyboard = false;
         next.native = false;
         next.pairing_receipt = None;
         self.stop_data_jobs();
@@ -1273,6 +1277,12 @@ impl App {
         } else if mode == SessionMode::Native {
             if self.config.allow {
                 cmd.arg("--allow-control");
+                if self.config.shared_keyboard
+                    && self.config.fingerprint.as_deref() == Some(fingerprints.1)
+                    && !self.pairing_pending()
+                {
+                    cmd.arg("--shared-keyboard");
+                }
             }
             cmd.arg("--native");
             if diagnostics {
@@ -1411,6 +1421,7 @@ impl App {
         self.connected = false;
         self.config.fingerprint = None;
         self.config.allow = false;
+        self.config.shared_keyboard = false;
         self.config.native = false;
         self.config.pairing_receipt = None;
         let result = self

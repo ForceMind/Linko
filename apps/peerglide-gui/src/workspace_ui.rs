@@ -47,15 +47,6 @@ impl App {
     /// in the sidebar, so the former device and layout pages share this one view; the
     /// layout tab that pairing and setup still select opens this same canvas.
     pub(super) fn device_workspace(&mut self, ui: &mut egui::Ui) {
-        if self.device_tab == DeviceTab::Permissions {
-            let back = Icon::Arrow(Direction::Left);
-            if shell_ui::icon_button(ui, back, "返回首页", true).clicked() {
-                self.device_tab = DeviceTab::Device;
-            }
-            ui.add_space(12.0);
-            card(ui).show(ui, |ui| self.device_permissions(ui));
-            return;
-        }
         ui.horizontal_wrapped(|ui| self.workspace_zoom_controls(ui));
         self.workspace_canvas(ui);
         ui.horizontal_wrapped(|ui| {
@@ -334,6 +325,27 @@ impl App {
         if local_response.clicked() {
             self.workspace_peer_selected = false;
             self.context_menu = None;
+            self.connection_details_open = false;
+            self.device_tab = if self.device_tab == DeviceTab::Permissions {
+                DeviceTab::Device
+            } else {
+                DeviceTab::Permissions
+            };
+        }
+        if self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open {
+            let popup = egui::Area::new(context_control_id("local-permissions"))
+                .order(egui::Order::Middle)
+                .fixed_pos(local.center())
+                .constrain_to(ui.clip_rect())
+                .show(ui.ctx(), |ui| {
+                    card(ui).inner_margin(14.0).show(ui, |ui| {
+                        ui.set_width(286.0);
+                        self.device_permissions(ui);
+                    });
+                });
+            if !local_response.clicked() && popup.response.clicked_elsewhere() {
+                self.device_tab = DeviceTab::Device;
+            }
         }
         if local_response.secondary_clicked() {
             self.workspace_peer_selected = false;
@@ -363,6 +375,7 @@ impl App {
             };
             let peer_response = canvas_screen(ui, &devices, peer_screen);
             if peer_response.clicked() {
+                self.connection_details_open = true;
                 self.workspace_peer_selected = true;
                 self.context_menu = None;
             }

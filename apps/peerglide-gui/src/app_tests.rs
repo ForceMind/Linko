@@ -55,6 +55,34 @@ fn communication_and_probe_commands_never_inherit_saved_native_or_receive_grants
     Ok(())
 }
 #[test]
+fn shared_keyboard_requires_the_selected_verified_native_peer() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut app = App::load(fixture.path.clone());
+    let selected = |app: &App, mode, peer: &str| {
+        app.worker_command(
+            PathBuf::from("not-executed-worker"),
+            PathBuf::from("public-test.crt"),
+            mode,
+            false,
+            ("test-local", peer),
+        )
+        .get_args()
+        .any(|arg| arg == "--shared-keyboard")
+    };
+    app.config.fingerprint = Some("chosen".into());
+    app.config.allow = true;
+    assert!(!selected(&app, SessionMode::Native, "chosen"));
+    app.config.shared_keyboard = true;
+    assert!(selected(&app, SessionMode::Native, "chosen"));
+    assert!(!selected(&app, SessionMode::Native, "different"));
+    assert!(!selected(&app, SessionMode::Communication, "chosen"));
+    assert!(!selected(&app, SessionMode::Probe, "chosen"));
+    app.config.allow = false;
+    assert!(!selected(&app, SessionMode::Native, "chosen"));
+    Ok(())
+}
+
+#[test]
 fn resend_stop_really_writes_again_without_resetting_recovery_deadline() -> Result<()> {
     use std::io::Read;
     let fixture = Fixture::new()?;
