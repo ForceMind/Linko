@@ -455,7 +455,10 @@ impl Panel {
             };
             let origin = ui.cursor().min.y;
             let bounds = egui::Rect::from_center_size(
-                egui::pos2(ui.max_rect().center().x, origin + (body_height + 138.0) / 2.0),
+                egui::pos2(
+                    ui.max_rect().center().x,
+                    origin + (body_height + 138.0) / 2.0,
+                ),
                 egui::vec2(width + 32.0, body_height + 152.0),
             );
             let dark = ui.visuals().dark_mode;
