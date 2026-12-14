@@ -55,28 +55,48 @@ pub(super) async fn exercise(
     probe: &Probe,
     mut local_move: impl AsyncFnMut() -> Result<()>,
 ) -> Result<()> {
-    let phase = || format!("eligibility post at {} ms", probe.now_ms.load(Ordering::Relaxed));
+    let phase = || {
+        format!(
+            "eligibility post at {} ms",
+            probe.now_ms.load(Ordering::Relaxed)
+        )
+    };
     let epoch = driver.begin().await.context("eligibility begin")?;
     let center = ReceivePoint { x: 0.5, y: 0.5 };
     let right = ReceivePoint { x: 0.6, y: 0.5 };
     let left = ReceivePoint { x: 0.4, y: 0.5 };
     probe.now_ms.store(10, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, center).await.with_context(phase)?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, center).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 20, false).await?;
 
     probe.now_ms.store(100, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, right).await.with_context(phase)?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, right).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 599, false).await?;
     // A repeat of the same position and a heartbeat are not new movement.
     assert!(driver.heartbeat(epoch));
-    assert_eq!(driver.pointer(epoch, right).await.with_context(phase)?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, right).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 600, true).await?;
 
     probe.now_ms.store(610, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, left).await.with_context(phase)?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, left).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 900, false).await?;
     probe.now_ms.store(1000, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, right).await.with_context(phase)?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, right).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 1110, false).await?;
 
     assert_eq!(
@@ -120,7 +140,10 @@ pub(super) async fn exercise(
     })
     .await?;
     let fresh = driver.begin().await.context("eligibility fresh begin")?;
-    assert_eq!(driver.pointer(fresh, center).await.with_context(phase)?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(fresh, center).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     assert_eq!(driver.pointer(epoch, left).await, Err(ReceiveError::Stale));
     candidate(probe, &mut local_move, 2100, false).await?;
     assert_eq!(driver.snapshot(fresh), ReceiveSnapshot::Active);
