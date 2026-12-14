@@ -1092,6 +1092,19 @@ mod tests {
         }
     }
 
+    unsafe extern "system" fn panel_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_SETCURSOR && wparam == hwnd as usize && lparam as u16 == HTCLIENT as u16 {
+            SetCursor(null_mut());
+            return 1;
+        }
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+
     fn exercise_source_cursor(target: HWND, early_exit: bool) -> Result<()> {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -1104,7 +1117,7 @@ mod tests {
             ensure!(WindowFromPoint(point) == target && GetForegroundWindow() == target);
             let panel = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                windows_sys::w!("LinkoHostedWheelTarget"),
+                windows_sys::w!("LinkoHostedCursorPanel"),
                 std::ptr::null(),
                 WS_POPUP,
                 point.x - 5,
@@ -1127,17 +1140,25 @@ mod tests {
             // cursor captured before showing the panel is the recovery target.
             let thread_cursor = GetCursor();
             ensure!(SetCursor(null_mut()) == thread_cursor);
-            for _ in 0..6 {
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            let mut samples = 0;
+            while samples < 6 {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, panel, 0, 0, PM_REMOVE) != 0 {
                     DispatchMessageW(&msg);
                 }
                 let hidden = cursor_info();
+                if hidden.flags == 0 && hidden.hCursor.is_null() {
+                    samples += 1;
+                } else {
+                    ensure!(samples == 0, "lost cursor ownership after hiding");
+                }
                 ensure!(
-                    hidden.flags == 0 && hidden.hCursor.is_null(),
-                    "cursor visible, flags={}, has_handle={}",
+                    std::time::Instant::now() < deadline,
+                    "no stable hide: flags={}, desktop_handle={}, thread_handle={}",
                     hidden.flags,
-                    !hidden.hCursor.is_null()
+                    !hidden.hCursor.is_null(),
+                    !GetCursor().is_null()
                 );
                 ensure!(WindowFromPoint(hidden.ptScreenPos) == panel);
                 ensure!(GetForegroundWindow() == target, "cursor panel stole focus");
@@ -1157,6 +1178,15 @@ mod tests {
         unsafe {
             assert_eq!(GetForegroundWindow(), target);
             assert_eq!(WindowFromPoint(cursor_info().ptScreenPos), target);
+            let panel_class = WNDCLASSW {
+                lpfnWndProc: Some(panel_proc),
+                hInstance: windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+                    std::ptr::null(),
+                ),
+                lpszClassName: windows_sys::w!("LinkoHostedCursorPanel"),
+                ..WNDCLASSW::default()
+            };
+            assert_ne!(RegisterClassW(&panel_class), 0);
             let arrow = LoadCursorW(null_mut(), IDC_ARROW);
             assert!(!arrow.is_null());
             SetCursor(arrow);
