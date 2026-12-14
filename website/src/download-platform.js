@@ -1,3 +1,23 @@
+const installerSuffixes = new Map([
+  ['macos', 'darwin-arm64.dmg'],
+  ['windows', 'windows-amd64-setup.exe'],
+]);
+
+export function validInstallerRelease(release) {
+  if (release?.releaseStatus !== 'experimental' || release.requiresGitHubLogin !== false ||
+      typeof release.version !== 'string' || !/^\d{4}\.\d{1,2}\.\d{1,2}-\d{4}$/.test(release.version) ||
+      !Array.isArray(release.downloads) || release.downloads.length !== installerSuffixes.size) return false;
+  const seen = new Set();
+  return release.downloads.every((download) => {
+    const suffix = installerSuffixes.get(download?.platform);
+    if (!suffix || seen.has(download.platform)) return false;
+    seen.add(download.platform);
+    const expected = `https://github.com/ForceMind/Linko/releases/download/v${release.version}/Linko-${release.version}-${suffix}`;
+    return download.url === expected && Number.isSafeInteger(download.bytes) && download.bytes > 0 &&
+      typeof download.sha256 === 'string' && /^[a-f\d]{64}$/.test(download.sha256);
+  });
+}
+
 // A local convenience hint, never a compatibility or CPU-architecture claim.
 export function detectPlatform(nav) {
   const ua = nav.userAgent || '';
