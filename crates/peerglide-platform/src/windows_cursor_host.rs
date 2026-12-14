@@ -60,7 +60,7 @@ impl Panel {
         }
         let before = info()?;
         let front = GetForegroundWindow();
-        if front.is_null() || before.flags != CURSOR_SHOWING || before.hCursor.is_null() {
+        if front.is_null() || before.flags == CURSOR_SUPPRESSED {
             eprintln!(
                 "Windows cursor admission: foreground={} flags={} handle={}",
                 !front.is_null(),
@@ -87,7 +87,7 @@ impl Panel {
         if hwnd.is_null() {
             return None;
         }
-        let panel = Self {
+        let mut panel = Self {
             hwnd,
             front,
             previous: before.hCursor,
@@ -101,6 +101,22 @@ impl Panel {
         if GetForegroundWindow() != front || WindowFromPoint(info()?.ptScreenPos) != hwnd {
             eprintln!("Windows cursor admission: panel missed or focus changed");
             return None;
+        }
+        // A preceding key or desktop transition can leave no cursor at all.
+        // Establish a visible client cursor on our own window before hiding
+        // it. Never count an inherited hidden state as a successful handoff.
+        if before.flags != CURSOR_SHOWING || before.hCursor.is_null() {
+            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+            if arrow.is_null() {
+                return None;
+            }
+            SetCursor(arrow);
+            let baseline = info()?;
+            if baseline.flags != CURSOR_SHOWING || baseline.hCursor != arrow {
+                eprintln!("Windows cursor admission: client cursor unavailable");
+                return None;
+            }
+            panel.previous = arrow;
         }
         SetCursor(null_mut());
         #[cfg(test)]
