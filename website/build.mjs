@@ -40,7 +40,7 @@ if (origin) {
 }
 const staging = join(root, `.build-history/staging-${randomUUID()}`);
 await mkdir(staging, { recursive: true });
-const manifest = { createdBy: marker, siteVersion: '0.1.18', sourceCommit, appVersion: '2026.12.7-1516', files: {} };
+const manifest = { createdBy: marker, siteVersion: '0.1.19', sourceCommit, appVersion: '2026.12.14-2326', files: {} };
 for (const { path, rel } of paths.sort((a, b) => a.rel.localeCompare(b.rel))) {
   let bytes = await readFile(path);
   if (/\.(html|xml|txt)$/.test(rel)) {
