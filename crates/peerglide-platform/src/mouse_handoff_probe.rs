@@ -1,6 +1,6 @@
 //! Test-only observation in the existing Native capture and receive paths.
 use crate::{ReceiveAck, ReceiveDriver, ReceiveError, ReceivePoint, ReceiveSnapshot};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use peerglide_protocol::Input;
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -55,27 +55,48 @@ pub(super) async fn exercise(
     probe: &Probe,
     mut local_move: impl AsyncFnMut() -> Result<()>,
 ) -> Result<()> {
-    let epoch = driver.begin().await?;
+    let phase = || {
+        format!(
+            "eligibility post at {} ms",
+            probe.now_ms.load(Ordering::Relaxed)
+        )
+    };
+    let epoch = driver.begin().await.context("eligibility begin")?;
     let center = ReceivePoint { x: 0.5, y: 0.5 };
     let right = ReceivePoint { x: 0.6, y: 0.5 };
     let left = ReceivePoint { x: 0.4, y: 0.5 };
     probe.now_ms.store(10, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, center).await?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, center).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 20, false).await?;
 
     probe.now_ms.store(100, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, right).await?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, right).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 599, false).await?;
     // A repeat of the same position and a heartbeat are not new movement.
     assert!(driver.heartbeat(epoch));
-    assert_eq!(driver.pointer(epoch, right).await?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, right).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 600, true).await?;
 
     probe.now_ms.store(610, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, left).await?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, left).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 900, false).await?;
     probe.now_ms.store(1000, Ordering::Relaxed);
-    assert_eq!(driver.pointer(epoch, right).await?, ReceiveAck::Submitted);
+    assert_eq!(
+        driver.pointer(epoch, right).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     candidate(probe, &mut local_move, 1110, false).await?;
 
     assert_eq!(
@@ -88,7 +109,8 @@ pub(super) async fn exercise(
                 },
                 right,
             )
-            .await?,
+            .await
+            .context("drag press")?,
         ReceiveAck::Submitted
     );
     candidate(probe, &mut local_move, 1500, false).await?;
@@ -102,25 +124,31 @@ pub(super) async fn exercise(
                 },
                 right,
             )
-            .await?,
+            .await
+            .context("drag release")?,
         ReceiveAck::Submitted
     );
     candidate(probe, &mut local_move, 1501, true).await?;
     assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Active);
 
-    ensure!(driver.release(epoch, None).await? != ReceiveAck::RecoveryRequired);
+    let ack = driver.release(epoch, None).await.context("epoch release")?;
+    ensure!(ack != ReceiveAck::RecoveryRequired);
     tokio::time::timeout(Duration::from_millis(500), async {
         while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
     })
     .await?;
-    let fresh = driver.begin().await?;
-    assert_eq!(driver.pointer(fresh, center).await?, ReceiveAck::Submitted);
+    let fresh = driver.begin().await.context("eligibility fresh begin")?;
+    assert_eq!(
+        driver.pointer(fresh, center).await.with_context(phase)?,
+        ReceiveAck::Submitted
+    );
     assert_eq!(driver.pointer(epoch, left).await, Err(ReceiveError::Stale));
     candidate(probe, &mut local_move, 2100, false).await?;
     assert_eq!(driver.snapshot(fresh), ReceiveSnapshot::Active);
-    ensure!(driver.release(fresh, None).await? != ReceiveAck::RecoveryRequired);
+    let ack = driver.release(fresh, None).await.context("fresh release")?;
+    ensure!(ack != ReceiveAck::RecoveryRequired);
     Ok(())
 }
 

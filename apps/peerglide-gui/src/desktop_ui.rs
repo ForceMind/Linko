@@ -420,26 +420,25 @@ impl App {
             });
         });
         ui.weak("仅允许已核验的电脑控制本机。");
-        ui.add_enabled_ui(
-            self.idle_writable() && self.config.fingerprint.is_some() && !self.pairing_pending(),
-            |ui| {
-                let previous = self.config.clone();
-                let receive = preference_switch(ui, &mut self.config.allow, "允许控制");
-                if receive.changed() {
-                    self.config.shared_keyboard = false;
-                    self.config.pointer_handoff = false;
-                }
-                let shared = ui.add_enabled_ui(self.config.allow, |ui| {
-                    preference_switch(ui, &mut self.config.shared_keyboard, "双键盘")
-                });
-                let handoff = ui.add_enabled_ui(self.config.allow, |ui| {
-                    preference_switch(ui, &mut self.config.pointer_handoff, "鼠标换手")
-                });
-                if receive.changed() || shared.inner.changed() || handoff.inner.changed() {
-                    self.save_device_permissions(previous);
-                }
-            },
-        );
+        let editable =
+            self.idle_writable() && self.config.fingerprint.is_some() && !self.pairing_pending();
+        let previous = self.config.clone();
+        let receive = ui.add_enabled_ui(editable, |ui| {
+            preference_switch(ui, &mut self.config.allow, "允许控制")
+        });
+        if receive.inner.changed() {
+            self.config.shared_keyboard = false;
+            self.config.pointer_handoff = false;
+        }
+        let shared = ui.add_enabled_ui(editable && self.config.allow, |ui| {
+            preference_switch(ui, &mut self.config.shared_keyboard, "双键盘")
+        });
+        let handoff = ui.add_enabled_ui(editable && self.config.allow, |ui| {
+            preference_switch(ui, &mut self.config.pointer_handoff, "鼠标换手")
+        });
+        if receive.inner.changed() || shared.inner.changed() || handoff.inner.changed() {
+            self.save_device_permissions(previous);
+        }
         if self.config.allow {
             ui.weak("空闲 0.5 秒后可接手，拖动时不切换。");
         }
