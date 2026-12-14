@@ -212,7 +212,25 @@ impl App {
         );
         let area = canvas.shrink(20.0);
         let zoom = self.workspace_zoom;
-        let (local, peer) = workspace_rects(area, self.displayed_edge(), registered, zoom);
+        let permissions = registered && self.device_tab == DeviceTab::Permissions;
+        let card_width = 286.0;
+        let arrange = |edge: &str| {
+            let (local, peer) = workspace_rects(area, edge, registered, zoom);
+            if !permissions || local.center().x == peer.center().x {
+                return (local, peer);
+            }
+            // Reserve space for the open card without changing stored screen positions.
+            let half_gap = card_width / 2.0 + 28.0;
+            let room = (area.width() / 2.0 - half_gap).max(1.0);
+            let size = local.size() * (room / local.width().max(1.0)).min(1.0);
+            let offset = (half_gap + size.x / 2.0) * (local.center().x - peer.center().x).signum();
+            let delta = egui::vec2(offset, 0.0);
+            (
+                egui::Rect::from_center_size(area.center() + delta, size),
+                egui::Rect::from_center_size(area.center() - delta, size),
+            )
+        };
+        let (local, peer) = arrange(self.displayed_edge());
         let (focused, down, events) =
             ui.input(|i| (i.focused, i.pointer.primary_down(), i.events.clone()));
         let layer = ui.layer_id();
@@ -225,7 +243,7 @@ impl App {
             } => ui.ctx().layer_id_at(*pos) == Some(layer),
             _ => true,
         });
-        let editable = self.layout_editable();
+        let editable = self.layout_editable() && !permissions;
         let interaction_canvas = canvas.intersect(ui.clip_rect());
         if self
             .screen_drag
@@ -261,7 +279,7 @@ impl App {
             None
         };
         // A committed direction moves both screens; draw and hit-test the new layout now.
-        let (local, peer) = workspace_rects(area, self.displayed_edge(), registered, zoom);
+        let (local, peer) = arrange(self.displayed_edge());
         let ctx = ui.ctx().clone();
         let now = ctx.input(|input| input.time);
         let layout = (edge_code(self.displayed_edge()), registered);
@@ -348,9 +366,6 @@ impl App {
             };
         }
         if self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open {
-            // Keep both wallpapers in view when the card is wider than a screen.
-            // The device hit areas and saved placement stay in canvas coordinates.
-            let card_width = 286.0;
             let origin = if registered && local.center().x != peer.center().x {
                 egui::pos2(area.center().x - card_width / 2.0 - 14.0, local.top())
             } else {
