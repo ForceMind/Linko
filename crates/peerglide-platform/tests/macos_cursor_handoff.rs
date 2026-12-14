@@ -70,19 +70,81 @@ mod mac {
         let mut capture = capture(tx, peerglide_platform::input_capabilities())?;
         let first = request(&capture).await?;
         ensure!(
-            capture.restore_at_boundary(first)? && visible(),
-            "edge return did not restore the cursor"
+            capture.gate.source_cursor_hidden_at(first),
+            "missing current Mac source cursor receipt"
+        );
+        // Cross the original grant deadline while the session keeps renewing.
+        for _ in 0..12 {
+            capture.gate.refresh();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ensure!(
+                capture.gate.source_cursor_hidden_at(first) && !visible(),
+                "Mac source lost its cursor during renewal"
+            );
+        }
+        let off_thread = capture.gate.clone();
+        ensure!(
+            !std::thread::spawn(move || off_thread.source_cursor_hidden_at(first))
+                .join()
+                .map_err(|_| anyhow::anyhow!("off-thread receipt query panicked"))?,
+            "a thread without the Mac host confirmed the cursor"
+        );
+        ensure!(
+            capture.gate.source_cursor_hidden_at(first),
+            "off-thread query changed the current cursor owner"
+        );
+        ensure!(
+            capture.restore_at_boundary(first)?
+                && visible()
+                && !capture.gate.source_cursor_hidden_at(first),
+            "edge return did not restore the cursor and retire the receipt"
         );
         println!("mac cursor host: native receipt before commit and edge return restored");
 
+        // No release or shutdown: loss of renewal must retire the owner itself.
+        let expired = request(&capture).await?;
+        let deadline = now_ms() + 2_000;
+        while now_ms() < deadline {
+            if matches!(capture.gate.route(), Some(CaptureRoute::Local(_))) && visible() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ensure!(
+            matches!(capture.gate.route(), Some(CaptureRoute::Local(_)))
+                && visible()
+                && !capture.gate.source_cursor_hidden_at(expired),
+            "Mac source failed to restore local control after expiry"
+        );
+        println!("mac cursor host: renewal held, expiry restored local control");
+
+        // The host restores visibility independently. The session still owes
+        // the original return position before another grant may be armed.
+        let Some(CaptureRoute::Local(local)) = capture.gate.route() else {
+            bail!("source did not stay local after expiry");
+        };
+        ensure!(
+            capture.gate.prepare_commit(local).is_none(),
+            "new grant admitted before session cleanup"
+        );
+        capture.restore_checked()?;
         let second = request(&capture).await?;
+        ensure!(second != expired, "expired cursor generation was reused");
         ensure!(second != first, "outbound restoration reused a generation");
+        ensure!(
+            !capture.gate.source_cursor_hidden_at(first)
+                && capture.gate.source_cursor_hidden_at(second),
+            "an old receipt was accepted or invalidated the replacement"
+        );
         // This is the shutdown path used by the worker after releasing input
         // for both connected stop and closed connections.
         capture.shutdown()?;
-        ensure!(visible(), "capture shutdown did not restore the cursor");
+        ensure!(
+            visible() && !capture.gate.source_cursor_hidden_at(second),
+            "capture shutdown did not restore the cursor and retire the receipt"
+        );
         drop(capture);
-        println!("mac cursor host: capture shutdown restored");
+        println!("mac cursor host: source receipt current-only, wrong thread rejected, shutdown restored");
 
         let (tx, _next_events) = capture_event_channel();
         let capture = peerglide_platform::capture(tx, peerglide_platform::input_capabilities())?;
