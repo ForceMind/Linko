@@ -7,6 +7,7 @@ pub(super) enum PairOwner {
     Empty,
     Local(CaptureEpoch),
     Remote(CaptureEpoch),
+    SharedLocal(CaptureEpoch),
     Consumed(CaptureRoute),
     // Protected pairs are fixed-table holds, separate from the physical hold sets.
     Protected(CaptureRoute),
@@ -16,6 +17,7 @@ impl PairOwner {
         match self {
             Self::Local(e) => CaptureRoute::Local(e),
             Self::Remote(e) => CaptureRoute::Remote(e),
+            Self::SharedLocal(e) => CaptureRoute::Receiving(e),
             Self::Consumed(r) | Self::Protected(r) => r,
             Self::Empty => CaptureRoute::Local(fallback.epoch()),
         }
@@ -23,7 +25,7 @@ impl PairOwner {
     pub(super) fn suppressed(self) -> bool {
         matches!(
             self,
-            Self::Remote(_) | Self::Consumed(_) | Self::Protected(_)
+            Self::Remote(_) | Self::SharedLocal(_) | Self::Consumed(_) | Self::Protected(_)
         )
     }
 }
@@ -37,6 +39,7 @@ pub(super) struct PairLedger {
     pub(super) debt: usize,
     pub(super) mouse_debt: usize,
     pub(super) unknown_debt: usize,
+    pub(super) local_keys: Option<crate::shared_keyboard::LocalKeyQueue>,
 }
 impl Default for PairLedger {
     fn default() -> Self {
@@ -50,10 +53,18 @@ impl Default for PairLedger {
             debt: 0,
             mouse_debt: 0,
             unknown_debt: 0,
+            local_keys: None,
         }
     }
 }
 impl PairLedger {
+    pub(super) fn with_shared_keyboard(enabled: bool) -> Self {
+        Self {
+            local_keys: enabled.then(crate::shared_keyboard::LocalKeyQueue::new),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn replace(&mut self, key: bool, index: usize, owner: PairOwner) {
         let slot = if key {
             &mut self.keys[index]

@@ -105,9 +105,14 @@ impl WheelState {
     }
 }
 thread_local! { static WHEEL:RefCell<WheelState>=const {RefCell::new(WheelState{route:None,remainder:[0;2]})}; }
+#[cfg(test)]
+type HostedKey = (u16, bool, tokio::sync::oneshot::Sender<bool>);
+
 #[derive(Default)]
 pub(super) struct ReceiveWake {
     thread: std::sync::Mutex<Option<u32>>,
+    #[cfg(test)]
+    hosted_key: std::sync::Mutex<Option<HostedKey>>,
 }
 impl ReceiveWake {
     pub(super) fn wake(&self) {
@@ -130,6 +135,31 @@ impl Drop for WakeRegistration {
         }
     }
 }
+pub(super) fn pop_shared_key() -> Option<shared_keyboard::LocalKey> {
+    STATE.with_borrow_mut(|state| state.as_mut()?.pairs.local_keys.as_mut()?.pop())
+}
+
+pub(super) fn shared_keys_pending() -> bool {
+    STATE.with_borrow(|state| {
+        state
+            .as_ref()
+            .and_then(|state| state.pairs.local_keys.as_ref())
+            .is_some_and(|queue| !queue.is_empty())
+    })
+}
+
+pub(super) fn transfer_shared_keys(
+    epoch: CaptureEpoch,
+    retained: &shared_keyboard::Keys,
+    forced: bool,
+) {
+    STATE.with_borrow_mut(|state| {
+        if let Some(state) = state.as_mut() {
+            state.transfer_shared_keys(epoch, retained, forced);
+        }
+    });
+}
+
 pub(super) fn suppressed_modifiers_held() -> bool {
     STATE.with_borrow(|state| state.as_ref().is_none_or(HookState::suppressed_modifiers))
 }
@@ -218,7 +248,9 @@ fn capture_impl(
                 );
             }
             let state = HookState {
-                pairs: PairLedger::default(),
+                pairs: PairLedger::with_shared_keyboard(
+                    gate.0.shared_keyboard.load(Ordering::Relaxed),
+                ),
                 stopping: false,
                 toggle_route: None,
                 local_gestures,
@@ -269,6 +301,18 @@ fn capture_impl(
                 // Native effects may synchronously reenter our hooks. This
                 // engine and its backend live outside the STATE RefCell borrow.
                 mark_receive(ReceiveLoopPhase::Pump);
+                #[cfg(test)]
+                if let Some((usage, down, reply)) = receive
+                    .as_ref()
+                    .and_then(|(_, wake)| wake.hosted_key.lock().unwrap().take())
+                {
+                    // The hosted test represents a hardware-origin transition
+                    // without weakening production's injected-event filtering.
+                    let suppressed = STATE.with_borrow_mut(|state| {
+                        state.as_mut().is_some_and(|state| state.key(usage, down))
+                    });
+                    let _ = reply.send(suppressed);
+                }
                 let immediate = receive.as_mut().is_some_and(|(engine, _)| {
                     engine.pump(&mut receive_backend, now_ms(), stop.load(Ordering::Acquire))
                 });
@@ -1329,6 +1373,83 @@ mod tests {
             );
             assert!(!summary.contains("first_rx_to="));
         }
+        hosted_shared_keyboard().await.unwrap();
+    }
+
+    async fn hosted_key(wake: &ReceiveWake, usage: u16, down: bool) -> Result<bool> {
+        let (reply, received) = tokio::sync::oneshot::channel();
+        assert!(wake
+            .hosted_key
+            .lock()
+            .unwrap()
+            .replace((usage, down, reply))
+            .is_none());
+        wake.wake();
+        Ok(tokio::time::timeout(Duration::from_secs(1), received).await??)
+    }
+
+    async fn hosted_shared_keyboard() -> Result<()> {
+        const RSHIFT: u16 = 0xe5;
+        ensure!(
+            native_test_holds() == (false, false),
+            "keyboard baseline is not clear"
+        );
+        let (events, _input) = capture_event_channel();
+        let gate = CaptureGate::default();
+        gate.0.shared_keyboard.store(true, Ordering::Relaxed);
+        let wake = Arc::new(ReceiveWake::default());
+        let notify = Arc::clone(&wake);
+        let (mut driver, engine) =
+            receive_driver::channel(128, Arc::new(move || notify.wake()), Some(&gate))?;
+        let control = driver.control();
+        assert!(gate.0.receive.set(control.clone()).is_ok());
+        let thread = capture_receiving(
+            events,
+            gate.clone(),
+            input_capabilities(),
+            engine,
+            wake.clone(),
+        )?;
+        let mut session = CaptureSession {
+            gate,
+            _thread: thread,
+            return_position: std::sync::Mutex::new(None),
+            receive_driver: None,
+            receive_control: Some(control),
+        };
+        let result: Result<()> = async {
+            let epoch = driver.begin().await?;
+            let cursor = ReceivePoint { x: 0.5, y: 0.5 };
+            ensure!(hosted_key(&wake, RSHIFT, true).await?, "shared local Down not consumed");
+            await_native_test_holds((true, false)).await?;
+            driver.input(epoch, Input::Key { usage: RSHIFT, down: true }, cursor).await?;
+            driver.input(epoch, Input::Key { usage: RSHIFT, down: false }, cursor).await?;
+            driver.input(epoch, Input::Key { usage: RSHIFT, down: true }, cursor).await?;
+            ensure!(
+                driver.snapshot(epoch) == ReceiveSnapshot::Active && native_test_holds().0,
+                "shared keyboard input retired the lease or released the local hold"
+            );
+            driver.release(epoch, None).await?;
+            await_retired(&driver, epoch).await?;
+            ensure!(native_test_holds().0, "retirement released a still-held local modifier");
+            ensure!(!hosted_key(&wake, RSHIFT, false).await?, "resident Up did not return to OS ownership");
+            // The fixture invokes the hook decision directly. Deliver the
+            // allowed physical Up to the real OS after checking that decision.
+            inject(Input::Key { usage: RSHIFT, down: false })?;
+            await_native_test_holds((false, false)).await?;
+            println!("Windows shared keyboard: local and remote key reached native injection; after retirement physical Up was local");
+            Ok(())
+        }.await;
+        let shutdown = session.shutdown();
+        if result.is_err() && native_test_holds().0 {
+            let _ = inject(Input::Key {
+                usage: RSHIFT,
+                down: false,
+            });
+        }
+        result?;
+        shutdown?;
+        Ok(())
     }
 
     #[test]
