@@ -192,20 +192,23 @@ async fn negotiated_handoff_round_trip_on_both_authenticated_roles() -> Result<(
         };
         assert_eq!(lease, LEASE);
         let busy = owner.stop(request, 1012, 1011, false).unwrap();
-        let Message::PointerStopped { accepted, .. } = exchange_pointer(source, target, busy).await?
+        let Message::PointerStopped { accepted, .. } =
+            exchange_pointer(source, target, busy).await?
         else {
             anyhow::bail!("expected refusal");
         };
         assert!(!accepted);
         assert!(!receiver.receipt(request, accepted, 1013));
         let candidate = receiver.candidate(1511, false).unwrap();
-        let Message::PointerStop { request, .. } = exchange_pointer(target, source, candidate).await?
+        let Message::PointerStop { request, .. } =
+            exchange_pointer(target, source, candidate).await?
         else {
             anyhow::bail!("missing idle request");
         };
         let reply = owner.stop(request, 1512, 1011, false).unwrap();
         assert!(owner.sealed());
-        let Message::PointerStopped { accepted, .. } = exchange_pointer(source, target, reply).await?
+        let Message::PointerStopped { accepted, .. } =
+            exchange_pointer(source, target, reply).await?
         else {
             anyhow::bail!("missing receipt");
         };
@@ -229,7 +232,8 @@ async fn negotiated_handoff_round_trip_on_both_authenticated_roles() -> Result<(
         let ready = receiver
             .respond(request, attempt, 2016, 1514, || Ok(Some([0.3, 0.2])))?
             .unwrap();
-        let Message::PointerReady { position, .. } = exchange_pointer(target, source, ready).await?
+        let Message::PointerReady { position, .. } =
+            exchange_pointer(target, source, ready).await?
         else {
             anyhow::bail!("missing return anchor");
         };
@@ -242,7 +246,8 @@ async fn negotiated_handoff_round_trip_on_both_authenticated_roles() -> Result<(
             attempt,
             cursor: motion(99, 0.4),
         };
-        let Message::PointerResume { cursor, .. } = exchange_pointer(source, target, resume).await?
+        let Message::PointerResume { cursor, .. } =
+            exchange_pointer(source, target, resume).await?
         else {
             anyhow::bail!("missing first motion");
         };

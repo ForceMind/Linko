@@ -20,9 +20,9 @@ use tokio::sync::mpsc;
 mod data_isolation_tests;
 #[cfg(test)]
 mod first_motion_tests;
+mod handoff;
 #[cfg(test)]
 mod mouse_stop_receipt_tests;
-mod handoff;
 mod recovery;
 pub(super) mod routed_source;
 #[cfg(target_os = "linux")]
