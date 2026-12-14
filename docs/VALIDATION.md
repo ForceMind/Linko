@@ -2255,3 +2255,10 @@ Windows两个amd64 PE通过；Mac0.3.21 plist、图标原字节、bundle身份�
 - [PR #402](https://github.com/ForceMind/Linko/pull/402) 的官网源码 `d3531ca` 通过 [官网 Actions 47774585008](https://github.com/ForceMind/Linko/actions/runs/47774585008)，静态产物清单记录的构建提交为 `e299450cfb22f3251dde0dce7557407d087b3f6c`。Cloudflare Pages 生产部署 [81908919](https://81908919.linko-63e.pages.dev/) 与 [正式域名](https://linko.xincreates.com/) 和 [Pages 域名](https://linko-63e.pages.dev/) 均通过 11 份线上资源哈希、MIME、CSP、`nosniff` 与中文 404 回读。
 - 两条 GitHub 原链均无认证完整下载，HTTP 200。Windows 安装程序 35,616,608 字节，SHA-256 `482fecb49233f9003fb09c77b885a57b2c6bb894a308659d78f46e7828b7f335`。Mac DMG 49,952,394 字节，SHA-256 `eb3027212cd3c878fd42a902e723b9d819036186864fe4af04b79a891e11c32d`。摘要与公开附件、官网清单和 CI 原件一致。两条既有备用线路匿名 HEAD 均返回 HTTP 200。
 - Windows ↔ macOS 双机实测仍由用户按 #3/C06 验收。
+
+## 2026-12-14 官网 0.1.19 与 2326 双机验收包
+
+- [GitHub 预览 v2026.12.14-2326](https://github.com/ForceMind/Linko/releases/tag/v2026.12.14-2326) 标签指向 #428 的 e9cfe6ef13bd1e21b4c5f829919a76010a5af0c2，12 项检查通过。复用 [Actions 49321730067](https://github.com/ForceMind/Linko/actions/runs/49321730067) 原始安装文件和两份 SHA-256。
+- #402 官网 c9cff63 的[静态检查与构建](https://github.com/ForceMind/Linko/actions/runs/49350759889)通过，产物清单提交 6ca4ed37fb3826e3bdfc625241a653c4219b87dd。[正式站](https://linko.xincreates.com/)、[Pages](https://linko-63e.pages.dev/) 与[生产部署](https://a1601c9d.linko-63e.pages.dev/) 各 11 份资源摘要一致。
+- 正式首页原链匿名下载均 HTTP 200。Windows x64 EXE 36,509,730 字节，SHA-256 d3e8d19e7df6cb9fa783b4db77f083608b5b9cbed2f140c08d04d965a8c38a6f。Mac Apple 芯片 DMG 51,112,185 字节，SHA-256 34bba99a4f4801432c07b9cbbe96b6eade7ce253ca0cdd3d5544b24834376a06。两份摘要均与官网、公开附件和 Actions 原件一致。
+- 官网分支独立的 [Rust 审计](https://github.com/ForceMind/Linko/actions/runs/49350759911/job/151871080461) 失败，旧锁含 serde_json 1.0.154 和已撤回的 serde 1.0.229。发布应用的锁为 1.0.157 和 1.0.230，严格审计通过。未忽略告警，未用官网分支构建应用。双机 #3/C06 待验。
