@@ -10,6 +10,7 @@ extern "C" {
     fn linko_mac_cursor_begin(generation: u64, budget_ms: u32) -> bool;
     fn linko_mac_cursor_ready(generation: u64) -> bool;
     fn linko_mac_cursor_release(generation: u64) -> bool;
+    fn linko_mac_cursor_prepare_appkit();
     fn linko_mac_cursor_pump();
 }
 
@@ -125,6 +126,9 @@ pub async fn run(operation: impl Future<Output = Result<()>>) -> Result<()> {
         Ok(())
     })?;
     let guard = HostGuard(std::marker::PhantomData);
+    // SAFETY: the worker main thread was checked above. A failed warmup
+    // leaves the normal grant-time capability and foreground checks in place.
+    unsafe { linko_mac_cursor_prepare_appkit() };
     let result = tokio::select! {
         result = operation => result,
         () = pump() => unreachable!("the cursor pump runs until the session returns"),
