@@ -3342,3 +3342,9 @@ GitHub Actions 的回环会话覆盖轻微回程方向越界后仍能转发，�
 ## 双键盘与光标恢复同版验证
 
 从 #415 的 710b118 接入 #417 的 Mac 初始化调整及 #416 仅供托管 Windows 桌面执行的光标用例。在同一提交检查工作器显式协商、单端回退、按键归属、Mac 接管前准备与超期恢复、Windows 测试窗口隐藏与退出、三端回滚。以该候选的 Actions 日志为准。普通界面没有自动开启双键盘，Windows 原型未进入正式捕获，500 毫秒换手仍未放行。物理移动、后台应用、强退与双机验收仍归 #3/C06。
+
+## Windows 源端光标确认与恢复
+
+#419 复用原有捕获线程。接收 Granted 后，源端申请当前代次的窗口，回读光标已隐藏才返回 Committed。若先前输入留下无光标状态，先在命中自己的窗口且前台不变时确认可见，再隐藏。按代次撤回，正常拒绝只取消本次取权，无法确认恢复时继续阻断新取权。
+
+[故障回读](https://github.com/ForceMind/Linko/actions/runs/49250961837/job/151520611925) 在断网演练后报告 foreground=true、flags=0、handle=false。修正后的 [Windows 工作器](https://github.com/ForceMind/Linko/actions/runs/49252212177/job/151524859544) 在两种连接角色均有 grant=1、commit=1、tx=1，对应接收端 rx=1、apply=1、apply_fail=0。独立进程观察正常退出和强制结束后光标可见且可移动。最新拒绝回执与升级演练以 [#419 当前检查](https://github.com/ForceMind/Linko/pull/419/checks) 为准。上述为同一托管桌面的分段验证。物理双机、混合 DPI 和真实设备仍归 #3/C06。
