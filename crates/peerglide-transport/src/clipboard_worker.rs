@@ -651,8 +651,13 @@ mod tests {
 
     #[test]
     fn reconnecting_requires_a_new_clipboard_import_decision() -> Result<()> {
-        let source = Identity::generate()?;
-        let destination = Identity::generate()?;
+        let left = Identity::generate()?;
+        let right = Identity::generate()?;
+        reconnect_import(&left, &right)?;
+        reconnect_import(&right, &left)
+    }
+
+    fn reconnect_import(source: &Identity, destination: &Identity) -> Result<()> {
         let copy_identity = |identity: &Identity| Identity {
             certificate: identity.certificate.clone(),
             key: identity.key.clone(),
@@ -665,7 +670,7 @@ mod tests {
             let begin = |revision| {
                 let receiving = receive(
                     bind,
-                    copy_identity(&destination),
+                    copy_identity(destination),
                     source.certificate.clone(),
                     Some(revision),
                     mode,
@@ -676,7 +681,7 @@ mod tests {
                 };
                 let sending = send(
                     target,
-                    copy_identity(&source),
+                    copy_identity(source),
                     destination.certificate.clone(),
                     test_payload(mode),
                     false,
