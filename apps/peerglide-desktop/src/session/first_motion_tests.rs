@@ -720,7 +720,8 @@ async fn probe_source(
                             cursor: Some(cursor),
                         } if active == lease
                             && cursor.lease == lease
-                            && (jitter_sequence + 1..=jitter_sequence + 2).contains(&cursor.sequence) =>
+                            && (jitter_sequence + 1..=jitter_sequence + 2)
+                                .contains(&cursor.sequence) =>
                         {
                             return Ok(());
                         }
