@@ -1749,7 +1749,9 @@ mod tests {
         gate.0.shared_keyboard.store(shared, Ordering::Relaxed);
         gate.0.pointer_stop.store(true, Ordering::Relaxed);
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
-        assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
+        if shared {
+            assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
+        }
         let pointer_hold = Arc::new(HostedPointerHold::default());
         assert!(gate.0.hosted_pointer_hold.set(pointer_hold.clone()).is_ok());
         let wake = Arc::new(ReceiveWake::default());
@@ -1776,9 +1778,19 @@ mod tests {
             let epoch = driver.begin().await?;
             let cursor = ReceivePoint { x: 0.5, y: 0.5 };
             if !shared {
+                ensure!(!session.gate.admit_local_pointer(epoch));
+                ensure!(hosted_event(&wake, HostedInput::Motion).await?);
                 driver.pointer(epoch, cursor).await?;
                 driver.stop_pointer(epoch).await?;
+                ensure!(session.gate.admit_local_pointer(epoch));
+                ensure!(!hosted_event(&wake, HostedInput::Motion).await?);
+                let last = session.gate.pointer_activity();
+                ensure!(session.gate.pause_local_pointer(epoch, last));
+                ensure!(hosted_event(&wake, HostedInput::Motion).await?);
                 ensure!(driver.pointer(epoch, cursor).await == Err(ReceiveError::PointerStopped));
+                driver.resume_pointer(epoch).await?;
+                ensure!(!session.gate.admit_local_pointer(epoch));
+                ensure!(driver.pointer(epoch, cursor).await? == ReceiveAck::Submitted);
                 driver.release(epoch, None).await?;
                 await_retired(&driver, epoch).await?;
                 println!("Windows pointer stop without shared keyboard passed");

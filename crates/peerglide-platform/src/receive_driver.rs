@@ -95,6 +95,7 @@ mod implementation {
         phase: AtomicU8,
         instance: AtomicU64,
         generation: AtomicU64,
+        pointer_stopped: AtomicU64,
         admission_request: AtomicU64,
         retired_through: AtomicU64,
         recovery: AtomicU64,
@@ -110,6 +111,7 @@ mod implementation {
                 phase: AtomicU8::new(IDLE),
                 instance: AtomicU64::new(0),
                 generation: AtomicU64::new(0),
+                pointer_stopped: AtomicU64::new(0),
                 admission_request: AtomicU64::new(0),
                 retired_through: AtomicU64::new(0),
                 recovery: AtomicU64::new(0),
@@ -166,6 +168,10 @@ mod implementation {
     impl ReceiveControl {
         pub fn snapshot(&self, epoch: CaptureEpoch) -> ReceiveSnapshot {
             self.shared.snapshot(epoch)
+        }
+        pub(crate) fn pointer_stopped(&self, epoch: CaptureEpoch) -> bool {
+            self.shared.pointer_stopped.load(Ordering::Acquire) == epoch.generation
+                && self.snapshot(epoch) == ReceiveSnapshot::Active
         }
         /// CaptureSession keeps a clone after the Driver is taken, so shutdown can
         /// retain a final failure even after the receiving mode/epoch is no longer
@@ -230,6 +236,9 @@ mod implementation {
         StopPointer {
             epoch: CaptureEpoch,
         },
+        ResumePointer {
+            epoch: CaptureEpoch,
+        },
         Pointer {
             epoch: CaptureEpoch,
             point: ReceivePoint,
@@ -253,7 +262,9 @@ mod implementation {
         fn diagnostic_kind(&self) -> Option<ReceiveCommand> {
             match self {
                 Self::Begin => Some(ReceiveCommand::Begin),
-                Self::Pointer { .. } | Self::StopPointer { .. } => Some(ReceiveCommand::Pointer),
+                Self::Pointer { .. } | Self::StopPointer { .. } | Self::ResumePointer { .. } => {
+                    Some(ReceiveCommand::Pointer)
+                }
                 Self::Input { .. } => Some(ReceiveCommand::Input),
                 Self::Release { .. } => Some(ReceiveCommand::Release),
                 Self::Heartbeat { .. } => None,
@@ -263,7 +274,7 @@ mod implementation {
         fn epoch(&self) -> Option<CaptureEpoch> {
             match self {
                 Self::Begin => None,
-                Self::StopPointer { epoch } => Some(*epoch),
+                Self::StopPointer { epoch } | Self::ResumePointer { epoch } => Some(*epoch),
                 Self::Pointer { epoch, .. }
                 | Self::Input { epoch, .. }
                 | Self::Release { epoch, .. }
@@ -420,6 +431,20 @@ mod implementation {
                 _ => Err(ReceiveError::Invalid),
             }
         }
+        pub async fn resume_pointer(&mut self, epoch: CaptureEpoch) -> Result<(), ReceiveError> {
+            if !self.control.pointer_stopped(epoch) {
+                return Err(ReceiveError::Stale);
+            }
+            self.control
+                .shared
+                .pointer_stopped
+                .store(0, Ordering::Release);
+            match self.command(Kind::ResumePointer { epoch }).await? {
+                Reply::Ack(ReceiveAck::Submitted) if self.is_current(epoch) => Ok(()),
+                _ => Err(ReceiveError::Stale),
+            }
+        }
+
         /// Seal the receive epoch's pointer submissions, then wait for the
         /// Windows SDK or macOS tap receipt. Keys retain the same receive owner.
         /// No successful receipt can be used after this epoch retires.
@@ -446,6 +471,12 @@ mod implementation {
             })
             .await
             .unwrap_or(Err(ReceiveError::Timeout));
+            if result.is_ok() {
+                self.control
+                    .shared
+                    .pointer_stopped
+                    .store(epoch.generation, Ordering::Release);
+            }
             recovery.armed = !matches!(result, Ok(()) | Err(ReceiveError::Busy));
             result
         }
@@ -941,6 +972,18 @@ mod implementation {
                 reply,
             } = command;
             let result = match kind {
+                Kind::ResumePointer { epoch } => {
+                    if backend.pointer_stop_enabled()
+                        && self.data_guard(backend, epoch, request, expires, now)
+                        && self.active.as_mut().is_some_and(|active| {
+                            active.ledger.buttons == 0 && active.pointer_cutoff.take().is_some()
+                        })
+                    {
+                        Ok(Reply::Ack(ReceiveAck::Submitted))
+                    } else {
+                        Err(ReceiveError::Stale)
+                    }
+                }
                 Kind::StopPointer { epoch } => {
                     self.stop_pointer(backend, epoch, Stamp { request, expires }, now)
                 }
@@ -3226,6 +3269,9 @@ mod unsupported {
         stop: Arc<AtomicBool>,
     }
     impl ReceiveControl {
+        pub(crate) fn pointer_stopped(&self, _epoch: CaptureEpoch) -> bool {
+            false
+        }
         pub fn snapshot(&self, _epoch: CaptureEpoch) -> ReceiveSnapshot {
             ReceiveSnapshot::RecoveryRequired
         }
@@ -3262,6 +3308,12 @@ mod unsupported {
         }
         pub fn is_current(&self, _epoch: CaptureEpoch) -> bool {
             false
+        }
+        pub async fn resume_pointer(&mut self, _epoch: CaptureEpoch) -> Result<(), ReceiveError> {
+            Err(ReceiveError::Closed)
+        }
+        pub async fn stop_pointer(&mut self, _epoch: CaptureEpoch) -> Result<(), ReceiveError> {
+            Err(ReceiveError::Closed)
         }
         pub async fn begin(&mut self) -> Result<CaptureEpoch, ReceiveError> {
             Err(ReceiveError::Closed)

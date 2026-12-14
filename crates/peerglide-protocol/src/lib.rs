@@ -85,6 +85,36 @@ pub enum Message {
     Granted {
         lease: u64,
     },
+    /// Only on the authenticated input stream with mutual pointer_stop v1.
+    PointerStop {
+        lease: u64,
+        request: u64,
+    },
+    PointerStopped {
+        lease: u64,
+        request: u64,
+        accepted: bool,
+    },
+    PointerLocal {
+        lease: u64,
+        request: u64,
+    },
+    PointerReturn {
+        lease: u64,
+        request: u64,
+        attempt: u64,
+    },
+    PointerReady {
+        lease: u64,
+        request: u64,
+        attempt: u64,
+        position: Option<[f64; 2]>,
+    },
+    PointerResume {
+        request: u64,
+        attempt: u64,
+        cursor: Motion,
+    },
     Denied {
         lease: u64,
     },

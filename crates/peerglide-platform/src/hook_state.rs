@@ -93,7 +93,7 @@ impl HookState {
         } else {
             self.buttons.contains(&(index as u8))
         };
-        let protected = matches!(route, CaptureRoute::Receiving(_))
+        let protected = matches!(route, CaptureRoute::Receiving(epoch) if key || !self.gate.local_pointer(epoch))
             || (!route.remote() && self.suppressed_modifiers());
         if !down || !matches!(old, PairOwner::Empty) || held || !protected {
             return None;
@@ -109,8 +109,10 @@ impl HookState {
         }
         self.pairs.replace(key, index, PairOwner::Protected(route));
         self.update_held();
-        self.gate
-            .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
+        if key || !self.gate.0.pointer_stop.load(Ordering::Relaxed) {
+            self.gate
+                .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
+        }
         if key
             && index == 0x29
             && (self.physical_key_held(0xe0) || self.physical_key_held(0xe4))
@@ -293,9 +295,17 @@ impl HookState {
         self.scroll_routed(x, y, self.gate.snapshot())
     }
     pub(super) fn scroll_routed(&mut self, x: i16, y: i16, route: CaptureRoute) -> bool {
+        if matches!(route, CaptureRoute::Receiving(epoch) if self.gate.local_pointer(epoch)) {
+            return false;
+        }
         if matches!(route, CaptureRoute::Receiving(_))
             || (!route.remote() && self.suppressed_modifiers())
         {
+            if matches!(route, CaptureRoute::Receiving(_))
+                && self.gate.0.pointer_stop.load(Ordering::Relaxed)
+            {
+                return true;
+            }
             self.gate
                 .request_takeover(route, input_diagnostics::LeaseCount::InputTakeover);
             return true;
@@ -348,6 +358,19 @@ impl HookState {
             }
             // The probe observes eligibility without ending the current lease.
             return true;
+        }
+        if self.gate.0.pointer_stop.load(Ordering::Relaxed) {
+            if let Captured::Motion { dx, dy, .. } = event {
+                if dx.is_finite() && dy.is_finite() {
+                    self.gate
+                        .0
+                        .pointer_activity
+                        .store(now_ms(), Ordering::Release);
+                }
+            }
+            if let CaptureRoute::Receiving(epoch) = route {
+                return !self.gate.local_pointer(epoch);
+            }
         }
         if matches!(route, CaptureRoute::Receiving(_)) {
             self.gate

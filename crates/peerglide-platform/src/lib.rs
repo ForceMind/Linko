@@ -237,6 +237,17 @@ impl ReceiveDisplay {
         }
     }
 
+    pub fn bounds(&self) -> Option<display_layout::Bounds> {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            Some(self.target.display().bounds)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            None
+        }
+    }
+
     pub fn matches_snapshot(&self, snapshot: &display_layout::Layout) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -256,6 +267,8 @@ struct GateState {
     instance: u64,
     deadline: AtomicU64,
     primary_stamp: AtomicU64,
+    pointer_local: AtomicU64,
+    pointer_activity: AtomicU64,
     control: Arc<AtomicU64>,
     healthy: std::sync::atomic::AtomicBool,
     receive: OnceLock<ReceiveControl>,
@@ -346,6 +359,8 @@ impl Default for CaptureGate {
             instance,
             deadline: AtomicU64::new(0),
             primary_stamp: AtomicU64::new(0),
+            pointer_local: AtomicU64::new(0),
+            pointer_activity: AtomicU64::new(0),
             control: Arc::new(AtomicU64::new(if instance == 0 { STOPPED } else { 0 })),
             healthy: std::sync::atomic::AtomicBool::new(instance != 0),
             receive: OnceLock::new(),
@@ -368,6 +383,56 @@ impl Default for CaptureGate {
     }
 }
 impl CaptureGate {
+    /// Physical activity is coalesced outside the capture channel. No coordinates
+    /// or event payloads cross this boundary.
+    pub fn pointer_activity(&self) -> u64 {
+        self.0.pointer_activity.load(Ordering::Acquire)
+    }
+
+    pub fn local_pointer(&self, epoch: CaptureEpoch) -> bool {
+        self.0.pointer_local.load(Ordering::Acquire) == epoch.generation
+            && self.is_current(CaptureRoute::Receiving(epoch))
+            && self
+                .0
+                .receive
+                .get()
+                .is_some_and(|control| control.pointer_stopped(epoch))
+    }
+
+    /// Fence physical mouse movement before sampling the new remote anchor.
+    pub fn pause_local_pointer(&self, epoch: CaptureEpoch, last: u64) -> bool {
+        if !self.local_pointer(epoch) {
+            return false;
+        }
+        self.0.pointer_local.store(0, Ordering::Release);
+        let word = self.0.control.load(Ordering::Acquire);
+        if word & (IN_CALLBACK | COUNT) != 0 || self.pointer_activity() != last {
+            self.0
+                .pointer_local
+                .store(epoch.generation, Ordering::Release);
+            return false;
+        }
+        self.is_current(CaptureRoute::Receiving(epoch))
+    }
+
+    /// Publish only after stop_pointer has sealed this exact receive epoch.
+    pub fn admit_local_pointer(&self, epoch: CaptureEpoch) -> bool {
+        if epoch.generation == 0
+            || !self.is_current(CaptureRoute::Receiving(epoch))
+            || !self
+                .0
+                .receive
+                .get()
+                .is_some_and(|control| control.pointer_stopped(epoch))
+        {
+            return false;
+        }
+        self.0
+            .pointer_local
+            .store(epoch.generation, Ordering::Release);
+        self.local_pointer(epoch)
+    }
+
     fn epoch_from(&self, word: u64) -> CaptureEpoch {
         CaptureEpoch {
             instance: self.0.instance,
