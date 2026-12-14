@@ -402,8 +402,23 @@ impl App {
             self.peer_address_edit = Some(edit);
         }
     }
+    pub(super) fn save_device_permissions(&mut self, previous: Config) {
+        self.native_confirmation = false;
+        if let Err(error) = self.save_config() {
+            self.config = previous;
+            self.notice = error.to_string();
+        }
+    }
+
     pub(super) fn device_permissions(&mut self, ui: &mut egui::Ui) {
-        ui.strong("本机权限");
+        ui.horizontal(|ui| {
+            ui.strong("本机权限");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("×").on_hover_text("关闭").clicked() {
+                    self.device_tab = DeviceTab::Device;
+                }
+            });
+        });
         ui.weak("仅允许已核验的电脑控制本机。");
         ui.add_enabled_ui(
             self.idle_writable() && self.config.fingerprint.is_some() && !self.pairing_pending(),
@@ -412,36 +427,49 @@ impl App {
                 let receive = preference_switch(ui, &mut self.config.allow, "允许控制");
                 if receive.changed() {
                     self.config.shared_keyboard = false;
+                    self.config.pointer_handoff = false;
                 }
                 let shared = ui.add_enabled_ui(self.config.allow, |ui| {
                     preference_switch(ui, &mut self.config.shared_keyboard, "双键盘")
                 });
-                if receive.changed() || shared.inner.changed() {
-                    self.native_confirmation = false;
-                    if let Err(error) = self.save_config() {
-                        self.config = previous;
-                        self.notice = error.to_string();
-                    }
+                let handoff = ui.add_enabled_ui(self.config.allow, |ui| {
+                    preference_switch(ui, &mut self.config.pointer_handoff, "鼠标换手")
+                });
+                if receive.changed() || shared.inner.changed() || handoff.inner.changed() {
+                    self.save_device_permissions(previous);
                 }
             },
         );
-        ui.weak("双键盘跟随鼠标。两端都开启后，下次连接生效。");
+        if self.config.allow {
+            ui.weak("空闲 0.5 秒后可接手，拖动时不切换。");
+        }
+        ui.separator();
+        if self.config.fingerprint.is_none() {
+            ui.weak("先添加并核验另一台电脑。");
+        } else if !self.config.allow {
+            ui.weak("先允许控制。");
+        } else if self.child.is_none() {
+            ui.weak("双方开启后，下次连接生效。");
+        }
         if self.child.is_some()
             && self.active_mode == Some(SessionMode::Native)
             && self.config.allow
-            && ui.button("撤回接收许可并停止协同").clicked()
+            && ui
+                .button(egui::RichText::new("撤回许可并停止协同").color(ui.visuals().error_fg_color))
+                .clicked()
         {
             self.config.allow = false;
             self.config.shared_keyboard = false;
+            self.config.pointer_handoff = false;
             self.stop();
             let result = self.save_config();
             self.feedback(result, "接收许可已撤回，正在结束原有会话。");
         }
-        ui.add_space(16.0);
-        ui.separator();
-        ui.strong("更多协作方式");
-        ui.label("文件和剪贴板共享需要两端各自确认。");
-        if ui.button("打开文件与剪贴板").clicked() {
+        if ui
+            .link("文件与剪贴板")
+            .on_hover_text("文件和剪贴板共享需要两端各自确认。")
+            .clicked()
+        {
             self.device_tab = DeviceTab::Device;
             self.navigate_to(Page::Transfers);
         }
@@ -1045,6 +1073,7 @@ impl App {
                             let old = self.config.clone();
                             self.config.allow = self.wizard_allow;
                             self.config.shared_keyboard &= self.wizard_allow;
+                            self.config.pointer_handoff &= self.wizard_allow;
                             let result = self.save_config();
                             let success = result.is_ok();
                             if !success {
@@ -1183,6 +1212,9 @@ impl App {
                 };
                 if !routed && self.config.allow && self.config.shared_keyboard {
                     ui.label("双键盘已选。双方开启后，控制另一台时两把键盘都向该屏幕输入。");
+                }
+                if !routed && self.config.allow && self.config.pointer_handoff {
+                    ui.label("双方开启鼠标换手后，另一只鼠标可在当前鼠标空闲半秒后接手。");
                 }
                 for point in points {
                     safety_point(ui, point);

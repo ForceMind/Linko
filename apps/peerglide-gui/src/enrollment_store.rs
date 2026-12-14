@@ -96,7 +96,11 @@ fn validate(proposal: &Proposal) -> Result<()> {
     }
     let fingerprint = proposal.next_peer.as_deref().map(transport::fingerprint);
     anyhow::ensure!(
-        next.fingerprint == fingerprint && !next.allow && !next.shared_keyboard && !next.native,
+        next.fingerprint == fingerprint
+            && !next.allow
+            && !next.shared_keyboard
+            && !next.pointer_handoff
+            && !next.native,
         "登记收尾记录与证书或关闭授权状态不一致，原件已保留"
     );
     if let Some(peer) = &proposal.next_peer {

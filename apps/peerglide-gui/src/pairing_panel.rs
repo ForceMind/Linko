@@ -249,6 +249,7 @@ impl Panel {
         };
         next.allow = false;
         next.shared_keyboard = false;
+        next.pointer_handoff = false;
         next.native = false;
         next.reconnect = false;
         next.listen = connect.is_none();

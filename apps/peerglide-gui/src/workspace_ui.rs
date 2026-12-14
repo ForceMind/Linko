@@ -336,6 +336,7 @@ impl App {
             spinner_head: head,
         };
         let local_response = canvas_screen(ui, &devices, local_screen);
+        self.record_layout_control("local_screen", &local_response, ui.clip_rect());
         if local_response.clicked() {
             self.workspace_peer_selected = false;
             self.context_menu = None;
@@ -349,7 +350,7 @@ impl App {
         if self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open {
             let popup = egui::Area::new(context_control_id("local-permissions"))
                 .order(egui::Order::Middle)
-                .fixed_pos(local.center())
+                .fixed_pos(local.right_top() + egui::vec2(8.0, 0.0))
                 .constrain_to(ui.clip_rect())
                 .show(ui.ctx(), |ui| {
                     card(ui).inner_margin(14.0).show(ui, |ui| {
@@ -2498,6 +2499,7 @@ mod tests {
             "nav_shortcuts",
             "nav_settings",
             "add_device",
+            "local_screen",
             "primary_action",
         ] {
             let rect = report["controls"][key]
