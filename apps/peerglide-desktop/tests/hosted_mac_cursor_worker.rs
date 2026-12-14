@@ -196,6 +196,7 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
             input_hello::Offers {
                 diagnostics: false,
                 shared_keyboard: mutual,
+                pointer_stop: false,
             },
         )?,
     )

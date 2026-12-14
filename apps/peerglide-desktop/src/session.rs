@@ -371,6 +371,7 @@ pub(super) struct SessionControls<'a> {
     pub peer_diagnostics: bool,
     /// An explicit, mutual keyboard-sharing offer on this authenticated session.
     pub shared_keyboard: bool,
+    pub pointer_stop: bool,
     pub layout: Option<&'a super::layout_control::Controller>,
     pub file_drop: Option<super::file_drop_control::Config<'a>>,
     pub receive_display: Option<std::sync::Arc<platform::ReceiveDisplay>>,
@@ -421,6 +422,7 @@ pub(super) async fn run_with_diagnostics(
         diagnostic_output,
         peer_diagnostics,
         shared_keyboard,
+        pointer_stop,
         layout,
         file_drop,
         receive_display,
@@ -498,12 +500,13 @@ pub(super) async fn run_with_diagnostics(
     }
     let mut display_change = Box::pin(watch_display_layout(topology.as_ref()));
     let mut capture = if native {
-        match platform::capture_with_keyboard_mode(
+        match platform::capture_with_input_modes(
             itx,
             peer.clone(),
             diagnostics.cloned(),
             receive_display,
             shared_keyboard && allow,
+            pointer_stop && allow,
         ) {
             Ok(capture) => Some(capture),
             Err(error) => {

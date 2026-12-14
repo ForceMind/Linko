@@ -593,6 +593,9 @@ mod implementation {
         /// Include every suppressed modifier domain (old source Remote as well as
         /// new receiver Consumed), not only the current Receiving pair table.
         fn consumed_modifiers_held(&self) -> bool;
+        fn pointer_stop_enabled(&self) -> bool {
+            false
+        }
         fn shared_keyboard(&self) -> bool {
             false
         }
@@ -1115,7 +1118,7 @@ mod implementation {
                 return Err(ReceiveError::Stale);
             }
             let active = self.active.as_mut().ok_or(ReceiveError::Stale)?;
-            if active.keyboard.is_none() || active.ledger.buttons != 0 {
+            if !backend.pointer_stop_enabled() || active.ledger.buttons != 0 {
                 return Err(ReceiveError::Busy);
             }
             let cutoff = match active.pointer_cutoff {

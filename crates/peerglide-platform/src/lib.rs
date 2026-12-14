@@ -268,6 +268,8 @@ struct GateState {
     #[cfg(any(windows, target_os = "macos"))]
     shared_keyboard: std::sync::atomic::AtomicBool,
     #[cfg(any(windows, target_os = "macos"))]
+    pointer_stop: std::sync::atomic::AtomicBool,
+    #[cfg(any(windows, target_os = "macos"))]
     receive_display: OnceLock<Arc<ReceiveDisplay>>,
     return_pending: std::sync::atomic::AtomicBool,
     routed_target: OnceLock<RoutedTarget>,
@@ -355,6 +357,8 @@ impl Default for CaptureGate {
             mouse_handoff_probe: OnceLock::new(),
             #[cfg(any(windows, target_os = "macos"))]
             shared_keyboard: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(windows, target_os = "macos"))]
+            pointer_stop: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(windows, target_os = "macos"))]
             receive_display: OnceLock::new(),
             return_pending: std::sync::atomic::AtomicBool::new(false),
@@ -1413,7 +1417,7 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
             .enter_receiving()
             .ok_or(NativeFailure::BeforeSubmission)?;
         #[cfg(target_os = "macos")]
-        if self.shared_keyboard() {
+        if self.pointer_stop_enabled() {
             self.gate
                 .0
                 .pointer_receipt
@@ -1430,6 +1434,9 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
     }
     fn consumed_modifiers_held(&self) -> bool {
         native::suppressed_modifiers_held()
+    }
+    fn pointer_stop_enabled(&self) -> bool {
+        self.gate.0.pointer_stop.load(Ordering::Relaxed)
     }
     fn shared_keyboard(&self) -> bool {
         self.gate.0.shared_keyboard.load(Ordering::Relaxed)
@@ -1692,13 +1699,34 @@ pub fn capture_with_keyboard_mode(
     receive_display: Option<Arc<ReceiveDisplay>>,
     shared_keyboard: bool,
 ) -> Result<CaptureSession> {
+    capture_with_input_modes(
+        tx,
+        target,
+        diagnostics,
+        receive_display,
+        shared_keyboard,
+        false,
+    )
+}
+
+/// Independent modes for the existing authenticated receive owner.
+pub fn capture_with_input_modes(
+    tx: CaptureEventSender,
+    target: InputCapabilities,
+    diagnostics: Option<Arc<input_diagnostics::InputDiagnostics>>,
+    receive_display: Option<Arc<ReceiveDisplay>>,
+    shared_keyboard: bool,
+    pointer_stop: bool,
+) -> Result<CaptureSession> {
     let gate = CaptureGate::default();
     #[cfg(any(windows, target_os = "macos"))]
     gate.0
         .shared_keyboard
         .store(shared_keyboard, Ordering::Relaxed);
+    #[cfg(any(windows, target_os = "macos"))]
+    gate.0.pointer_stop.store(pointer_stop, Ordering::Relaxed);
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = shared_keyboard;
+    let _ = (shared_keyboard, pointer_stop);
     capture_with_gate(tx, target, diagnostics, receive_display, gate)
 }
 
