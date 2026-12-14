@@ -61,6 +61,12 @@ impl Panel {
         let before = info()?;
         let front = GetForegroundWindow();
         if front.is_null() || before.flags != CURSOR_SHOWING || before.hCursor.is_null() {
+            eprintln!(
+                "Windows cursor admission: foreground={} flags={} handle={}",
+                !front.is_null(),
+                before.flags,
+                !before.hCursor.is_null()
+            );
             return None;
         }
         let point = before.ptScreenPos;
@@ -93,6 +99,7 @@ impl Panel {
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if GetForegroundWindow() != front || WindowFromPoint(info()?.ptScreenPos) != hwnd {
+            eprintln!("Windows cursor admission: panel missed or focus changed");
             return None;
         }
         SetCursor(null_mut());
@@ -162,6 +169,7 @@ pub(super) fn acquire(gate: &CaptureGate, epoch: CaptureEpoch) -> bool {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    eprintln!("Windows cursor admission: expired or cancelled");
     false
 }
 
@@ -179,6 +187,16 @@ pub(super) fn restored(gate: &CaptureGate) -> bool {
         std::thread::sleep(Duration::from_millis(2));
     }
     true
+}
+
+fn parked() -> bool {
+    // SAFETY: the capture thread runs in the same PMv2 space as pointer().
+    unsafe {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point) != 0
+            && point.x.abs_diff(GetSystemMetrics(SM_CXSCREEN) / 2) <= 2
+            && point.y.abs_diff(GetSystemMetrics(SM_CYSCREEN) / 2) <= 2
+    }
 }
 
 #[derive(Default)]
@@ -199,6 +217,10 @@ impl Owner {
         };
         if !stopping && gate.remote_live() == Some(epoch) {
             if self.panel.is_none() && token & 1 == 0 {
+                // Wait for the submitted parking motion to reach the desktop.
+                if !parked() {
+                    return;
+                }
                 // SAFETY: called from the hook owner's ordinary message loop,
                 // never inside a hook callback or with STATE borrowed.
                 self.panel = unsafe { Panel::open() };
@@ -212,6 +234,15 @@ impl Owner {
                 }
                 if token & 1 == 0 && now_ms().saturating_sub(panel.since) < 50 {
                     return;
+                }
+                if let Some(s) = info() {
+                    eprintln!(
+                        "Windows cursor lost: flags={} handle={} hit={} foreground={}",
+                        s.flags,
+                        !s.hCursor.is_null(),
+                        unsafe { WindowFromPoint(s.ptScreenPos) == panel.hwnd },
+                        unsafe { GetForegroundWindow() == panel.front }
+                    );
                 }
             }
         }
