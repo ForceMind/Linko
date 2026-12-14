@@ -124,6 +124,14 @@ public:
         panel_.hidesOnDeactivate = NO;
         panel_.level = NSPopUpMenuWindowLevel;
         [panel_ orderFrontRegardless];
+        // A hit test can succeed synchronously before the panel has processed
+        // its first display and cursor update. Flush those before hiding,
+        // inside the original admission budget and before rechecking focus.
+        [panel_ displayIfNeeded];
+        [NSApp updateWindows];
+        if (monotonicTime() < deadline) {
+            runAppKitTurn(0.005);
+        }
 
         while (focusPreserved() && !ownsCursorPoint() && monotonicTime() < deadline) {
             runAppKitTurn(0.005);
@@ -153,7 +161,14 @@ public:
         // Give WindowServer a frame to present after changing cursor visibility.
         panel_.contentView.needsDisplay = YES;
         [panel_ displayIfNeeded];
-        const bool hidden = waitForVisibility(false, deadline, true);
+        VisibilityObservation observation;
+        const bool hidden = waitForVisibility(false, deadline, true, &observation);
+        if (!hidden) {
+            std::fprintf(stderr, "mac_cursor_hide samples=%u visible_samples=%u transitions=%u "
+                         "last_visible=%d panel_hit=%d\n", observation.samples,
+                         observation.visibleSamples, observation.transitions,
+                         observation.last, ownsCursorPoint());
+        }
         const FocusObservation hiddenFocus = observeFocus();
         const bool front = hiddenFocus.preserved();
         if (!front) {
