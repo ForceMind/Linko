@@ -23,6 +23,8 @@ const SHOTS: &[&str] = &[
     "peerglide-sharing-clipboard-linux-compact.png",
     "peerglide-sharing-audio-linux-compact.png",
     "peerglide-clipboard-consent-preview-compact.png",
+    "peerglide-workspace-permissions-paired-compact.png",
+    "peerglide-workspace-permissions-handoff-compact.png",
 ];
 
 struct Peer {
@@ -181,6 +183,21 @@ fn capture_file_settings_and_recovery_review() -> Result<()> {
                     sender.app.navigate_to(Page::Clipboard);
                 }
                 7 => sender.app.navigate_to(Page::Audio),
+                9 => {
+                    sender.app.navigate_to(Page::Displays);
+                    sender.app.device_tab = crate::DeviceTab::Permissions;
+                    anyhow::ensure!(sender.app.idle_writable());
+                    anyhow::ensure!(!sender.app.config.allow && !sender.app.config.pointer_handoff);
+                }
+                10 => {
+                    let previous = sender.app.config.clone();
+                    sender.app.config.allow = true;
+                    sender.app.config.pointer_handoff = true;
+                    sender.app.save_device_permissions(previous);
+                    anyhow::ensure!(sender.app.config.pointer_handoff);
+                    anyhow::ensure!(!sender.app.config.shared_keyboard);
+                    anyhow::ensure!(sender.app.child.is_none());
+                }
                 _ => {}
             }
             last = Some(index);
