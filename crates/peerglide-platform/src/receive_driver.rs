@@ -227,7 +227,6 @@ mod implementation {
 
     enum Kind {
         Begin,
-        #[cfg(windows)]
         StopPointer {
             epoch: CaptureEpoch,
         },
@@ -264,7 +263,6 @@ mod implementation {
         fn epoch(&self) -> Option<CaptureEpoch> {
             match self {
                 Self::Begin => None,
-                #[cfg(windows)]
                 Self::StopPointer { epoch } => Some(*epoch),
                 Self::Pointer { epoch, .. }
                 | Self::Input { epoch, .. }
@@ -276,7 +274,6 @@ mod implementation {
     enum Reply {
         Begun(CaptureEpoch),
         Ack(ReceiveAck),
-        #[cfg(windows)]
         PointerStopped(bool),
     }
     struct Command {
@@ -331,14 +328,12 @@ mod implementation {
         }
     }
 
-    #[cfg(windows)]
     struct RecoverPointerOnDrop {
         control: ReceiveControl,
         epoch: CaptureEpoch,
         armed: bool,
     }
 
-    #[cfg(windows)]
     impl Drop for RecoverPointerOnDrop {
         fn drop(&mut self) {
             if self.armed {
@@ -426,9 +421,8 @@ mod implementation {
             }
         }
         /// Seal the receive epoch's pointer submissions, then wait for the
-        /// Windows injector's SDK receipt. Keys retain the same receive owner.
+        /// Windows SDK or macOS tap receipt. Keys retain the same receive owner.
         /// No successful receipt can be used after this epoch retires.
-        #[cfg(windows)]
         pub async fn stop_pointer(&mut self, epoch: CaptureEpoch) -> Result<(), ReceiveError> {
             if !self.is_current(epoch) {
                 return Err(ReceiveError::Stale);
@@ -612,11 +606,9 @@ mod implementation {
         /// transitions and fenced earlier effects before handing held keys back.
         fn transfer_shared_keys(&mut self, _epoch: CaptureEpoch, _retained: &Keys) {}
         fn pointer(&mut self, point: ReceivePoint) -> Result<(), NativeFailure>;
-        #[cfg(windows)]
         fn pointer_cutoff(&self) -> Result<u64, NativeFailure> {
             Err(NativeFailure::BeforeSubmission)
         }
-        #[cfg(windows)]
         fn pointer_complete(&self, _cutoff: u64) -> Result<bool, NativeFailure> {
             Err(NativeFailure::BeforeSubmission)
         }
@@ -946,7 +938,6 @@ mod implementation {
                 reply,
             } = command;
             let result = match kind {
-                #[cfg(windows)]
                 Kind::StopPointer { epoch } => {
                     self.stop_pointer(backend, epoch, Stamp { request, expires }, now)
                 }
@@ -1113,7 +1104,6 @@ mod implementation {
                 let _ = reply.send(result);
             }
         }
-        #[cfg(windows)]
         fn stop_pointer(
             &mut self,
             backend: &impl ReceiveBackend,

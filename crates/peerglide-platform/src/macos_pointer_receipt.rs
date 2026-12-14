@@ -1,4 +1,4 @@
-//! Test-only observation of pointer events at the existing macOS event tap.
+//! Observation of pointer events at the existing macOS event tap.
 use crate::CaptureEpoch;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -15,7 +15,7 @@ pub(super) struct Probe {
 #[derive(Clone, Copy)]
 pub(super) struct Receipt {
     epoch: CaptureEpoch,
-    ordinal: u32,
+    pub(super) ordinal: u32,
 }
 
 impl Probe {

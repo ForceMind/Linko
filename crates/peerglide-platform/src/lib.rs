@@ -26,8 +26,8 @@ mod hook_state;
 #[cfg(any(windows, test))]
 mod inject_thread;
 pub mod input_diagnostics;
-#[cfg(all(test, target_os = "macos"))]
-mod macos_pointer_receipt_probe;
+#[cfg(target_os = "macos")]
+mod macos_pointer_receipt;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod mouse_handoff_probe;
 #[cfg(any(windows, target_os = "macos"))]
@@ -259,8 +259,8 @@ struct GateState {
     control: Arc<AtomicU64>,
     healthy: std::sync::atomic::AtomicBool,
     receive: OnceLock<ReceiveControl>,
-    #[cfg(all(test, target_os = "macos"))]
-    hosted_pointer_receipt: OnceLock<Arc<macos_pointer_receipt_probe::Probe>>,
+    #[cfg(target_os = "macos")]
+    pointer_receipt: OnceLock<Arc<macos_pointer_receipt::Probe>>,
     #[cfg(all(test, windows))]
     hosted_pointer_hold: OnceLock<Arc<windows::HostedPointerHold>>,
     #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -347,8 +347,8 @@ impl Default for CaptureGate {
             control: Arc::new(AtomicU64::new(if instance == 0 { STOPPED } else { 0 })),
             healthy: std::sync::atomic::AtomicBool::new(instance != 0),
             receive: OnceLock::new(),
-            #[cfg(all(test, target_os = "macos"))]
-            hosted_pointer_receipt: OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            pointer_receipt: OnceLock::new(),
             #[cfg(all(test, windows))]
             hosted_pointer_hold: OnceLock::new(),
             #[cfg(all(test, any(windows, target_os = "macos")))]
@@ -1412,9 +1412,13 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
             .gate
             .enter_receiving()
             .ok_or(NativeFailure::BeforeSubmission)?;
-        #[cfg(all(test, target_os = "macos"))]
-        if let Some(probe) = self.gate.0.hosted_pointer_receipt.get() {
-            probe.open(epoch);
+        #[cfg(target_os = "macos")]
+        if self.shared_keyboard() {
+            self.gate
+                .0
+                .pointer_receipt
+                .get_or_init(|| Arc::new(macos_pointer_receipt::Probe::new()))
+                .open(epoch);
         }
         Ok(epoch)
     }
@@ -1512,6 +1516,39 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
                 GuardFailure::Epoch => Count::GuardEpoch,
                 GuardFailure::Modifiers => Count::GuardModifiers,
             });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn pointer_cutoff(
+        &self,
+    ) -> std::result::Result<u64, peerglide_actions::execution::NativeFailure> {
+        use peerglide_actions::execution::NativeFailure;
+        let epoch = self.gate.receiving_epoch().ok_or(NativeFailure::TargetLost)?;
+        let tap = self
+            .gate
+            .0
+            .pointer_receipt
+            .get()
+            .ok_or(NativeFailure::BeforeSubmission)?;
+        Ok(tap.latest(epoch).map_or(0, |r| u64::from(r.ordinal)))
+    }
+    #[cfg(target_os = "macos")]
+    fn pointer_complete(
+        &self,
+        cutoff: u64,
+    ) -> std::result::Result<bool, peerglide_actions::execution::NativeFailure> {
+        use peerglide_actions::execution::NativeFailure;
+        let epoch = self.gate.receiving_epoch().ok_or(NativeFailure::TargetLost)?;
+        let tap = self
+            .gate
+            .0
+            .pointer_receipt
+            .get()
+            .ok_or(NativeFailure::BeforeSubmission)?;
+        match tap.latest(epoch) {
+            Some(r) if u64::from(r.ordinal) == cutoff => Ok(tap.observed(r)),
+            None if cutoff == 0 => Ok(true),
+            _ => Err(NativeFailure::TargetLost),
         }
     }
     #[cfg(windows)]
