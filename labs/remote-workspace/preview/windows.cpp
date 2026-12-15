@@ -212,7 +212,7 @@ public:
                 try {
                     capture(stopToken, source);
                 } catch (hresult_error const& error) {
-#ifdef LINKO_RW03_CI
+#if defined(LINKO_RW03_CI) || defined(LINKO_RW04_CAPTURE)
                     std::fprintf(stderr, "WGC HRESULT 0x%08X\n", static_cast<unsigned>(error.code().value));
 #else
                     static_cast<void>(error);

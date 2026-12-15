@@ -64,6 +64,23 @@ void pump() {
     }
 }
 
+bool matchesTile(COLORREF pixel, int i, int pattern) {
+    const auto expected = colors[(i + pattern) % 4];
+    return pixel != CLR_INVALID && std::abs(GetRValue(pixel) - GetRValue(expected)) < 40
+        && std::abs(GetGValue(pixel) - GetGValue(expected)) < 40
+        && std::abs(GetBValue(pixel) - GetBValue(expected)) < 40;
+}
+
+bool matchesPixels(const unsigned char* bgra, int cx, int cy, int pattern) {
+    for (int i = 0; i < 4; ++i) {
+        const int x = cx / 4 + i % 2 * (cx / 2);
+        const int y = cy / 4 + i / 2 * (cy / 2);
+        const auto* p = bgra + 4 * (y * cx + x);
+        if (!matchesTile(RGB(p[2], p[1], p[0]), i, pattern)) return false;
+    }
+    return true;
+}
+
 bool readback(HWND target, int pattern) {
     if (!RedrawWindow(target, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW)) return false;
     auto dc = GetDC(target);
@@ -75,10 +92,7 @@ bool readback(HWND target, int pattern) {
         if (pattern < 0) {
             matches &= pixel == RGB(0, 0, 0);
         } else {
-            const auto expected = colors[(i + pattern) % 4];
-            matches &= pixel != CLR_INVALID && std::abs(GetRValue(pixel) - GetRValue(expected)) < 40
-                && std::abs(GetGValue(pixel) - GetGValue(expected)) < 40
-                && std::abs(GetBValue(pixel) - GetBValue(expected)) < 40;
+            matches &= matchesTile(pixel, i, pattern);
         }
     }
     ReleaseDC(target, dc);
@@ -96,12 +110,13 @@ int exercise(void* context, Exchange exchange) {
     Screen input{}, output{};
     input.source = true;
     const auto create = [&](Screen& screen, int x, int cx, int cy) {
-        return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST, type.lpszClassName,
-            L"Linko RW04", WS_POPUP | WS_VISIBLE, x, 40, cx, cy,
+        const DWORD style = screen.source ? WS_OVERLAPPEDWINDOW : WS_POPUP;
+        return CreateWindowExW(WS_EX_TOPMOST, type.lpszClassName,
+            L"Linko RW04", style | WS_VISIBLE, x, 40, cx, cy,
             nullptr, nullptr, instance, &screen);
     };
-    Window source{create(input, 20, 256, 192)};
-    Window target{create(output, 430, width, height)};
+    Window source{create(input, 10, 320, 240)};
+    Window target{create(output, 480, width, height)};
     if (!source.handle || !target.handle || !readback(target.handle, -1)) return 12;
     UpdateWindow(source.handle);
     DWORD pid{};
@@ -109,30 +124,43 @@ int exercise(void* context, Exchange exchange) {
     if (pid != GetCurrentProcessId() || tid != GetCurrentThreadId()) return 13;
     Preview capture;
     capture.start({source.handle, pid, tid, title(source.handle)});
+    int firstWidth = 0;
     for (int stage = 0; stage < 2; ++stage) {
         input.pattern = stage;
-        const int cx = stage == 0 ? 256 : 384;
-        const int cy = stage == 0 ? 192 : 288;
+        const int cx = stage == 0 ? 320 : 448;
+        const int cy = stage == 0 ? 240 : 336;
         if (!SetWindowPos(source.handle, nullptr, 0, 0, cx, cy,
                           SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) return 14;
         RedrawWindow(source.handle, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         bool seen = false;
+        int sampled = 0, supplied = 0, decoded = 0, matched = 0;
         const auto deadline = Clock::now() + 8s;
         while (!seen && Clock::now() < deadline) {
             pump();
             auto frame = capture.view().second;
-            if (frame && frame->width == cx && frame->height == cy) {
+            if (frame) ++sampled;
+            // WGC excludes invisible resize borders from the outer window.
+            // Require a real dimension change and the new source pattern.
+            if (frame && frame->width > firstWidth &&
+                matchesPixels(reinterpret_cast<const unsigned char*>(frame->pixels.data()),
+                              frame->width, frame->height, stage)) {
+                ++supplied;
                 const auto* bgra = reinterpret_cast<const unsigned char*>(frame->pixels.data());
-                int result = exchange(context, bgra, cx, cy, output.pixels.data());
+                int result = exchange(context, bgra, frame->width, frame->height, output.pixels.data());
                 if (result < 0) return 15;
                 if (result > 0) {
+                    ++decoded;
+                    if (matchesPixels(output.pixels.data(), width, height, stage)) ++matched;
                     output.showing = true;
                     seen = readback(target.handle, stage);
+                    if (seen) firstWidth = frame->width;
                 }
             }
             std::this_thread::sleep_for(40ms);
         }
-        if (!seen) return 16 + stage;
+        std::printf("WGC stage %d: sampled=%d supplied=%d decoded=%d matched=%d displayed=%d\n",
+                    stage, sampled, supplied, decoded, matched, seen ? 1 : 0);
+        if (!seen || !matched) return 16 + stage;
     }
     output.showing = false;
     output.pixels.fill(0);
