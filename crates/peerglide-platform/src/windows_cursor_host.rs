@@ -12,6 +12,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub(super) static REJECT_NEXT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+pub(super) static DEFER_BASELINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 const CLASS: *const u16 = windows_sys::w!("LinkoActiveSourceCursor");
 
 fn info() -> Option<CURSORINFO> {
@@ -30,7 +34,7 @@ unsafe extern "system" fn panel_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_SETCURSOR && wparam == hwnd as usize && lparam as u16 == HTCLIENT as u16 {
-        SetCursor(null_mut());
+        // Keep the owner's current selection during both baseline and hide.
         return 1;
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
@@ -41,6 +45,7 @@ struct Panel {
     front: HWND,
     previous: HCURSOR,
     since: u64,
+    waiting: bool,
 }
 
 impl Panel {
@@ -92,6 +97,7 @@ impl Panel {
             front,
             previous: before.hCursor,
             since: now_ms(),
+            waiting: before.flags != CURSOR_SHOWING || before.hCursor.is_null(),
         };
         // Zero alpha would also remove the window from hit testing.
         if SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) == 0 {
@@ -105,25 +111,68 @@ impl Panel {
         // A preceding key or desktop transition can leave no cursor at all.
         // Establish a visible client cursor on our own window before hiding
         // it. Never count an inherited hidden state as a successful handoff.
-        if before.flags != CURSOR_SHOWING || before.hCursor.is_null() {
+        #[cfg(test)]
+        if DEFER_BASELINE.load(Ordering::Acquire) {
+            panel.waiting = true;
+        }
+        if panel.waiting {
             let arrow = LoadCursorW(null_mut(), IDC_ARROW);
             if arrow.is_null() {
                 return None;
             }
-            SetCursor(arrow);
-            let baseline = info()?;
-            if baseline.flags != CURSOR_SHOWING || baseline.hCursor != arrow {
-                eprintln!("Windows cursor admission: client cursor unavailable");
-                return None;
-            }
             panel.previous = arrow;
-        }
-        SetCursor(null_mut());
-        #[cfg(test)]
-        if REJECT_NEXT.swap(false, Ordering::AcqRel) {
+        } else if !panel.hide() {
             return None;
         }
         Some(panel)
+    }
+
+    fn hide(&mut self) -> bool {
+        self.waiting = false;
+        self.since = now_ms();
+        // SAFETY: the owner just verified the hit and foreground.
+        unsafe { SetCursor(null_mut()) };
+        #[cfg(test)]
+        {
+            !REJECT_NEXT.swap(false, Ordering::AcqRel)
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        if !self.waiting {
+            return true;
+        }
+        if now_ms().saturating_sub(self.since) >= 50 {
+            eprintln!("Windows cursor admission: client cursor unavailable");
+            return false;
+        }
+        // SAFETY: the window and shared arrow belong to this message loop.
+        let owns = |s: CURSORINFO| unsafe {
+            s.flags != CURSOR_SUPPRESSED
+                && WindowFromPoint(s.ptScreenPos) == self.hwnd
+                && GetForegroundWindow() == self.front
+        };
+        if !info().is_some_and(owns) {
+            return false;
+        }
+        unsafe { SetCursor(self.previous) };
+        #[cfg(test)]
+        if DEFER_BASELINE.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        let Some(state) = info() else {
+            return false;
+        };
+        if !owns(state) {
+            return false;
+        }
+        // Pump messages before another observation. A pending baseline
+        // cannot acknowledge the request, even when the cursor is null.
+        state.flags != CURSOR_SHOWING || state.hCursor != self.previous || self.hide()
     }
 
     fn hidden(&self) -> bool {
@@ -221,6 +270,15 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn wait_ms(&self) -> u32 {
+        // The ordinary idle wait would consume the entire baseline deadline.
+        if self.panel.as_ref().is_some_and(|panel| panel.waiting) {
+            5
+        } else {
+            50
+        }
+    }
+
     pub(super) fn tick(&mut self, gate: &CaptureGate, stopping: bool) {
         let slot = &gate.0.cursor_request;
         let token = slot.load(Ordering::Acquire);
@@ -241,7 +299,13 @@ impl Owner {
                 // never inside a hook callback or with STATE borrowed.
                 self.panel = unsafe { Panel::open() };
             }
+            if self.panel.as_mut().is_some_and(|panel| !panel.advance()) {
+                drop(self.panel.take());
+            }
             if let Some(panel) = &self.panel {
+                if panel.waiting {
+                    return;
+                }
                 if panel.hidden() && gate.remote_live() == Some(epoch) {
                     if token & 1 == 0 && now_ms().saturating_sub(panel.since) >= 20 {
                         slot.store(token | 1, Ordering::Release);

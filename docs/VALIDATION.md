@@ -3384,3 +3384,9 @@ GitHub Actions 的回环会话覆盖轻微回程方向越界后仍能转发，�
 - #432 副屏在启动和拖放前重新确认，覆盖原点相同但屏幕标识、缩放、旋转或范围变化。#433 在合成麦克风会话检查空闲时到期和缓冲播放权限。#434 在 Wayland 模型上先送移动再送较早的按键，检查位置恢复和拖动保护。
 
 集成以当前提交的 Actions 结果为准。排队、取消及跳过不视为通过。Windows/macOS 实机、蓝牙、USB、混合 DPI、真实麦克风和 Wayland 合成器均未据此验收。
+
+### C02 与双键盘断开回归（#436–#438）
+
+- [Mac 托管桌面](https://github.com/ForceMind/Linko/actions/runs/49596155223/job/152726601449)通过两种连接角色首移、原生工作器光标接管与恢复、双键盘重叠持有后断开，以及系统文本与 PNG 的断开、拒绝和导入。不能由一次通过推断此前间歇性恢复超时的根因。
+- [Windows 初测](https://github.com/ForceMind/Linko/actions/runs/49596155223/job/152726601476)在 Granted 后报告 client cursor unavailable。修复在原消息线程等待可见回读，之后再单独计时检查隐藏；未命中、前台变化及超时均不得确认接管。原生子进程模拟首次读回延迟。
+- v5 小键盘等号覆盖 Windows、macOS、X11 和 Wayland，应用键覆盖 Windows、X11 和 Wayland。按原有能力交集使用。检查 XKB 别名歧义、扩展扫描码与释放，Mac 另与当前 SDK 的 ANSI_KeypadEquals 核对。电源键仍不参与。物理键位和输入法留在 #3/C06。

@@ -156,7 +156,8 @@ fn usage(name: [u8; 4]) -> Option<u16> {
         b"KP9" => 0x61,
         b"KPDL" => 0x63,
         b"LSGT" => 0x64,
-        b"MENU" => 0x65,
+        b"MENU" | b"COMP" => 0x65,
+        b"KPEQ" => 0x67,
         b"LCTL" => 0xe0,
         b"LFSH" => 0xe1,
         b"LALT" => 0xe2,
@@ -172,6 +173,17 @@ fn usage(name: [u8; 4]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_alias_and_keypad_equals_remain_unambiguous() {
+        let map = KeyMap::from_names(40, [*b"AE12", *b"KPEQ", *b"COMP"]);
+        assert_eq!(map.code(0x2e), Some(40));
+        assert_eq!(map.code(0x67), Some(41));
+        assert_eq!(map.code(0x65), Some(42));
+        assert_eq!(map.code(0x66), None);
+        let aliases = KeyMap::from_names(40, [*b"COMP", *b"MENU"]);
+        assert_eq!(aliases.code(0x65), None);
+    }
 
     #[test]
     fn xkb_names_select_physical_positions_and_reject_ambiguous_entries() {

@@ -98,6 +98,14 @@ mod tests {
         assert_eq!(code(0x04), Some(30));
         assert_eq!(code(0x28), Some(28));
         assert_eq!(code(0x58), Some(96));
+        for (usage, key) in [(0x2e, 13), (0x65, 127), (0x67, 117)] {
+            assert_eq!(code(usage), Some(key));
+            assert_eq!(usage_from_evdev(key), Some(usage));
+            let mut keys = Keys::default();
+            assert_eq!(keys.transition(usage, true), Some(key));
+            assert_eq!(keys.transition(usage, false), Some(key));
+            assert!(!keys.has_held());
+        }
         assert_eq!(code(0x73), Some(194));
         assert_eq!(code(0xe4), Some(97));
         assert!(code(0x32).is_none());

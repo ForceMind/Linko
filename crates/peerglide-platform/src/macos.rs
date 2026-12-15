@@ -1040,6 +1040,7 @@ const KEYS: &[(u16, u16)] = &[
     (0x62, 82),
     (0x63, 65),
     (0x64, 10),
+    (0x67, 81),
     (0x68, 105),
     (0x69, 107),
     (0x6a, 113),
@@ -1280,6 +1281,9 @@ mod tests {
     }
     #[test]
     fn key_positions_roundtrip() {
+        assert_eq!(from_code(24), Some(0x2e));
+        assert_eq!(from_code(81), Some(0x67));
+        assert_eq!(to_code(0x66), None);
         for &(u, c) in KEYS {
             assert_eq!(to_code(u), Some(c));
             assert_eq!(from_code(c), Some(u));
