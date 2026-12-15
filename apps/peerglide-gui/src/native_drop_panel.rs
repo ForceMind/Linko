@@ -98,15 +98,7 @@ impl HandoffRegion {
         let fully_visible = ui.clip_rect().contains_rect(rect);
         let position = ui.input(|input| input.viewport().inner_rect.map(|rect| rect.min));
         let global = position.map(|origin| origin + rect.center().to_vec2());
-        let origin = app.display_inventory.receive_origin()?;
-        let display = layout
-            .displays()
-            .iter()
-            .find(|display| match origin {
-                Some((x, y)) => (display.bounds.left, display.bounds.top) == (x, y),
-                None => display.id == layout.primary(),
-            })
-            .context("找不到接收显示器")?;
+        let display = app.display_inventory.drop_display(layout)?;
         let entry = global.filter(|_| fully_visible).and_then(|point| {
             let scale = if cfg!(windows) {
                 ui.ctx().pixels_per_point()

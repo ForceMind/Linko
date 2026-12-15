@@ -140,6 +140,7 @@ async fn drive(
         }
     }));
     let mut receiver = Receiver::default();
+    let mut last_motion: Option<Motion> = None;
     let mut latest = None;
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -194,9 +195,15 @@ async fn drive(
                             && receiver.anchor(cursor, now)
                         {
                             latest = None;
-                            receiver.input_with(lease, event, now, |event| {
+                            let applied = receiver.input_with(lease, event, now, |event| {
                                 pointer.input(ReceivePoint { x: cursor.x, y: cursor.y }, event)
                             })?;
+                            if let Some(point) = last_motion.filter(|point| {
+                                applied && receiver.can_restore_motion_after(*point, cursor, now_ms())
+                                    && connection.close_reason().is_none()
+                            }) {
+                                pointer.motion(ReceivePoint { x: point.x, y: point.y })?;
+                            }
                         }
                     }
                     Message::Hello { .. } => anyhow::bail!("unexpected repeated input handshake"),
@@ -207,6 +214,7 @@ async fn drive(
                 let bytes = datagram?;
                 if let Ok(point) = decode::<Motion>(&bytes) {
                     if receiver.motion(point, now_ms()) {
+                        last_motion = Some(point);
                         latest = Some(ReceivePoint { x: point.x, y: point.y });
                     }
                 }
@@ -246,6 +254,8 @@ mod tests {
     #[derive(Default)]
     struct Model {
         starts: usize,
+        moved: Arc<tokio::sync::Notify>,
+        motions: usize,
         effects: Vec<(ReceivePoint, Input)>,
         revoked: Arc<AtomicBool>,
         keyboard: bool,
@@ -269,6 +279,9 @@ mod tests {
         }
 
         fn motion(&mut self, point: ReceivePoint) -> Result<()> {
+            self.motions += 1;
+            self.moved.notify_one();
+            assert_eq!(point.x, 0.75);
             assert!([point.x, point.y]
                 .into_iter()
                 .all(|coordinate| (0.0..=1.0).contains(&coordinate)));
@@ -328,6 +341,7 @@ mod tests {
             ..Model::default()
         };
         let revoked = model.revoked.clone();
+        let moved = model.moved.clone();
         let server = async {
             let connection = receiver.accept().await.context("listener closed")?.await?;
             transport::verify_peer(&connection, &source.certificate)?;
@@ -397,6 +411,16 @@ mod tests {
             }
             send(&mut tx, &input(2, 7, false)).await?;
             send(&mut tx, &input(3, 8, true)).await?;
+            if matches!(case, Case::Keyboard | Case::Pointer) {
+                let newer = Motion {
+                    lease: 7,
+                    sequence: 6,
+                    x: 0.75,
+                    y: 0.5,
+                };
+                connection.send_datagram(peerglide_protocol::encode(&newer)?.into())?;
+                moved.notified().await;
+            }
             send(&mut tx, &input(4, 7, true)).await?;
             if case == Case::Revoked {
                 send(&mut tx, &Message::Ping { lease: 7 }).await?;
@@ -425,6 +449,13 @@ mod tests {
         })
         .await??;
         assert_eq!(model.starts, 1);
+        // Restore after both keys, but never move through a pressed button.
+        let motions = match case {
+            Case::Keyboard => 3,
+            Case::Pointer => 2,
+            _ => 0,
+        };
+        assert_eq!(model.motions, motions);
         let expected: &[bool] = match case {
             Case::Revoked => &[true],
             Case::DeniedKeyboard => &[],

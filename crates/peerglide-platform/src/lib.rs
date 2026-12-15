@@ -208,6 +208,10 @@ pub struct ReceiveDisplay {
 
 impl ReceiveDisplay {
     pub fn select(origin: (f64, f64)) -> Result<Self> {
+        Self::select_checked(origin, None)
+    }
+
+    pub fn select_checked(origin: (f64, f64), stamp: Option<&str>) -> Result<Self> {
         #[cfg(any(windows, target_os = "macos"))]
         {
             let layout = read_display_layout()?;
@@ -216,11 +220,17 @@ impl ReceiveDisplay {
                 .ok_or_else(|| {
                     anyhow::anyhow!("requested local display origin is missing or ambiguous")
                 })?;
+            if let Some(expected) = stamp {
+                anyhow::ensure!(
+                    target.display().selection_stamp() == expected,
+                    "selected receive display changed before startup"
+                );
+            }
             Ok(Self { layout, target })
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let _ = origin;
+            let _ = (origin, stamp);
             anyhow::bail!("local receive display requires Windows or macOS")
         }
     }

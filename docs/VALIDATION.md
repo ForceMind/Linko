@@ -3374,3 +3374,13 @@ GitHub Actions 的回环会话覆盖轻微回程方向越界后仍能转发，�
 #419 复用原有捕获线程。接收 Granted 后，源端申请当前代次的窗口，回读光标已隐藏才返回 Committed。若先前输入留下无光标状态，先在命中自己的窗口且前台不变时确认可见，再隐藏。按代次撤回，正常拒绝只取消本次取权，无法确认恢复时继续阻断新取权。
 
 [故障回读](https://github.com/ForceMind/Linko/actions/runs/49250961837/job/151520611925) 在断网演练后报告 foreground=true、flags=0、handle=false。修正后的 [Windows 工作器](https://github.com/ForceMind/Linko/actions/runs/49252212177/job/151524859544) 在两种连接角色均有 grant=1、commit=1、tx=1，对应接收端 rx=1、apply=1、apply_fail=0。独立进程观察正常退出和强制结束后光标可见且可移动。最新拒绝回执与升级演练以 [#419 当前检查](https://github.com/ForceMind/Linko/pull/419/checks) 为准。上述为同一托管桌面的分段验证。物理双机、混合 DPI 和真实设备仍归 #3/C06。
+## 2026-12-15 桌面恢复与数据授权
+
+本轮集成基线为 #428 的 `e9cfe6e`。公开下载不随内部候选变更。
+
+- #429 由 GUI 测试核对保存后的双方角色参数。macOS 托管桌面另起真实工作器，使用合成事件验证空闲换手、回程坐标和断开后的按键清理。两层分别取证。
+- #430 [Ubuntu 首次中断](https://github.com/ForceMind/Linko/actions/runs/49569175476/job/152629669965)复现重试入口丢失。[Windows 修复回归](https://github.com/ForceMind/Linko/actions/runs/49570439018/job/152634194963)通过首次中断、手动暂停后重新授权和同长度源替换拒绝。只在本次任务内保留源摘要，不自动重发。
+- #431 [Windows 初测](https://github.com/ForceMind/Linko/actions/runs/49571084448/job/152636507433)报告 missing clipboard revision。新探针在托管桌面检查文本与 PNG 的断开、拒绝、写入和旧请求竞争。必须看到 native clipboard 的 PASS 行才计入系统后端证据。
+- #432 副屏在启动和拖放前重新确认，覆盖原点相同但屏幕标识、缩放、旋转或范围变化。#433 在合成麦克风会话检查空闲时到期和缓冲播放权限。#434 在 Wayland 模型上先送移动再送较早的按键，检查位置恢复和拖动保护。
+
+集成以当前提交的 Actions 结果为准。排队、取消及跳过不视为通过。Windows/macOS 实机、蓝牙、USB、混合 DPI、真实麦克风和 Wayland 合成器均未据此验收。

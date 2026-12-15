@@ -283,12 +283,14 @@ async fn establish(
         connection.close(1u8.into(), b"audio hello failed");
         return Err(error);
     }
-    Ok(Session {
+    let session = Session {
         connection: connection.clone(),
         direction,
         deadline: started + consent,
         next_send: started,
-    })
+    };
+    session.check(direction)?;
+    Ok(session)
 }
 
 pub struct Session {
@@ -299,6 +301,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// The owner must also stop an idle source while awaiting device consent.
+    pub fn consent_expiry(&self) -> tokio::time::Sleep {
+        tokio::time::sleep_until(self.deadline.into())
+    }
+
+    /// A buffered frame may outlive the receive operation that admitted it.
+    pub fn check_playback(&self) -> Result<()> {
+        self.check(Direction::Playback)
+    }
+
     /// False means the live frame was skipped to avoid buffering a burst.
     pub fn send(&mut self, frame: &Frame) -> Result<bool> {
         self.check(Direction::Send)?;
@@ -398,7 +410,10 @@ mod tests {
         let received = incoming.receive().await?;
         assert_eq!(received.sequence, 1);
         assert_eq!(received.samples, frame.samples);
+        assert!(outgoing.check_playback().is_err());
+        incoming.check_playback()?;
         incoming.stop();
+        assert!(incoming.check_playback().is_err());
         assert!(incoming.receive().await.is_err());
         Ok(())
     }
@@ -520,7 +535,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let (mut capture, playback) = tokio::try_join!(
+        let (mut capture, mut playback) = tokio::try_join!(
             microphone::open(&client, &sink.certificate, consent),
             microphone::accept(&server, &source.certificate, consent),
         )?;
@@ -530,6 +545,14 @@ mod tests {
         };
         assert!(capture.send(&fixture)?);
         assert_eq!(playback.receive().await?.samples, fixture.samples);
+        // Both owners must notice expiry without another packet.
+        let end = Instant::now() + Duration::from_millis(10);
+        capture.deadline = end;
+        playback.deadline = end;
+        tokio::time::timeout(Duration::from_secs(1), capture.consent_expiry()).await?;
+        assert!(Instant::now() >= end);
+        assert!(playback.check_playback().is_err());
+        assert!(capture.send(&fixture).is_err());
         assert!(
             !Direction::Send.matches(Scope::Microphone, Direction::Playback.hello(Scope::System))
         );

@@ -79,7 +79,7 @@ impl NativeClipboard {
 
     /// Snapshot the version before waiting for a remote text frame.
     pub fn revision(&self) -> Option<u64> {
-        sequence()
+        sequence().or_else(|| Access::open(self.window)?.revision())
     }
 
     /// Read only ordinary text formats. Unknown formats may carry a private
@@ -183,10 +183,10 @@ impl NativeClipboard {
         format: u32,
         mut payload: OwnedMemory,
     ) -> WriteResult {
-        let Some(_access) = Access::open(self.window) else {
+        let Some(access) = Access::open(self.window) else {
             return WriteResult::Failed;
         };
-        let Some(revision) = sequence() else {
+        let Some(revision) = access.revision() else {
             return WriteResult::Failed;
         };
         if revision != expected_revision {
@@ -241,6 +241,19 @@ impl ImageBackend for NativeClipboard {
 
 struct Access;
 impl Access {
+    fn revision(&self) -> Option<u64> {
+        if let Some(revision) = sequence() {
+            return Some(revision);
+        }
+        // Zero is ambiguous. Admit only a positively empty clipboard and
+        // repeat the same check under the write lock before EmptyClipboard.
+        // SAFETY: this guard owns the clipboard on the calling UI thread.
+        unsafe {
+            SetLastError(0);
+            (EnumClipboardFormats(0) == 0 && GetLastError() == 0).then_some(0)
+        }
+    }
+
     fn open(window: HWND) -> Option<Self> {
         // SAFETY: callers pass the live window they own on this thread.
         if unsafe { OpenClipboard(window) } != 0 {
