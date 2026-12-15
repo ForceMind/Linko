@@ -856,7 +856,7 @@ mod tests {
             secondary_layout: None,
         };
         let capabilities =
-            InputCapabilities::new(&[0xe0], true, 0, false).map_err(anyhow::Error::msg)?;
+            InputCapabilities::new(&[0xe0], true, 0, true).map_err(anyhow::Error::msg)?;
         let server = async {
             let connection = endpoint.accept().await.context("listener closed")?.await?;
             transport::verify_peer(&connection, &sender.certificate)?;
@@ -867,7 +867,16 @@ mod tests {
                 Message::Acquire { lease: LEASE, edge: Edge::Right, along } if along == 0.5
             ));
             transport::send(&mut tx, &Message::Granted { lease: LEASE }).await?;
-            let mut sequence = 0;
+            let Message::Input {
+                lease: LEASE,
+                event: Input::Scroll { x: -1, y: 2 },
+                cursor,
+            } = transport::receive(&mut rx).await?
+            else {
+                anyhow::bail!("expected a reliable Wayland scroll event");
+            };
+            assert!(cursor.sequence > 0 && cursor.y == 0.5);
+            let mut sequence = cursor.sequence;
             for down in [true, false] {
                 let Message::Input {
                     lease,
@@ -912,9 +921,27 @@ mod tests {
             ));
             let edges = OutgoingEdges::new(Edge::Right, None);
             let mut state = Forward::new(edges.positions(0.5).0);
+            let disabled =
+                InputCapabilities::new(&[], true, 0, false).map_err(anyhow::Error::msg)?;
+            let blocked = Batch {
+                samples: vec![Sample::Input(Input::Scroll { x: 1, y: 0 })],
+                ..Batch::default()
+            };
+            let step = submit_batch(
+                &mut link,
+                &disabled,
+                &mut state,
+                blocked,
+                edges,
+                Zone::new(0, 0, 1000, 800)?,
+            )
+            .await?;
+            assert!(matches!(step, ForwardStep::Stop));
+            assert_eq!(state.sequence, 0);
             let batch = Batch {
                 samples: vec![
                     Sample::Motion(200.0, 0.0),
+                    Sample::Input(Input::Scroll { x: -1, y: 2 }),
                     Sample::Input(Input::Key {
                         usage: 0xe0,
                         down: true,

@@ -1,5 +1,12 @@
 # Validation record
 
+### Wayland continuous scroll
+
+The Linux capture tests cover two devices, per-axis stops, activation changes
+and a frame carrying both scroll representations. The authenticated v5 loopback
+checks a two-axis reliable scroll followed by key ownership and boundary return.
+These tests do not drive an actual compositor or calibrate physical scrolling.
+
 ### macOS continuous scroll ownership
 
 The macOS workspace tests feed unposted CoreGraphics events through the existing
