@@ -1128,6 +1128,15 @@ mod tests {
 
     #[test]
     fn paused_send_rechecks_pairing_and_requires_new_approval() -> Result<()> {
+        retry_send(true)
+    }
+
+    #[test]
+    fn interrupted_first_send_retains_the_request_for_explicit_retry() -> Result<()> {
+        retry_send(false)
+    }
+
+    fn retry_send(pause: bool) -> Result<()> {
         let fixture = super::super::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
         let sender = transport::Identity::create(&app.identity_dir())?;
@@ -1173,11 +1182,19 @@ mod tests {
         panel.tick(&mut app, &ctx);
         let prepared_id = Some(first_offer.id);
         assert_eq!(panel.prepared_id, prepared_id);
-        panel.pause(&mut app);
-        assert!(panel.paused.is_some());
-        finish_sender(&mut panel, &mut app, &ctx)?;
-        assert_pause_feedback(&mut panel, &mut app, &ctx, true);
-        assert!(matches!(next_event(&mut first_receiver)?, Event::Failed));
+        if pause {
+            panel.pause(&mut app);
+            assert!(panel.paused.is_some());
+            finish_sender(&mut panel, &mut app, &ctx)?;
+            assert_pause_feedback(&mut panel, &mut app, &ctx, true);
+            assert!(matches!(next_event(&mut first_receiver)?, Event::Failed));
+        } else {
+            first_receiver.stop();
+            assert!(matches!(next_event(&mut first_receiver)?, Event::Stopped));
+            finish_sender(&mut panel, &mut app, &ctx)?;
+            assert!(panel.paused.is_some(), "first interruption lost retry");
+            assert_pause_feedback(&mut panel, &mut app, &ctx, false);
+        }
         assert!(first_receiver.decide(Decision::Decline).is_err());
         drop(first_receiver);
 
