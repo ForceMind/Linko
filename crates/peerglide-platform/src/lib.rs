@@ -1434,6 +1434,27 @@ struct NativeReceiveBackend {
 }
 #[cfg(any(windows, target_os = "macos"))]
 impl NativeReceiveBackend {
+    #[cfg(target_os = "macos")]
+    fn mark_receive(&self, phase: input_diagnostics::ReceiveLoopPhase) {
+        if let Some(diagnostics) = self.gate.0.diagnostics.get() {
+            diagnostics.set_receive_phase(phase);
+        }
+    }
+
+    fn track_submission<T>(&self, submit: impl FnOnce() -> T) -> T {
+        #[cfg(windows)]
+        {
+            submit()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.mark_receive(input_diagnostics::ReceiveLoopPhase::Submission);
+            let result = submit();
+            self.mark_receive(input_diagnostics::ReceiveLoopPhase::Pump);
+            result
+        }
+    }
+
     fn set_observation(&mut self, observation: SourceObservation) {
         self.observation = observation;
         #[cfg(windows)]
@@ -1536,7 +1557,7 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
         if let Some(result) = self.queue(inject_thread::Item::Pointer(point)) {
             return result;
         }
-        submit_pointer(&self.gate, point)
+        self.track_submission(|| submit_pointer(&self.gate, point))
     }
     fn input(
         &mut self,
@@ -1549,7 +1570,7 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
         if let Some(result) = self.queue(inject_thread::Item::Input(event)) {
             return result;
         }
-        submit_input(&self.gate, event)
+        self.track_submission(|| submit_input(&self.gate, event))
     }
     fn leave_receiving(
         &mut self,

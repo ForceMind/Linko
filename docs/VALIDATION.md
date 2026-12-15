@@ -1,5 +1,17 @@
 # Validation record
 
+### macOS 接收超时定位
+
+Mac 和 Windows 沿用同一可选字段 `first_rx_to`。十位仍为命令类别，个位在 Mac
+上分别表示 0 未发布、1 来源及光标健康检查、2 接收处理、3 系统提交路径、
+4 CoreFoundation 事件循环、5 退出清理。取样点为调用方读到首次超时时，
+不代表该阶段耗尽了整个 250 毫秒。换手等待停止回执的总时限也计入光标类。
+不包含坐标或按键内容。
+
+[此前托管 Mac 作业](https://github.com/ForceMind/Linko/actions/runs/49666254283/job/152989182769)
+在新租约首个移动超时，1501 是探针模拟时间。回归覆盖未处理命令、重复等待回执、
+超时后清理与首次记录保留。托管换手探针失败时附带摘要。真机根因仍待确认。
+
 ### Scroll and initial wait integration (#443–#445)
 
 - [Before the guard](https://github.com/ForceMind/Linko/actions/runs/49659431429/job/152953672357),

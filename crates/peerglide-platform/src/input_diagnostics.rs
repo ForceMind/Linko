@@ -81,17 +81,20 @@ pub enum Count {
     EdgeRearm,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub(crate) enum ReceiveLoopPhase {
     Desktop = 1,
     Pump = 2,
+    #[cfg(windows)]
     Messages = 3,
+    #[cfg(target_os = "macos")]
+    Submission = 3,
     Wait = 4,
     Shutdown = 5,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub(crate) enum ReceiveCommand {
     Begin = 1,
@@ -255,9 +258,9 @@ pub struct InputDiagnostics {
     heartbeat_rtt_us: Mutex<Vec<u32>>,
     #[cfg(windows)]
     next_cursor_sample: std::sync::atomic::AtomicU64,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     receive_phase: AtomicU32,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     first_receive_timeout: AtomicU32,
     started_ms: u64,
     held: AtomicU64,
@@ -276,9 +279,9 @@ impl Default for InputDiagnostics {
             heartbeat_rtt_us: Mutex::new(Vec::with_capacity(MAX_HEARTBEAT_SAMPLES)),
             #[cfg(windows)]
             next_cursor_sample: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             receive_phase: AtomicU32::new(0),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             first_receive_timeout: AtomicU32::new(0),
             started_ms: crate::now_ms(),
             held: AtomicU64::new(0),
@@ -467,12 +470,12 @@ impl InputDiagnostics {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn set_receive_phase(&self, phase: ReceiveLoopPhase) {
         self.receive_phase.store(phase as u32, Relaxed);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn record_receive_timeout(&self, command: ReceiveCommand) {
         if self.active() {
             let code = command as u32 * 10 + self.receive_phase.load(Relaxed);
@@ -557,9 +560,9 @@ impl InputDiagnostics {
             },
             heartbeat_samples: samples.len(),
             heartbeat_p95_us,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             first_receive_timeout: self.first_receive_timeout.load(Relaxed),
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             first_receive_timeout: 0,
         }
     }
