@@ -21,6 +21,7 @@ enum Approval {
 struct Active {
     pin: Pin,
     job: Job,
+    stamp: Option<file_worker::SourceStamp>,
     request: Request,
     offer: Option<Offer>,
     stopping: bool,
@@ -29,8 +30,32 @@ struct Active {
 #[derive(Clone)]
 struct Paused {
     pin: Pin,
+    stamp: Option<file_worker::SourceStamp>,
     request: Request,
     confirmed: bool,
+}
+
+impl Active {
+    fn retry(&self, id: Option<[u8; 16]>) -> Option<Paused> {
+        let mut request = self.request.clone();
+        if let Request::Send {
+            resume_id,
+            prepare_handoff,
+            ..
+        } = &mut request
+        {
+            if *prepare_handoff || self.stamp.is_none() {
+                return None;
+            }
+            *resume_id = Some(id?);
+        }
+        Some(Paused {
+            pin: self.pin.clone(),
+            stamp: self.stamp,
+            request,
+            confirmed: false,
+        })
+    }
 }
 
 enum HistoryQuery {
@@ -148,14 +173,8 @@ impl Panel {
         let Some(active) = &self.active else {
             return;
         };
-        let mut request = active.request.clone();
-        if let Request::Send { resume_id, .. } = &mut request {
-            *resume_id = self.prepared_id;
-        }
-        let paused = Paused {
-            pin: active.pin.clone(),
-            request,
-            confirmed: false,
+        let Some(paused) = active.retry(self.prepared_id) else {
+            return;
         };
         self.stop(app);
         self.paused = Some(paused);
@@ -164,7 +183,7 @@ impl Panel {
 
     fn resume_paused(&mut self, app: &mut App) -> Result<()> {
         let mut paused = self.paused.clone().context("没有可继续的文件任务")?;
-        self.start_job(app, paused.request.clone(), Some(&paused.pin))?;
+        self.start_checked_job(app, paused.request.clone(), Some(&paused.pin), paused.stamp)?;
         // Starting a worker does not confirm the transfer. Keep the same
         // request for a retry, but retire the previous pause acknowledgement.
         paused.confirmed = false;
@@ -272,12 +291,25 @@ impl Panel {
                         "文件任务已停止。已暂存的数据保留。".into()
                     }
                 }
+                Event::SourceChanged => {
+                    self.paused = None;
+                    self.prepared_id = None;
+                    "源文件内容已变化，未发送。请重新选择文件。".into()
+                }
                 Event::Failed => {
                     active.offer = None;
+                    if !active.stopping
+                        && self.paused.is_none()
+                        && active.pin.matches(app)
+                        && matches!(active.request, Request::Send { .. })
+                    {
+                        self.paused = active.retry(self.prepared_id);
+                    }
                     "传输结束，未收到成功确认。再次发送前请检查接收目录。".into()
                 }
                 _ if active.stopping => continue,
-                Event::Prepared(id) => {
+                Event::Prepared(id, stamp) => {
+                    active.stamp = Some(stamp);
                     self.prepared_id = Some(id);
                     "文件准备完毕，正在连接接收端。".into()
                 }
@@ -325,6 +357,16 @@ impl Panel {
     }
 
     fn start_job(&mut self, app: &mut App, request: Request, expected: Option<&Pin>) -> Result<()> {
+        self.start_checked_job(app, request, expected, None)
+    }
+
+    fn start_checked_job(
+        &mut self,
+        app: &mut App,
+        request: Request,
+        expected: Option<&Pin>,
+        stamp: Option<file_worker::SourceStamp>,
+    ) -> Result<()> {
         anyhow::ensure!(self.active.is_none(), "请先结束当前文件任务");
         anyhow::ensure!(!self.edge_active(), "请先关闭边沿发送");
         anyhow::ensure!(!self.handoff_active(), "请先撤回本次文件预约");
@@ -334,12 +376,14 @@ impl Panel {
             "设备配对状态已变化"
         );
         let sending = matches!(request, Request::Send { .. });
-        let job = file_worker::start(request.clone(), identity, peer, app.wake_ui.clone())
-            .context("无法启动文件后台任务")?;
+        let job =
+            file_worker::start_checked(request.clone(), identity, peer, app.wake_ui.clone(), stamp)
+                .context("无法启动文件后台任务")?;
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         self.export.stop(app);
         self.active = Some(Active {
             pin,
+            stamp,
             job,
             request,
             offer: None,
@@ -1082,7 +1126,7 @@ mod tests {
             receiver.certificate,
             std::sync::Arc::new(|| {}),
         )?;
-        assert!(matches!(next_event(&mut sender)?, Event::Prepared(_)));
+        assert!(matches!(next_event(&mut sender)?, Event::Prepared(_, _)));
         let ctx = crate::tests::ui_context();
         let deadline = Instant::now() + Duration::from_secs(5);
         while panel.active.as_ref().is_some_and(|job| job.offer.is_none()) {
@@ -1128,15 +1172,20 @@ mod tests {
 
     #[test]
     fn paused_send_rechecks_pairing_and_requires_new_approval() -> Result<()> {
-        retry_send(true)
+        retry_send(true, false)
     }
 
     #[test]
     fn interrupted_first_send_retains_the_request_for_explicit_retry() -> Result<()> {
-        retry_send(false)
+        retry_send(false, false)
     }
 
-    fn retry_send(pause: bool) -> Result<()> {
+    #[test]
+    fn retry_refuses_replaced_source_before_offering_it() -> Result<()> {
+        retry_send(false, true)
+    }
+
+    fn retry_send(pause: bool, replace: bool) -> Result<()> {
         let fixture = super::super::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
         let sender = transport::Identity::create(&app.identity_dir())?;
@@ -1246,6 +1295,17 @@ mod tests {
         assert!(panel.paused.is_some() && panel.active.is_none());
         app.config.fingerprint = Some(peer.fingerprint());
 
+        if replace {
+            std::fs::write(&source, vec![0; contents.len()])?;
+            panel.resume_paused(&mut app)?;
+            finish_sender(&mut panel, &mut app, &ctx)?;
+            assert!(panel.paused.is_none() && panel.prepared_id.is_none());
+            assert!(panel.notice.contains("源文件内容已变化"));
+            assert!(std::fs::read_dir(&destination)?.next().is_none());
+            drop(panel);
+            drop(app);
+            return fixture.close();
+        }
         let mut interrupted_receiver = listen(target)?;
         assert!(matches!(
             next_event(&mut interrupted_receiver)?,

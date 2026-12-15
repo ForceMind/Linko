@@ -105,7 +105,7 @@ impl Pair {
             b_pin,
             Arc::new(|| {}),
         )?;
-        let file::Event::Prepared(id) = next(|| outgoing.poll()).await? else {
+        let file::Event::Prepared(id, _) = next(|| outgoing.poll()).await? else {
             anyhow::bail!("file data was not prepared");
         };
         let file::Event::Offer(offer) = next(|| incoming.poll()).await? else {

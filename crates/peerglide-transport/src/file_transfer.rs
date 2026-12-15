@@ -250,6 +250,10 @@ impl Source {
         .await?
     }
 
+    pub(super) fn content_digest(&self) -> [u8; 32] {
+        self.manifest.content_digest()
+    }
+
     pub fn id(&self) -> [u8; 16] {
         self.id
     }
