@@ -93,6 +93,7 @@ mod hosted {
             ensure!(matches!(next(&mut rx)?, Event::Disconnected));
             ensure!(stale.import(&mut clipboard).is_err());
             ensure!(clipboard.revision() == Some(revision));
+            let (mut late_tx, mut late_rx, late) = begin()?;
             for accept in [false, true] {
                 let (mut tx, mut rx, pending) = begin()?;
                 let (completion, expected) = if accept {
@@ -113,6 +114,17 @@ mod hosted {
             }
             let updated = clipboard.revision().context("lost revision")?;
             ensure!(updated != revision);
+            late_rx.complete(late.import(&mut clipboard)?)?;
+            for job in [&mut late_rx, &mut late_tx] {
+                ensure!(matches!(
+                    next(job)?,
+                    Event::Finished {
+                        outcome: TextOutcome::Changed,
+                        ..
+                    }
+                ));
+            }
+            ensure!(clipboard.revision() == Some(updated));
             match mode {
                 Mode::Text => {
                     let item = clipboard.snapshot()?.context("missing imported text")?;
