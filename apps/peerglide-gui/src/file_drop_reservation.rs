@@ -16,13 +16,7 @@ const EVENT_LIMIT: usize = 8;
 pub(super) fn owns_press(target: &eframe::egui::Response) -> bool {
     use eframe::egui::{Event, PointerButton};
 
-    let owns = if target.sense.drag() {
-        target.is_pointer_button_down_on()
-    } else {
-        target.hovered()
-    };
     target.enabled()
-        && owns
         && target.ctx.input(|input| {
             if !input.focused || !input.pointer.primary_down() {
                 return false;
@@ -57,7 +51,8 @@ pub(super) fn owns_press(target: &eframe::egui::Response) -> bool {
 
 pub(super) fn drag_pressed(ui: &mut eframe::egui::Ui, label: &str) -> bool {
     use eframe::egui::{Button, Sense};
-    owns_press(&ui.add(Button::new(label).sense(Sense::drag())))
+    let target = ui.add(Button::new(label).sense(Sense::drag()));
+    target.is_pointer_button_down_on() && owns_press(&target)
 }
 
 #[derive(Default)]

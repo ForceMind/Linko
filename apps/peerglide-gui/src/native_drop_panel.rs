@@ -120,7 +120,7 @@ impl HandoffRegion {
             self.rect = Some(rect);
             self.pressed = false;
         }
-        if super::file_drop_reservation::owns_press(&region) {
+        if region.hovered() && super::file_drop_reservation::owns_press(&region) {
             #[cfg(target_os = "macos")]
             {
                 self.press = peerglide_platform::macos_native_drop::HandoffPress::current();
