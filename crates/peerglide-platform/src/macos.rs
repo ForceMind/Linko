@@ -751,15 +751,28 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                 };
                 let phase = CGEventGetIntegerValueField(event, WHEEL_PHASE);
                 let momentum = CGEventGetIntegerValueField(event, WHEEL_MOMENTUM);
-                let Some([x, y]) = WHEEL.with_borrow_mut(|wheel| {
-                    wheel.sample(route, continuous, integer, fixed, phase, momentum)
-                }) else {
-                    return match route {
+                let (delta, old_tail) = WHEEL.with_borrow_mut(|wheel| {
+                    // A remote gesture can end after the cursor returns. Its
+                    // last delta and inertia must not scroll a local window.
+                    if wheel.route.is_some_and(|owner| owner != route)
+                        && (momentum != 0 || phase & (4 | 8) != 0)
+                    {
+                        if momentum == 3 || phase & 8 != 0 {
+                            *wheel = FractionalWheel::new();
+                        }
+                        return (None, true);
+                    }
+                    let delta = wheel.sample(route, continuous, integer, fixed, phase, momentum);
+                    (delta, false)
+                });
+                if let Some([x, y]) = delta {
+                    return s.scroll_routed(x, y, route);
+                }
+                return old_tail
+                    || match route {
                         CaptureRoute::Receiving(epoch) => !s.gate.local_pointer(epoch),
                         _ => route.remote(),
                     };
-                };
-                return s.scroll_routed(x, y, route);
             }
             _ => (),
         }
@@ -1903,6 +1916,27 @@ mod fractional_wheel_tests {
             instance: 1,
             generation,
         }
+    }
+
+    #[test]
+    fn returned_cursor_drops_remote_tail_and_allows_new_local_scroll() {
+        let gate = CaptureGate::default();
+        let token = gate.prepare_commit(gate.snapshot().epoch()).unwrap();
+        assert!(matches!(
+            gate.commit_from(token, u64::MAX, now_ms()),
+            CaptureCommit::Committed(_)
+        ));
+        assert!(probe_scroll(&gate, 1, 0, ONE_LINE / 2));
+        gate.disable();
+        assert!(!gate.snapshot().remote());
+        assert!(probe_scroll(&gate, 4, 0, ONE_LINE / 2));
+        for momentum in 1..=3 {
+            assert!(probe_scroll(&gate, 0, momentum, ONE_LINE / 2));
+        }
+        assert!(!probe_scroll(&gate, 1, 0, ONE_LINE / 2));
+        assert!(!probe_scroll(&gate, 4, 0, 0));
+        assert!(!probe_scroll(&gate, 0, 1, ONE_LINE / 2));
+        assert!(!probe_scroll(&gate, 0, 3, 0));
     }
 
     #[test]
