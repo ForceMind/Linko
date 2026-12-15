@@ -3390,3 +3390,9 @@ GitHub Actions 的回环会话覆盖轻微回程方向越界后仍能转发，�
 - [Mac 托管桌面](https://github.com/ForceMind/Linko/actions/runs/49596155223/job/152726601449)通过两种连接角色首移、原生工作器光标接管与恢复、双键盘重叠持有后断开，以及系统文本与 PNG 的断开、拒绝和导入。不能由一次通过推断此前间歇性恢复超时的根因。
 - [Windows 初测](https://github.com/ForceMind/Linko/actions/runs/49596155223/job/152726601476)在 Granted 后报告 client cursor unavailable。修复在原消息线程等待可见回读，之后再单独计时检查隐藏；未命中、前台变化及超时均不得确认接管。原生子进程模拟首次读回延迟。
 - v5 小键盘等号覆盖 Windows、macOS、X11 和 Wayland，应用键覆盖 Windows、X11 和 Wayland。按原有能力交集使用。检查 XKB 别名歧义、扩展扫描码与释放，Mac 另与当前 SDK 的 ANSI_KeypadEquals 核对。电源键仍不参与。物理键位和输入法留在 #3/C06。
+
+### RW03 独立本机预览
+
+沿用实验分支 f4b453b 的 preview 目录和 native-preview 作业。仅在修改预览目录或对应工作流的 PR 中构建，产物为 linko-rw03-windows-latest 和 linko-rw03-macos-latest。打开独立预览后选择本机窗口，点停止清屏，重新开始须重新选择。不传输画面、采集音频或授予输入控制。
+
+Windows 作业用两个同名来源验证缩放、最小化、关闭和重新选择，并检查 100 次启停后的句柄及 GDI 对象。macOS 14+ 作业检查帧过期、停止、来源身份及 App 签名，不请求录屏授权。只有日志明确报告 ScreenCaptureKit 实采通过才计入实采证据。独立包不随普通 App 发布。
