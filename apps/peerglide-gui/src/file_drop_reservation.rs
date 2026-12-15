@@ -11,6 +11,55 @@ use std::sync::{
 
 const EVENT_LIMIT: usize = 8;
 
+/// Use the actual press event, not the cursor's position at the end of a frame.
+/// The receiving landing label is hover-only. Source buttons own a drag.
+pub(super) fn owns_press(target: &eframe::egui::Response) -> bool {
+    use eframe::egui::{Event, PointerButton};
+
+    let owns = if target.sense.drag() {
+        target.is_pointer_button_down_on()
+    } else {
+        target.hovered()
+    };
+    target.enabled()
+        && owns
+        && target.ctx.input(|input| {
+            if !input.focused || !input.pointer.primary_down() {
+                return false;
+            }
+            if [
+                PointerButton::Secondary,
+                PointerButton::Middle,
+                PointerButton::Extra1,
+                PointerButton::Extra2,
+            ]
+            .into_iter()
+            .any(|button| input.pointer.button_down(button))
+            {
+                return false;
+            }
+            let mut pressed = false;
+            for event in &input.events {
+                match event {
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } if !pressed && target.interact_rect.contains(*pos) => pressed = true,
+                    Event::PointerButton { .. } | Event::PointerGone => return false,
+                    _ => (),
+                }
+            }
+            pressed
+        })
+}
+
+pub(super) fn drag_pressed(ui: &mut eframe::egui::Ui, label: &str) -> bool {
+    use eframe::egui::{Button, Sense};
+    owns_press(&ui.add(Button::new(label).sense(Sense::drag())))
+}
+
 #[derive(Default)]
 pub(super) struct Inbox {
     epoch: u64,
@@ -1199,6 +1248,53 @@ pub(super) use native::{next_request, Reservation, Status};
 mod tests {
     use super::*;
     use peerglide_protocol::file_drop_ipc::State;
+
+    #[test]
+    fn drag_requires_one_live_primary_press_inside_the_original_region() {
+        use eframe::egui::{self, Event, PointerButton};
+
+        let ctx = egui::Context::default();
+        let frame = |events, focused| {
+            let mut started = false;
+            let mut area = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                focused,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    started = drag_pressed(ui, "Copy");
+                    area = ui.min_rect();
+                });
+            })
+            .drop_without_applying_deltas();
+            (started, area.min + egui::vec2(8.0, 8.0))
+        };
+        let (_, inside) = frame(vec![], true);
+        let outside = inside + egui::vec2(140.0, 0.0);
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let press = |pos| button(pos, PointerButton::Primary, true);
+        let up = button(inside, PointerButton::Primary, false);
+        let moved = Event::PointerMoved(inside);
+        assert!(!frame(vec![press(outside), moved.clone()], true).0);
+        frame(vec![up.clone()], true);
+        assert!(!frame(vec![press(inside), up.clone()], true).0);
+        let other = button(inside, PointerButton::Secondary, true);
+        assert!(!frame(vec![press(inside), other], true).0);
+        let other_up = button(inside, PointerButton::Secondary, false);
+        frame(vec![up.clone(), other_up], true);
+        assert!(!frame(vec![press(inside)], false).0);
+        frame(vec![up.clone()], true);
+        assert!(frame(vec![moved, press(inside)], true).0);
+        assert!(!frame(vec![], true).0);
+        assert!(!frame(vec![up], true).0);
+    }
 
     #[test]
     fn replies_are_bounded_and_the_old_worker_epoch_cannot_be_reused() {

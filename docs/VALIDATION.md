@@ -1,5 +1,13 @@
 # Validation record
 
+### Drag source and target press ownership
+
+Exercise the actual egui drag button with an outside press followed by a move
+inside, a same-frame release, a second button, lost focus and a normal press.
+Only one live primary press starting in the visible interaction rectangle may
+arm delivery. The target landing label stays hover-only and retains the separate
+lease and native cursor checks. These frames do not validate Finder or Explorer.
+
 ### macOS 接收超时定位
 
 Mac 和 Windows 沿用同一可选字段 `first_rx_to`。十位仍为命令类别，个位在 Mac
