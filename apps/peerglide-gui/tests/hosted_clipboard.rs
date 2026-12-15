@@ -122,7 +122,9 @@ mod hosted {
                     );
                 }
                 Mode::Image => {
-                    let item = clipboard.image_snapshot()?.context("missing imported PNG")?;
+                    let item = clipboard
+                        .image_snapshot()?
+                        .context("missing imported PNG")?;
                     ensure!(
                         item.origin == Origin::Imported && item.png.starts_with(&PNG[..8]),
                         "native image mismatch"
