@@ -963,6 +963,14 @@ mod native {
                 inbox.input(WorkerInputState::Local);
                 drop(inbox);
                 assert!(delivery.native_check(2));
+                let mut inbox = worker.7.lock().unwrap();
+                inbox.connection(WorkerState::Disconnected);
+                inbox.connection(WorkerState::Authenticated);
+                drop(inbox);
+                assert!(
+                    !delivery.native_check(2),
+                    "old drop release survived reconnection"
+                );
                 delivery.finish(&mut app);
                 // Keep stdout open until the echo child has finished writing.
                 (commands, reader.join().unwrap())
