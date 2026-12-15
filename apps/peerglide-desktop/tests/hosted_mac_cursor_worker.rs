@@ -295,6 +295,7 @@ async fn keyboard_on_receiving_worker(mutual: bool, handoff: bool) -> Result<()>
     )
     .await?;
     let lease = 1;
+    println!("mac worker: keyboard handshake mutual={mutual} handoff={handoff}");
     transport::send(
         &mut tx,
         &Message::Acquire {
@@ -335,7 +336,7 @@ async fn keyboard_on_receiving_worker(mutual: bool, handoff: bool) -> Result<()>
                 },
                 cursor: Motion {
                     lease,
-                    sequence: 2,
+                    sequence: if handoff { 2 } else { 1 },
                     x: 0.3,
                     y: 0.5,
                 },
@@ -349,7 +350,8 @@ async fn keyboard_on_receiving_worker(mutual: bool, handoff: bool) -> Result<()>
             wait_key(F14, true).await?;
             post_local_key(F14, false)?;
             wait_key(F14, false).await?;
-            for (sequence, down) in [(3, false), (4, true)] {
+            let next = if handoff { 3 } else { 2 };
+            for (sequence, down) in [(next, false), (next + 1, true)] {
                 transport::send(
                     &mut tx,
                     &Message::Input {
@@ -377,6 +379,7 @@ async fn keyboard_on_receiving_worker(mutual: bool, handoff: bool) -> Result<()>
                 );
                 ensure!(key_held(F13), "remote release cleared the held local key");
             }
+            println!("mac worker: both ownership transitions acknowledged, closing peer");
             peer.close(0u8.into(), b"hosted keyboard peer closed");
             wait_worker(&mut worker).await?;
             ensure!(
@@ -543,7 +546,7 @@ async fn hosted_worker_waits_for_cursor_and_restores_across_session_endings() ->
             .with_context(|| format!("timed out testing {end:?} on the real worker"))?
             .with_context(|| format!("{end:?} on the real worker"))?;
     }
-    for (mutual, handoff) in [(true, false), (false, false), (true, true)] {
+    for (mutual, handoff) in [(true, true), (true, false), (false, false)] {
         tokio::time::timeout(
             Duration::from_secs(12),
             keyboard_on_receiving_worker(mutual, handoff),

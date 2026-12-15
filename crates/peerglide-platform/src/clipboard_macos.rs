@@ -62,17 +62,27 @@ impl NativeClipboard {
         let Some(revision) = self.revision() else {
             return Ok(None);
         };
-        if !self
-            .pasteboard
-            .pasteboardItems()
-            .is_some_and(|items| items.count() == 1)
-            || !self.only_formats(ordinary_image_type)
+        // Inspect the single item's declared types. The board-wide list can
+        // include legacy aliases synthesized by AppKit for older clients.
+        let Some(items) = self.pasteboard.pasteboardItems() else {
+            return Ok(None);
+        };
+        if items.count() != 1 {
+            return Ok(None);
+        }
+        let item = items.objectAtIndex(0);
+        let types = item.types();
+        if !(1..=MAX_TYPES).contains(&types.count())
+            || !(0..types.count()).all(|index| {
+                let kind = types.objectAtIndex(index);
+                kind.length() <= MAX_TYPE_UNITS && ordinary_image_type(&kind.to_string())
+            })
         {
             return Ok(None);
         }
         // SAFETY: the AppKit constant is a process-lifetime NSString.
         let kind = unsafe { NSPasteboardTypePNG };
-        let Some(data) = self.pasteboard.dataForType(kind) else {
+        let Some(data) = item.dataForType(kind) else {
             return Ok(None);
         };
         if !(8..=MAX_PNG_BYTES).contains(&data.len()) {
