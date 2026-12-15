@@ -133,10 +133,13 @@ impl Panel {
         // SAFETY: the owner just verified the hit and foreground.
         unsafe { SetCursor(null_mut()) };
         #[cfg(test)]
-        if REJECT_NEXT.swap(false, Ordering::AcqRel) {
-            return false;
+        {
+            !REJECT_NEXT.swap(false, Ordering::AcqRel)
         }
-        true
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     fn advance(&mut self) -> bool {
