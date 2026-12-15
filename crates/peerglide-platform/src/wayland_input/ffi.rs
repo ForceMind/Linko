@@ -62,6 +62,10 @@ pub(super) const START_EMULATING: c_int = 200;
 pub(super) const STOP_EMULATING: c_int = 201;
 pub(super) const POINTER_MOTION: c_int = 300;
 pub(super) const BUTTON_BUTTON: c_int = 500;
+pub(super) const DEVICE_VIRTUAL: c_int = 1;
+pub(super) const SCROLL_DELTA: c_int = 600;
+pub(super) const SCROLL_STOP: c_int = 601;
+pub(super) const SCROLL_CANCEL: c_int = 602;
 pub(super) const SCROLL_DISCRETE: c_int = 603;
 pub(super) const KEYBOARD_KEY: c_int = 700;
 
@@ -136,6 +140,11 @@ api!(CaptureApi, "libei.so.1", {
     ei_event_pointer_get_dy: unsafe extern "C" fn(*mut Event) -> f64,
     ei_event_button_get_button: unsafe extern "C" fn(*mut Event) -> u32,
     ei_event_button_get_is_press: unsafe extern "C" fn(*mut Event) -> bool,
+    ei_device_get_type: unsafe extern "C" fn(*mut Device) -> c_int,
+    ei_event_scroll_get_dx: unsafe extern "C" fn(*mut Event) -> f64,
+    ei_event_scroll_get_dy: unsafe extern "C" fn(*mut Event) -> f64,
+    ei_event_scroll_get_stop_x: unsafe extern "C" fn(*mut Event) -> bool,
+    ei_event_scroll_get_stop_y: unsafe extern "C" fn(*mut Event) -> bool,
     ei_event_scroll_get_discrete_dx: unsafe extern "C" fn(*mut Event) -> i32,
     ei_event_scroll_get_discrete_dy: unsafe extern "C" fn(*mut Event) -> i32,
     ei_event_keyboard_get_key: unsafe extern "C" fn(*mut Event) -> u32,

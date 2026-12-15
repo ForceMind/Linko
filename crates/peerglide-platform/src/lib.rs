@@ -3760,6 +3760,22 @@ mod fresh_escape_tests {
         assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Retired);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn scroll_tail_cannot_retire_a_receiver_but_direct_fractional_input_can() {
+        let mut rig = Rig::new();
+        let epoch = rig.begin().await;
+        let gate = &rig.state.gate;
+        for (phase, momentum, fixed) in [(128, 0, 0), (4, 0, 0), (0, 2, 32768), (8, 0, 0)] {
+            assert!(crate::macos::probe_scroll(gate, phase, momentum, fixed));
+            assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Active);
+        }
+        assert!(crate::macos::probe_scroll(gate, 1, 0, 32768));
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Draining);
+        rig.pump();
+        assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Retired);
+    }
+
     #[tokio::test]
     async fn local_takeover_counts_first_trigger_without_counting_software_recovery() {
         use input_diagnostics::{InputDiagnostics, LeaseCount, Phase};

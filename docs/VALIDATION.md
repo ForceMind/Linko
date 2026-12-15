@@ -1,5 +1,45 @@
 # Validation record
 
+### Scroll and initial wait integration (#443–#445)
+
+- [Before the guard](https://github.com/ForceMind/Linko/actions/runs/49659431429/job/152953672357),
+  replacing the enrolled certificate during a silent handshake produced a second
+  waiting state. This does not establish the cause of the earlier Windows timeout.
+- At e5bbfff the first-wait checks passed on
+  [Windows](https://github.com/ForceMind/Linko/actions/runs/49661262367/job/152960189510),
+  [macOS](https://github.com/ForceMind/Linko/actions/runs/49661262367/job/152960189634)
+  and [Linux](https://github.com/ForceMind/Linko/actions/runs/49661262367/job/152960189196).
+  Mac callback and cursor restoration checks and Linux scroll frame and
+  authenticated loopback checks passed. Physical scrolling still needs C06.
+- The stacked branch lacked a successful package baseline. Use the retained
+  [a48b2a5 packages](https://github.com/ForceMind/Linko/actions/runs/49625377399)
+  for integration rehearsal. A skipped rollback is not evidence of recovery.
+
+### Initial connection identity changes
+
+The managed first-wait smoke binds a silent UDP listener and observes the first
+connection attempt before replacing its temporary enrolled certificate. Expect
+failure without another waiting transition, authentication, or enabled input.
+Keep the original 12-second process limit. Polling is confined to initial
+negotiation and its backoff. The final verification before admission still applies.
+
+### Wayland continuous scroll
+
+The Linux capture tests cover two devices, per-axis stops, activation changes
+and a frame carrying both scroll representations. The authenticated v5 loopback
+checks a two-axis reliable scroll followed by key ownership and boundary return.
+These tests do not drive an actual compositor or calibrate physical scrolling.
+
+### macOS continuous scroll ownership
+
+The macOS workspace tests feed unposted CoreGraphics events through the existing
+tap callback and receive engine. Empty phases and old inertia must leave the
+receiver active. A direct half-line must still drain it. Separate accumulator
+tests cover cancellation, new gestures, same-lease inertia and lease changes.
+A return-to-local callback test checks that the previous remote gesture's final
+delta and inertia are suppressed and that a fresh local gesture passes through.
+The SDK check includes both phase fields. Physical trackpad behavior remains C06.
+
 2026-10-22, isolated cloud Linux development environment. No user Mac/PC changes.
 
 | Check | Result |

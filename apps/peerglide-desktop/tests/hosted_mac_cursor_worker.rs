@@ -402,7 +402,7 @@ async fn keyboard_on_receiving_worker(mutual: bool, handoff: bool) -> Result<()>
     Ok(())
 }
 
-async fn exercise(end: End) -> Result<()> {
+async fn exercise(end: End, stage: &std::cell::Cell<&'static str>) -> Result<()> {
     let (_temp, source_dir, target_dir, endpoint) = create_fixture()?;
     let source_cert = transport::read_certificate(&source_dir.join("node.crt.der"))?;
     let mut worker = Worker(
@@ -460,6 +460,7 @@ async fn exercise(end: End) -> Result<()> {
         x: bounds.right - 1.0,
         y: center.y,
     };
+    stage.set("edge to Acquire");
     let drive_edge = async {
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -484,6 +485,7 @@ async fn exercise(end: End) -> Result<()> {
     else {
         bail!("hosted native edge motion did not request control")
     };
+    stage.set("Granted to hidden cursor");
     ensure!(visible(), "worker hid the cursor before Granted");
     transport::send(&mut tx, &Message::Granted { lease }).await?;
     wait_visible(false).await?;
@@ -491,6 +493,7 @@ async fn exercise(end: End) -> Result<()> {
     // Wait a turn after the native visibility change: routing can commit only
     // after the owning thread acknowledges that the effect has settled.
     tokio::time::sleep(Duration::from_millis(100)).await;
+    stage.set("hidden cursor to first motion datagram");
     move_cursor(edge, 40.0)?;
     let packet = peer.read_datagram().await?;
     let motion: Motion = decode(&packet).map_err(anyhow::Error::msg)?;
@@ -501,6 +504,7 @@ async fn exercise(end: End) -> Result<()> {
 
     match end {
         End::Boundary => {
+            stage.set("return motion to Release");
             move_cursor(edge, -120.0)?;
             loop {
                 match transport::receive(&mut rx).await? {
@@ -514,11 +518,13 @@ async fn exercise(end: End) -> Result<()> {
                     _ => bail!("unexpected message while waiting for edge return"),
                 }
             }
+            stage.set("Release to visible cursor");
             wait_visible(true).await?;
         }
         End::PeerClose => peer.close(0u8.into(), b"hosted peer closed"),
         End::ManagedStop => {}
     }
+    stage.set("worker shutdown and cursor restoration");
     if !matches!(end, End::PeerClose) {
         worker
             .0
@@ -541,9 +547,10 @@ async fn hosted_worker_waits_for_cursor_and_restores_across_session_endings() ->
         return Ok(());
     }
     for end in [End::Boundary, End::PeerClose, End::ManagedStop] {
-        tokio::time::timeout(Duration::from_secs(12), exercise(end))
+        let stage = std::cell::Cell::new("worker startup and handshake");
+        tokio::time::timeout(Duration::from_secs(12), exercise(end, &stage))
             .await
-            .with_context(|| format!("timed out testing {end:?} on the real worker"))?
+            .with_context(|| format!("timed out testing {end:?} at {}", stage.get()))?
             .with_context(|| format!("{end:?} on the real worker"))?;
     }
     for (mutual, handoff) in [(true, true), (true, false), (false, false)] {
