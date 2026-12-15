@@ -83,6 +83,10 @@ foreach ($file in @('BUILD.gn', 'frame_probe.cc', 'h264_probe.h', 'h264_probe_ma
                     'loopback_preview.h', 'vm_probe.cc', 'vm_probe.h')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination linko_probe
 }
+if ($IsWindows) {
+    # Keep C++/WinRT exceptions and the MSVC STL out of the WebRTC target.
+    Invoke-Checked (Join-Path $PSScriptRoot 'build_wgc.cmd') @()
+}
 $buildArgs = Join-Path $out 'args.gn'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'args.gn') -Destination $buildArgs
 if ($IsMacOS) {

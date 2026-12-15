@@ -244,6 +244,7 @@ public:
     }
 };
 
+#ifndef LINKO_RW04_CAPTURE
 struct App {
     HWND list{};
     HWND status{};
@@ -465,8 +466,10 @@ int smoke(HINSTANCE instance) {
     return preview.view().second ? 15 : 0;
 }
 #endif
+#endif // LINKO_RW04_CAPTURE
 } // namespace
 
+#ifndef LINKO_RW04_CAPTURE
 #ifdef LINKO_RW03_CI
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -509,3 +512,4 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     return result < 0 ? 1 : 0;
 }
 #endif
+#endif // LINKO_RW04_CAPTURE

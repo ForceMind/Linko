@@ -60,6 +60,7 @@ loopback_deps = [
 if (is_win) {
   rtc_executable("linko_rw04_windows_h264_peer") {
     defines = [ "LINKO_RW04_MF_H264" ]
+    lib_dirs = [ "//linko_probe" ]
     sources = [
       "local_transport_common.inc",
       "windows_h264_factory.h",
@@ -72,6 +73,7 @@ if (is_win) {
       "//third_party/libyuv",
     ]
     libs = [
+      "linko_wgc.lib",
       "mf.lib",
       "mfplat.lib",
       "mfuuid.lib",
