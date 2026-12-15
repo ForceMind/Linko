@@ -30,6 +30,8 @@ graphics = [
 assert graphics, f"CGEventTypes.h not found under SDK {sdk}"
 event_types = graphics[0].read_text()
 wheel_fields = {
+    "WHEEL_PHASE": "kCGScrollWheelEventScrollPhase",
+    "WHEEL_MOMENTUM": "kCGScrollWheelEventMomentumPhase",
     "WHEEL_AXIS1": "kCGScrollWheelEventDeltaAxis1",
     "WHEEL_AXIS2": "kCGScrollWheelEventDeltaAxis2",
     "WHEEL_CONTINUOUS": "kCGScrollWheelEventIsContinuous",

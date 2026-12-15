@@ -1,5 +1,15 @@
 # Validation record
 
+### macOS continuous scroll ownership
+
+The macOS workspace tests feed unposted CoreGraphics events through the existing
+tap callback and receive engine. Empty phases and old inertia must leave the
+receiver active. A direct half-line must still drain it. Separate accumulator
+tests cover cancellation, new gestures, same-lease inertia and lease changes.
+A return-to-local callback test checks that the previous remote gesture's final
+delta and inertia are suppressed and that a fresh local gesture passes through.
+The SDK check includes both phase fields. Physical trackpad behavior remains C06.
+
 2026-10-22, isolated cloud Linux development environment. No user Mac/PC changes.
 
 | Check | Result |
