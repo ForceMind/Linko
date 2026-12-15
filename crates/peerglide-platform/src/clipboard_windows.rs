@@ -16,8 +16,8 @@ use windows_sys::{
         System::{
             DataExchange::{
                 CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-                GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
-                SetClipboardData,
+                GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
             LibraryLoader::GetModuleHandleW,
             Memory::{
@@ -170,7 +170,11 @@ impl NativeClipboard {
     }
 
     fn origin(&self, revision: u64) -> Origin {
-        if self.imported_revision == Some(revision) {
+        // Windows may advance the sequence when CloseClipboard synthesizes
+        // additional formats. This private window only owns imported data.
+        // SAFETY: both snapshot callers hold Access and the HWND is live.
+        let owner = unsafe { GetClipboardOwner() };
+        if self.imported_revision == Some(revision) || owner == self.window {
             Origin::Imported
         } else {
             Origin::Local
