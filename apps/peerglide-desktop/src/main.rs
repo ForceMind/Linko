@@ -434,6 +434,8 @@ struct Options {
     /// Choose the local receive screen by its current desktop origin, X,Y.
     #[arg(long, requires_all = ["native", "allow_control"], value_parser = parse_display_origin)]
     receive_display: Option<(f64, f64)>,
+    #[arg(long, requires = "receive_display", hide = true)]
+    receive_display_stamp: Option<String>,
     #[arg(skip)]
     receive_selection: Option<Arc<peerglide_platform::ReceiveDisplay>>,
     /// Require confirmation from the selected computer's layout listener before sending input.
@@ -1110,7 +1112,12 @@ async fn run(mut o: Options, address: Option<SocketAddr>, probe: bool) -> Result
     );
     o.receive_selection = o
         .receive_display
-        .map(peerglide_platform::ReceiveDisplay::select)
+        .map(|origin| {
+            peerglide_platform::ReceiveDisplay::select_checked(
+                origin,
+                o.receive_display_stamp.as_deref(),
+            )
+        })
         .transpose()?
         .map(Arc::new);
     let managed = o.managed;

@@ -87,6 +87,26 @@ pub struct Display {
     pub rotation: Rotation,
 }
 
+impl Display {
+    /// Local GUI-to-worker guard only. Do not send native handles to the peer.
+    pub fn selection_stamp(self) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&self.id.0.to_le_bytes());
+        let bounds = self.bounds;
+        for value in [
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+            self.scale,
+        ] {
+            hash.update(&value.to_le_bytes());
+        }
+        hash.update(&[self.rotation as u8]);
+        hash.finalize().to_hex().to_string()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutError {
     PrimaryMissing,
@@ -409,6 +429,26 @@ mod tests {
             },
             scale,
             rotation: Rotation::Upright,
+        }
+    }
+
+    #[test]
+    fn same_origin_does_not_authorize_a_replaced_or_reconfigured_display() {
+        let left = display(2, [-1080.0, 0.0, 0.0, 1920.0], 1.5);
+        let stamp = left.selection_stamp();
+        for changed in [
+            Display {
+                id: DisplayId(3),
+                ..left
+            },
+            Display { scale: 2.0, ..left },
+            Display {
+                rotation: Rotation::Clockwise90,
+                ..left
+            },
+            display(2, [-1080.0, 0.0, 0.0, 1080.0], 1.5),
+        ] {
+            assert_ne!(stamp, changed.selection_stamp());
         }
     }
 
