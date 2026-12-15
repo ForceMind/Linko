@@ -64,7 +64,7 @@ impl std::error::Error for ReceiveError {}
 #[cfg(any(windows, target_os = "macos", test))]
 mod implementation {
     use super::*;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     use crate::input_diagnostics::{InputDiagnostics, ReceiveCommand};
     use crate::now_ms;
     use crate::shared_keyboard::{self, KeyOwners, Keys, LocalKey};
@@ -258,7 +258,7 @@ mod implementation {
         },
     }
     impl Kind {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         fn diagnostic_kind(&self) -> Option<ReceiveCommand> {
             match self {
                 Self::Begin => Some(ReceiveCommand::Begin),
@@ -360,7 +360,7 @@ mod implementation {
         sender: SyncSender<Command>,
         control: ReceiveControl,
         drain_started: watch::Receiver<Option<CaptureEpoch>>,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         diagnostics: Option<Arc<InputDiagnostics>>,
         next_request: u64,
         _single: PhantomData<Cell<()>>,
@@ -391,7 +391,7 @@ mod implementation {
                 armed: true,
             };
             let (reply, result) = oneshot::channel();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let diagnostic_kind = kind.diagnostic_kind();
             let command = Command {
                 request,
@@ -412,7 +412,7 @@ mod implementation {
                 Ok(Err(_)) => Err(ReceiveError::Closed),
                 Err(_) => Err(ReceiveError::Timeout),
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let (Err(ReceiveError::Timeout), Some(diagnostics), Some(kind)) =
                 (&result, &self.diagnostics, diagnostic_kind)
             {
@@ -471,6 +471,11 @@ mod implementation {
             })
             .await
             .unwrap_or(Err(ReceiveError::Timeout));
+            // The outer fence can expire between two successful receipt polls.
+            #[cfg(any(windows, target_os = "macos"))]
+            if let (Err(ReceiveError::Timeout), Some(diagnostics)) = (&result, &self.diagnostics) {
+                diagnostics.record_receive_timeout(ReceiveCommand::Pointer);
+            }
             if result.is_ok() {
                 self.control
                     .shared
@@ -532,7 +537,7 @@ mod implementation {
                     (ReceiveSnapshot::Draining, _) => observed.map(|()| ReceiveAck::Submitted),
                     _ => Err(ReceiveError::Stale),
                 };
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if let (Err(ReceiveError::Timeout), Some(diagnostics)) = (result, &self.diagnostics)
                 {
                     diagnostics.record_receive_timeout(ReceiveCommand::Drain);
@@ -821,7 +826,7 @@ mod implementation {
                 sender,
                 control: control.clone(),
                 drain_started: drain_observer,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 diagnostics: capture.and_then(|gate| gate.0.diagnostics.get()).cloned(),
                 next_request: 1,
                 _single: PhantomData,
@@ -2645,14 +2650,65 @@ mod implementation {
             assert!(!backend.effects.contains(&Effect::Key(6, true)));
         }
 
+        #[cfg(any(windows, target_os = "macos"))]
+        #[tokio::test]
+        async fn missing_pointer_receipt_records_the_first_timeout_and_drains() {
+            use crate::input_diagnostics::{Phase, ReceiveLoopPhase};
+
+            let (mut driver, mut engine, mut backend, _) = setup(8);
+            let diagnostics = Arc::new(InputDiagnostics::default());
+            driver.diagnostics = Some(diagnostics.clone());
+            let epoch = begin(&mut driver, &mut engine, &mut backend, now_ms());
+            diagnostics.set_receive_phase(ReceiveLoopPhase::Wait);
+            let mut polls = 0;
+            let result = tokio::select! {
+                result = driver.stop_pointer(epoch) => result,
+                () = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        if let Ok(command) = engine.inbox.try_recv() {
+                            assert!(matches!(command.kind, Kind::StopPointer { .. }));
+                            let reply = command.reply.unwrap();
+                            assert!(reply.send(Ok(Reply::PointerStopped(false))).is_ok());
+                            polls += 1;
+                        }
+                    }
+                } => unreachable!(),
+            };
+            assert!(polls > 0);
+            assert_eq!(result, Err(ReceiveError::Timeout));
+            assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Draining);
+            diagnostics.set_receive_phase(ReceiveLoopPhase::Pump);
+            diagnostics.record_receive_timeout(ReceiveCommand::Drain);
+            let summary = diagnostics.snapshot(Phase::End).to_string();
+            assert!(crate::input_diagnostics::is_summary(&summary));
+            assert!(summary.ends_with(" first_rx_to=24"));
+            pump(&mut engine, &mut backend, now_ms());
+            assert_eq!(driver.snapshot(epoch), ReceiveSnapshot::Retired);
+        }
+
         #[tokio::test]
         async fn bounded_timeout_cancels_late_begin_and_down_even_without_any_native_pump_progress()
         {
             let (mut driver, mut engine, mut backend, _) = setup(8);
+            #[cfg(target_os = "macos")]
+            {
+                let diagnostics = Arc::new(InputDiagnostics::default());
+                diagnostics.set_receive_phase(crate::input_diagnostics::ReceiveLoopPhase::Pump);
+                driver.diagnostics = Some(diagnostics);
+            }
             let result = tokio::time::timeout(Duration::from_secs(2), driver.begin())
                 .await
                 .unwrap();
             assert_eq!(result, Err(ReceiveError::Timeout));
+            #[cfg(target_os = "macos")]
+            assert!(driver
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .snapshot(crate::input_diagnostics::Phase::End)
+                .to_string()
+                .ends_with(" first_rx_to=12"));
             let clock = now_ms();
             pump(&mut engine, &mut backend, clock);
             assert!(backend.effects.is_empty());

@@ -2,6 +2,7 @@
 use super::*;
 use crate::display_layout::{Bounds, Display, DisplayId, Layout, Rotation};
 use anyhow::{ensure, Context};
+use input_diagnostics::ReceiveLoopPhase;
 use std::cell::Cell;
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut, sync::Mutex};
 type Ref = *mut c_void;
@@ -510,6 +511,7 @@ pub(super) fn capture_receiving(
                 && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
             let mut last_turn = std::time::Instant::now();
             loop {
+                backend.mark_receive(ReceiveLoopPhase::Desktop);
                 super::note_loop_gap(&receive_gate, &mut last_turn);
                 // Fail-open path independent of the async session: a watchdog,
                 // Emergency, fault or stop that leaves Remote reconnects here.
@@ -520,6 +522,7 @@ pub(super) fn capture_receiving(
                     || receive_gate.receiving_epoch().is_some();
                 source_health.sample(&mut backend, debt);
                 // SDK posts can reenter callback; never hold STATE across pump.
+                backend.mark_receive(ReceiveLoopPhase::Pump);
                 let immediate = engine.pump(&mut backend, now_ms(), stop.load(Ordering::Acquire));
                 let stopping = stop.load(Ordering::Acquire) || engine.control().stop_requested();
                 let keep = STATE.with_borrow_mut(|state| {
@@ -541,6 +544,7 @@ pub(super) fn capture_receiving(
                 if !receive_gate.0.healthy.load(Ordering::Acquire) {
                     break;
                 }
+                backend.mark_receive(ReceiveLoopPhase::Wait);
                 let result = CFRunLoopRunInMode(
                     kCFRunLoopDefaultMode,
                     if immediate { 0.0 } else { 0.05 },
@@ -556,6 +560,7 @@ pub(super) fn capture_receiving(
                     break;
                 }
             }
+            backend.mark_receive(ReceiveLoopPhase::Shutdown);
             engine.pump(&mut backend, now_ms(), true);
             let _ = engine.outcome();
             CGEventTapEnable(tap, false);
@@ -1382,7 +1387,14 @@ mod tests {
             None
         };
         let (events, _received) = capture_event_channel();
-        let mut session = capture_with_gate(events, input_capabilities(), None, display, gate)?;
+        let diagnostics = Arc::new(input_diagnostics::InputDiagnostics::default());
+        let mut session = capture_with_gate(
+            events,
+            input_capabilities(),
+            Some(diagnostics.clone()),
+            display,
+            gate,
+        )?;
         let mut driver = session
             .take_receive_driver()?
             .context("missing macOS receive driver")?;
@@ -1462,8 +1474,12 @@ mod tests {
         }
         .await;
         let shutdown = session.shutdown();
-        result?;
+        let summary = diagnostics
+            .snapshot(input_diagnostics::Phase::End)
+            .to_string();
+        result.with_context(|| summary.clone())?;
         shutdown?;
+        ensure!(!summary.contains("first_rx_to="), "{summary}");
         Ok(())
     }
 
