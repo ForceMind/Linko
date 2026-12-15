@@ -150,6 +150,8 @@ async fn share(
             }
         } => result?,
     };
+    let expiry = session.consent_expiry();
+    tokio::pin!(expiry);
     let stopped = Arc::new(AtomicBool::new(false));
     let stop_capture = stopped.clone();
     let (samples, mut received) = tokio::sync::mpsc::channel(2);
@@ -162,6 +164,7 @@ async fn share(
             tokio::select! {
                 biased;
                 result = &mut stop => return result.map_err(anyhow::Error::from),
+                _ = &mut expiry => anyhow::bail!("audio consent expired"),
                 _ = connection.closed() => anyhow::bail!("audio playback peer disconnected"),
                 packet = received.recv() => {
                     let Some(samples) = packet else { return Ok(()); };

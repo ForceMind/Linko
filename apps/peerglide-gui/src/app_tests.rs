@@ -121,8 +121,21 @@ fn pointer_handoff_is_persisted_separately_and_only_for_the_selected_peer() -> R
         flags(&app, SessionMode::Communication, &pin),
         (false, false)
     );
+    let previous = app.config.clone();
     app.config.shared_keyboard = true;
-    assert_eq!(flags(&app, SessionMode::Native, &pin), (true, true));
+    app.save_device_permissions(previous);
+    drop(app);
+    let mut app = App::load(fixture.path.clone());
+    for listen in [false, true] {
+        app.config.listen = listen;
+        assert_eq!(flags(&app, SessionMode::Native, &pin), (true, true));
+        assert_eq!(flags(&app, SessionMode::Native, "other"), (false, false));
+        assert_eq!(flags(&app, SessionMode::Probe, &pin), (false, false));
+        assert_eq!(
+            flags(&app, SessionMode::Communication, &pin),
+            (false, false)
+        );
+    }
     app.config.allow = false;
     assert_eq!(flags(&app, SessionMode::Native, &pin), (false, false));
     app.config.allow = true;

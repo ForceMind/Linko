@@ -144,6 +144,7 @@ async fn play(
             }
         } => result?,
     };
+    session.check_playback()?;
     let mut player = open_player(device)?;
     let result = drive(&session, &mut stop, |samples| {
         player.submit(samples, volume)
@@ -196,6 +197,7 @@ where
                 let playout = buffer.render(epoch, &mut output);
                 started |= playout == Playout::Audio;
                 if started {
+                    session.check_playback()?;
                     submit(&output)?;
                 }
             }

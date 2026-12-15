@@ -446,7 +446,7 @@ fn capture_impl(
                     if MsgWaitForMultipleObjectsEx(
                         0,
                         std::ptr::null(),
-                        50,
+                        cursor.wait_ms(),
                         QS_ALLINPUT,
                         MWMO_INPUTAVAILABLE,
                     ) == WAIT_FAILED
@@ -999,6 +999,8 @@ const KEYS: &[(u16, u16, bool)] = &[
     (0x62, 0x52, false),
     (0x63, 0x53, false),
     (0x64, 0x56, false),
+    (0x65, 0x5d, true),
+    (0x67, 0x59, false),
     (0x68, 0x64, false),
     (0x69, 0x65, false),
     (0x6a, 0x66, false),
@@ -1322,7 +1324,9 @@ mod tests {
             ensure!(matches!(session.gate.route(), Some(CaptureRoute::Local(_))));
             ensure!(cursor_info().flags == CURSOR_SHOWING);
         }
+        windows_cursor_host::DEFER_BASELINE.store(mode == "normal", Ordering::Release);
         let first = source_grant(&session)?;
+        ensure!(!windows_cursor_host::DEFER_BASELINE.load(Ordering::Acquire));
         if mode == "kill" {
             // The parent observes our hidden cursor and terminates only its
             // own disposable fixture. Bound the child if the parent exits.
@@ -2113,6 +2117,22 @@ mod tests {
         assert_eq!(from_scan(0x1d, false), Some(0xe0));
         assert_eq!(from_scan(0x1d, true), Some(0xe4));
     }
+    #[test]
+    fn application_and_keypad_equals_preserve_scan_and_release() {
+        assert_eq!(from_scan(0x0d, false), Some(0x2e));
+        assert_eq!(to_scan(0x66), None);
+        for (usage, scan, extended) in [(0x65, 0x5d, true), (0x67, 0x59, false)] {
+            assert_eq!(from_scan(scan, extended), Some(usage));
+            assert_eq!(from_scan(scan, !extended), None);
+            for down in [true, false] {
+                let key = key_input(usage, down).unwrap();
+                assert_eq!(key.wScan, scan);
+                assert_eq!(key.dwFlags & KEYEVENTF_EXTENDEDKEY != 0, extended);
+                assert_eq!(key.dwFlags & KEYEVENTF_KEYUP != 0, !down);
+            }
+        }
+    }
+
     #[test]
     fn extended_function_keys_keep_scan_identity_and_balanced_release() {
         let scans = [

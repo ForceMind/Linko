@@ -357,6 +357,7 @@ where
     });
     let mut receiver = Receiver::default();
     let mut worker: Option<Worker> = None;
+    let mut last_motion: Option<Motion> = None;
     let result = async {
         loop {
             tokio::select! {
@@ -406,6 +407,12 @@ where
                                 }
                             }
                             ensure!(receiver.input(lease, event, now_ms()), "X11 input lease ended during submission");
+                            if let Some(point) = last_motion.filter(|point| {
+                                receiver.can_restore_motion_after(*point, cursor, now_ms())
+                                    && connection.close_reason().is_none()
+                            }) {
+                                owner.replace_motion(ReceivePoint { x: point.x, y: point.y })?;
+                            }
                         },
                         Message::Hello { .. } => anyhow::bail!("unexpected repeated input handshake"),
                         _ => (),
@@ -415,6 +422,7 @@ where
                     let bytes = datagram?;
                     if let (Some(owner), Ok(point)) = (&worker, decode::<Motion>(&bytes)) {
                         if receiver.motion(point, now_ms()) {
+                            last_motion = Some(point);
                             owner.replace_motion(ReceivePoint { x: point.x, y: point.y })?;
                         }
                     }

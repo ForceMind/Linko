@@ -161,6 +161,10 @@ impl Manifest {
     pub fn size(&self) -> u64 {
         self.size
     }
+    /// Whole-file digest already computed while freezing the source.
+    pub fn content_digest(&self) -> Digest {
+        self.whole
+    }
     pub fn chunks(&self) -> usize {
         self.chunks.len()
     }

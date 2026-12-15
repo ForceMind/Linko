@@ -468,6 +468,8 @@ pub(super) fn capture_receiving(
             STATE.set(Some(state));
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
             let _ = ready.send(true);
+            let mut trace_retirement = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
             let mut last_turn = std::time::Instant::now();
             loop {
                 super::note_loop_gap(&receive_gate, &mut last_turn);
@@ -485,6 +487,16 @@ pub(super) fn capture_receiving(
                 let keep = STATE.with_borrow_mut(|state| {
                     state.as_mut().is_some_and(|s| s.keep_running(stopping))
                 });
+                if stopping && trace_retirement {
+                    trace_retirement = false;
+                    // Aggregate ownership only, outside the event tap.
+                    let debt = STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.pairs.debt));
+                    eprintln!(
+                        "hosted mac retirement: debt={debt} pending={} engine_ready={}",
+                        shared_keys_pending(),
+                        engine.can_exit()
+                    );
+                }
                 if !keep && engine.can_exit() {
                     break;
                 }
@@ -1028,6 +1040,7 @@ const KEYS: &[(u16, u16)] = &[
     (0x62, 82),
     (0x63, 65),
     (0x64, 10),
+    (0x67, 81),
     (0x68, 105),
     (0x69, 107),
     (0x6a, 113),
@@ -1268,6 +1281,9 @@ mod tests {
     }
     #[test]
     fn key_positions_roundtrip() {
+        assert_eq!(from_code(24), Some(0x2e));
+        assert_eq!(from_code(81), Some(0x67));
+        assert_eq!(to_code(0x66), None);
         for &(u, c) in KEYS {
             assert_eq!(to_code(u), Some(c));
             assert_eq!(from_code(c), Some(u));

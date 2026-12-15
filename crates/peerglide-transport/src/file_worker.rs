@@ -38,8 +38,13 @@ pub enum Request {
     },
 }
 
+/// Only held in memory by the local controller. Never send or log this value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SourceStamp([u8; 32]);
+
 pub enum Event {
-    Prepared([u8; 16]),
+    Prepared([u8; 16], SourceStamp),
+    SourceChanged,
     Listening(SocketAddr),
     Offer(Offer),
     Sent {
@@ -112,6 +117,7 @@ impl Drop for Job {
 }
 
 struct Status {
+    expected: Option<SourceStamp>,
     events: mpsc::SyncSender<Event>,
     progress: Arc<Mutex<Option<Progress>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -134,10 +140,20 @@ impl Status {
 }
 
 pub fn start(
+    request: Request,
+    identity: Identity,
+    pinned_peer: Vec<u8>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<Job> {
+    start_checked(request, identity, pinned_peer, wake, None)
+}
+
+pub fn start_checked(
     mut request: Request,
     identity: Identity,
     pinned_peer: Vec<u8>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    expected: Option<SourceStamp>,
 ) -> Result<Job> {
     if let Request::Send { target, .. } = &mut request {
         *target = peer_destination(*target).context("invalid file transfer destination")?;
@@ -149,6 +165,7 @@ pub fn start(
     let cancellation = Cancellation::default();
     let progress = Arc::new(Mutex::new(None));
     let status = Status {
+        expected,
         events: tx,
         progress: progress.clone(),
         wake,
@@ -240,7 +257,11 @@ async fn run(
             prepare_handoff,
         } => {
             let source = Source::open(source, resume_id, stop.clone()).await?;
-            status.post(Event::Prepared(source.id()))?;
+            let stamp = SourceStamp(source.content_digest());
+            if status.expected.is_some_and(|expected| expected != stamp) {
+                return Ok(Event::SourceChanged);
+            }
+            status.post(Event::Prepared(source.id(), stamp))?;
             let bind = match target.ip() {
                 IpAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
                 IpAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -653,7 +674,7 @@ mod tests {
             right_pin,
             wake,
         )?;
-        let Event::Prepared(id) = next(&mut sender)? else {
+        let Event::Prepared(id, _) = next(&mut sender)? else {
             anyhow::bail!("sender did not prepare");
         };
         let Event::Offer(offer) = next(&mut receiver)? else {

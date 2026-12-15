@@ -1069,7 +1069,7 @@ impl App {
                     SetupStep::Permissions => {
                         ui.heading("选择你需要的协作方式");
                         ui.checkbox(&mut self.wizard_allow, "允许另一台把键鼠输入发送到本机");
-                        ui.weak("不能替另一台授权本机控制它。剪贴板/文件尚未提供，默认不开放。");
+                        ui.weak("只能授权另一台控制本机。剪贴板和文件需单独确认。");
                         if ui.button("保存本机许可并继续").clicked() {
                             let old = self.config.clone();
                             self.config.allow = self.wizard_allow;
