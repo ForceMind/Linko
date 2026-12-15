@@ -267,6 +267,15 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn wait_ms(&self) -> u32 {
+        // The ordinary idle wait would consume the entire baseline deadline.
+        if self.panel.as_ref().is_some_and(|panel| panel.waiting) {
+            5
+        } else {
+            50
+        }
+    }
+
     pub(super) fn tick(&mut self, gate: &CaptureGate, stopping: bool) {
         let slot = &gate.0.cursor_request;
         let token = slot.load(Ordering::Acquire);

@@ -446,7 +446,7 @@ fn capture_impl(
                     if MsgWaitForMultipleObjectsEx(
                         0,
                         std::ptr::null(),
-                        50,
+                        cursor.wait_ms(),
                         QS_ALLINPUT,
                         MWMO_INPUTAVAILABLE,
                     ) == WAIT_FAILED
