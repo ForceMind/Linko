@@ -52,7 +52,7 @@ impl Panel {
         }
     }
 
-    pub(super) fn receive_origin(&self) -> anyhow::Result<Option<(f64, f64)>> {
+    fn selected_display(&self) -> anyhow::Result<Option<Display>> {
         let Some(selected) = self.receive_display else {
             return Ok(None);
         };
@@ -63,7 +63,27 @@ impl Panel {
                 }).count() == 1)
         });
         anyhow::ensure!(current, "接收屏幕已变化或正在读取，请重新选择");
-        Ok(Some((selected.bounds.left, selected.bounds.top)))
+        Ok(Some(selected))
+    }
+
+    pub(super) fn drop_display(&self, layout: &Layout) -> anyhow::Result<Display> {
+        if let Some(selected) = self.selected_display()? {
+            let bounds = selected.bounds;
+            let mut matches = layout.displays().iter().filter(|display| {
+                display.bounds.left == bounds.left && display.bounds.top == bounds.top
+            });
+            anyhow::ensure!(
+                matches.next() == Some(&selected) && matches.next().is_none(),
+                "接收屏幕已变化，请重新选择"
+            );
+            return Ok(selected);
+        }
+        layout
+            .displays()
+            .iter()
+            .find(|display| display.id == layout.primary())
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("找不到接收显示器"))
     }
 
     pub(super) fn ui(
@@ -109,7 +129,7 @@ impl Panel {
                             }
                         }
                     });
-                    if self.receive_origin().is_err() {
+                    if self.selected_display().is_err() {
                         ui.label("先重新选择接收屏幕，再开启键鼠协同。");
                     }
                 }
@@ -128,8 +148,12 @@ impl App {
         mode: SessionMode,
     ) -> anyhow::Result<()> {
         if mode == SessionMode::Native && self.config.allow {
-            if let Some((x, y)) = self.display_inventory.receive_origin()? {
+            if let Some(display) = self.display_inventory.selected_display()? {
+                let (x, y) = (display.bounds.left, display.bounds.top);
                 command.arg(format!("--receive-display={x},{y}"));
+                command
+                    .arg("--receive-display-stamp")
+                    .arg(display.selection_stamp());
             }
         }
         Ok(())
@@ -191,10 +215,7 @@ mod tests {
         let fixture = super::super::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
         app.display_inventory = panel;
-        assert_eq!(
-            app.display_inventory.receive_origin()?,
-            Some((-1600.0, 0.0))
-        );
+        assert_eq!(app.display_inventory.selected_display()?, Some(secondary));
         let mut command = std::process::Command::new("peerglide");
         app.configure_receive_display(&mut command, SessionMode::Native)?;
         assert_eq!(command.get_args().len(), 0);
@@ -207,8 +228,13 @@ mod tests {
             "--receive-display=-1600,0"
         );
 
+        assert_eq!(
+            command.get_args().nth(2).unwrap(),
+            secondary.selection_stamp().as_str()
+        );
         secondary.scale = 1.5;
         let updated = Layout::new(main.id, vec![main, secondary]).unwrap();
+        assert!(app.display_inventory.drop_display(&updated).is_err());
         *app.display_inventory.state.lock().unwrap() = State::Ready(Arc::new(updated));
         assert!(app
             .configure_receive_display(&mut command, SessionMode::Native)
