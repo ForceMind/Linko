@@ -1,5 +1,20 @@
 # Validation record
 
+### Scroll and initial wait integration (#443–#445)
+
+- [Before the guard](https://github.com/ForceMind/Linko/actions/runs/49659431429/job/152953672357),
+  replacing the enrolled certificate during a silent handshake produced a second
+  waiting state. This does not establish the cause of the earlier Windows timeout.
+- At e5bbfff the first-wait checks passed on
+  [Windows](https://github.com/ForceMind/Linko/actions/runs/49661262367/job/152960189510),
+  [macOS](https://github.com/ForceMind/Linko/actions/runs/49661262367/job/152960189634)
+  and [Linux](https://github.com/ForceMind/Linko/actions/runs/49661262367/job/152960189196).
+  Mac callback and cursor restoration checks and Linux scroll frame and
+  authenticated loopback checks passed. Physical scrolling still needs C06.
+- The stacked branch lacked a successful package baseline. Use the retained
+  [a48b2a5 packages](https://github.com/ForceMind/Linko/actions/runs/49625377399)
+  for integration rehearsal. A skipped rollback is not evidence of recovery.
+
 ### Initial connection identity changes
 
 The managed first-wait smoke binds a silent UDP listener and observes the first
