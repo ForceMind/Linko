@@ -7,6 +7,10 @@ rust-version = "1.95"
 [[bin]]
 name = "peerglide-gui"
 path = "src/main.rs"
+[[test]]
+name = "hosted_clipboard"
+path = "tests/hosted_clipboard.rs"
+harness = false
 [dependencies]
 clap.workspace = true
 peerglide-protocol.workspace = true
