@@ -1256,6 +1256,7 @@ async fn supervise(
             biased;
             _ = stop_requested(&mut stop) => return Ok(()),
             _ = initial_wait_deadline(initial.deadline()) => return Err(reconnect::InitialWaitExpired.into()),
+            error = changed_identity(o, &id.certificate, &peer), if initial.waiting() => return Err(error),
             _ = tokio::time::sleep(backoff.next_delay()) => (),
         }
     }
@@ -1269,6 +1270,17 @@ struct Attempt<'a> {
     initial: &'a mut reconnect::InitialWait,
     rebuilding_display_layout: bool,
 }
+// Only selected before the first session. A silent peer can keep a single
+// handshake pending, so checking just at retry boundaries is insufficient.
+async fn changed_identity(o: &Options, local: &[u8], peer: &[u8]) -> anyhow::Error {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Err(error) = reconnect::verify_pins(&o.identity, &o.peer_cert, local, peer) {
+            return error;
+        }
+    }
+}
+
 async fn initial_wait_deadline(deadline: Option<tokio::time::Instant>) {
     if let Some(deadline) = deadline {
         tokio::time::sleep_until(deadline).await;
@@ -1318,6 +1330,7 @@ async fn run_inner(
         biased;
         _ = stop_requested(&mut stop) => None,
         _ = initial_wait_deadline(initial.deadline()) => Some(Err(reconnect::InitialWaitExpired.into())),
+        error = changed_identity(o, &id.certificate, peer), if initial.waiting() => Some(Err(error)),
         result = async {
     let (c, mut tx, mut rx) = if let Some(addr) = address {
         let c = tokio::time::timeout(Duration::from_secs(5), e.connect(addr, "peerglide.local")?)
