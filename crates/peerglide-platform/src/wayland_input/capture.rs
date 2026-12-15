@@ -107,7 +107,9 @@ impl DeviceState {
                             (total / PIXELS_PER_STEP).clamp(-12.0, 12.0) as i16
                         });
                         if x != 0 || y != 0 {
-                            batch.samples.push(Sample::Input(Input::Scroll { x, y: -y }));
+                            batch
+                                .samples
+                                .push(Sample::Input(Input::Scroll { x, y: -y }));
                         }
                     }
                     Pending::Pixels(_) => self.pixels = [0.0; 2],
@@ -285,7 +287,10 @@ impl Capture {
                 let ptr = self.event_device(event)?;
                 let sample = match kind {
                     ffi::SCROLL_DELTA | ffi::SCROLL_STOP | ffi::SCROLL_CANCEL => {
-                        ensure!(self.options.scroll, "Wayland scroll capture was not enabled");
+                        ensure!(
+                            self.options.scroll,
+                            "Wayland scroll capture was not enabled"
+                        );
                         // SAFETY: the device belongs to this live scroll event. Only
                         // virtual devices report logical pixels, not millimetres.
                         let device_type = unsafe { (self.api.ei_device_get_type)(ptr.as_ptr()) };
@@ -487,10 +492,12 @@ mod tests {
         device.frame(Some(15), &mut batch)?;
         assert!(batch.samples.is_empty() && !batch.discrete);
         device.sequence = Some(15);
-        device.pending.push(Pending::Ready(Sample::Input(Input::Key {
-            usage: 4,
-            down: true,
-        })));
+        device
+            .pending
+            .push(Pending::Ready(Sample::Input(Input::Key {
+                usage: 4,
+                down: true,
+            })));
         device.frame(Some(15), &mut batch)?;
         assert!(batch.discrete);
         assert_eq!(batch.samples.len(), 1);
