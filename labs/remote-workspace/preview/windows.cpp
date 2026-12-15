@@ -212,7 +212,7 @@ public:
                 try {
                     capture(stopToken, source);
                 } catch (hresult_error const& error) {
-#ifdef LINKO_RW03_CI
+#if defined(LINKO_RW03_CI) || defined(LINKO_RW04_CAPTURE)
                     std::fprintf(stderr, "WGC HRESULT 0x%08X\n", static_cast<unsigned>(error.code().value));
 #else
                     static_cast<void>(error);
@@ -244,6 +244,7 @@ public:
     }
 };
 
+#ifndef LINKO_RW04_CAPTURE
 struct App {
     HWND list{};
     HWND status{};
@@ -465,8 +466,10 @@ int smoke(HINSTANCE instance) {
     return preview.view().second ? 15 : 0;
 }
 #endif
+#endif // LINKO_RW04_CAPTURE
 } // namespace
 
+#ifndef LINKO_RW04_CAPTURE
 #ifdef LINKO_RW03_CI
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -509,3 +512,4 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     return result < 0 ? 1 : 0;
 }
 #endif
+#endif // LINKO_RW04_CAPTURE
