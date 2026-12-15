@@ -143,10 +143,18 @@ with tempfile.TemporaryDirectory(prefix="peerglide-initial-wait-") as folder:
         no_input(log, True)
         print("PASS: managed stop cancels initial negotiation")
 
-        client, log = connector(free_address(), 15)
-        pin.write_bytes((c / "node.crt.der").read_bytes())
-        assert client.wait(timeout=12) != 0, log.read_text()
+        # Hold the UDP port open without replying. A refused port can otherwise
+        # trigger a retry before the initial handshake observes the changed pin.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+            silent.bind(("127.0.0.1", 0))
+            silent.settimeout(5)
+            client, log = connector(f"127.0.0.1:{silent.getsockname()[1]}", 15)
+            silent.recvfrom(65535)
+            pin.write_bytes((c / "node.crt.der").read_bytes())
+            assert client.wait(timeout=12) != 0, log.read_text()
         assert "identity files changed" in log.read_text() and "Authenticated" not in states(log)
+        assert states(log).count("WaitingForPeer") == 1, log.read_text()
+        assert states(log)[-1] == "Failed", log.read_text()
         no_input(log, True)
         pin.write_bytes((b / "node.crt.der").read_bytes())
         print("PASS: changed enrolled pin stops initial retry")
