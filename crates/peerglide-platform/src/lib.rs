@@ -3395,6 +3395,22 @@ mod fresh_escape_tests {
         fn consumed_modifiers_held(&self) -> bool {
             self.state.suppressed_modifiers()
         }
+        fn shared_keyboard(&self) -> bool {
+            self.state.pairs.local_keys.is_some()
+        }
+        fn shared_keys_pending(&self) -> bool {
+            self.state
+                .pairs
+                .local_keys
+                .as_ref()
+                .is_some_and(|queue| !queue.is_empty())
+        }
+        fn pop_shared_key(&mut self) -> Option<shared_keyboard::LocalKey> {
+            self.state.pairs.local_keys.as_mut()?.pop()
+        }
+        fn transfer_shared_keys(&mut self, epoch: CaptureEpoch, retained: &shared_keyboard::Keys) {
+            self.state.transfer_shared_keys(epoch, retained, false);
+        }
         fn pointer(&mut self, _point: ReceivePoint) -> Result<(), NativeFailure> {
             Ok(())
         }
@@ -3523,12 +3539,12 @@ mod fresh_escape_tests {
             pending.await.unwrap()
         }
         async fn own_remote_ctrl(&mut self, epoch: CaptureEpoch) {
+            self.remote_key(epoch, 0xe0, true).await;
+        }
+        async fn remote_key(&mut self, epoch: CaptureEpoch, usage: u16, down: bool) {
             let mut pending = Box::pin(self.driver.input(
                 epoch,
-                Input::Key {
-                    usage: 0xe0,
-                    down: true,
-                },
+                Input::Key { usage, down },
                 ReceivePoint { x: 0.5, y: 0.5 },
             ));
             poll_fn(|cx| {
@@ -3589,6 +3605,43 @@ mod fresh_escape_tests {
             self.pump();
             assert_eq!(self.force_calls, 0);
             assert!(!self.state.suppressed_modifiers());
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_keyboard_disconnect_transfers_only_the_live_local_pair() {
+        for usage in [0x68, 0xe1] {
+            for release_before_stop in [false, true] {
+                let mut rig = Rig::new();
+                rig.state.pairs = PairLedger::with_shared_keyboard(true);
+                let epoch = rig.begin().await;
+                rig.remote_key(epoch, usage, true).await;
+                rig.key(usage, true);
+                rig.key(0x69, true);
+                rig.key(0x69, false);
+                rig.pump();
+                assert_eq!(rig.up_calls, 1);
+                rig.remote_key(epoch, usage, false).await;
+                rig.remote_key(epoch, usage, true).await;
+                assert_eq!(rig.up_calls, 1);
+                if release_before_stop {
+                    // Leave this Up queued when the connection disappears.
+                    rig.key(usage, false);
+                }
+                rig.driver.control().request_stop();
+                rig.pump();
+                assert_eq!(rig.driver.snapshot(epoch), ReceiveSnapshot::Retired);
+                assert!(rig.engine.can_exit());
+                assert_eq!(rig.state.pairs.debt, 0);
+                assert!(!rig.state.keep_running(true));
+                assert_eq!(rig.up_calls, 1 + usize::from(release_before_stop));
+                if !release_before_stop {
+                    assert!(rig.state.physical_key_held(usage));
+                    let callback = rig.state.gate.begin_event();
+                    assert!(!rig.state.key_routed(usage, false, callback.route));
+                }
+                assert_eq!(rig.state.gate.held_inputs(), 0);
+            }
         }
     }
 
