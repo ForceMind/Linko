@@ -43,9 +43,15 @@ pub enum Sample {
     Unsupported,
 }
 
-impl Sample {
+enum Pending {
+    Ready(Sample),
+    Pixels([f64; 2]),
+    End([bool; 2]),
+}
+
+impl Pending {
     fn discrete(&self) -> bool {
-        !matches!(self, Self::Motion(..))
+        !matches!(self, Self::Ready(Sample::Motion(..)) | Self::End(_))
     }
 }
 
@@ -61,7 +67,8 @@ struct DeviceState {
     ptr: NonNull<Device>,
     pointer: bool,
     sequence: Option<u32>,
-    pending: Vec<Sample>,
+    pending: Vec<Pending>,
+    pixels: [f64; 2],
 }
 
 impl DeviceState {
@@ -76,9 +83,40 @@ impl DeviceState {
                 batch.samples.len() + self.pending.len() <= MAX_EVENTS,
                 "too much captured input in one EIS batch"
             );
-            batch.discrete |= self.pending.iter().any(Sample::discrete);
-            batch.samples.append(&mut self.pending);
+            batch.discrete |= self.pending.iter().any(Pending::discrete);
+            let discrete = self
+                .pending
+                .iter()
+                .any(|item| matches!(item, Pending::Ready(Sample::Wheel(..))));
+            for item in self.pending.drain(..) {
+                match item {
+                    Pending::Ready(sample) => batch.samples.push(sample),
+                    Pending::End(axes) => {
+                        for (axis, ended) in self.pixels.iter_mut().zip(axes) {
+                            if ended {
+                                *axis = 0.0;
+                            }
+                        }
+                    }
+                    Pending::Pixels(delta) if !discrete => {
+                        // v5 has whole steps only. Retain sub-step pixels on this device.
+                        const PIXELS_PER_STEP: f64 = 15.0;
+                        let [x, y] = std::array::from_fn(|i| {
+                            let total = self.pixels[i] + delta[i];
+                            self.pixels[i] = total % PIXELS_PER_STEP;
+                            (total / PIXELS_PER_STEP).clamp(-12.0, 12.0) as i16
+                        });
+                        if x != 0 || y != 0 {
+                            batch
+                                .samples
+                                .push(Sample::Input(Input::Scroll { x, y: -y }));
+                        }
+                    }
+                    Pending::Pixels(_) => self.pixels = [0.0; 2],
+                }
+            }
         } else {
+            self.pixels = [0.0; 2];
             self.pending.clear();
         }
         Ok(())
@@ -146,7 +184,7 @@ impl Capture {
                     .iter()
                     .any(|device| device.pointer && device.matches(expected));
                 batch.discrete |= self.devices.iter().any(|device| {
-                    device.matches(expected) && device.pending.iter().any(Sample::discrete)
+                    device.matches(expected) && device.pending.iter().any(Pending::discrete)
                 });
                 return Ok(batch);
             };
@@ -160,7 +198,8 @@ impl Capture {
 
     pub fn discard_prelease_motion(&mut self) {
         for device in &mut self.devices {
-            device.pending.retain(Sample::discrete);
+            device.pixels = [0.0; 2];
+            device.pending.retain(Pending::discrete);
         }
     }
 
@@ -192,6 +231,7 @@ impl Capture {
                     pointer,
                     sequence: None,
                     pending: Vec::new(),
+                    pixels: [0.0; 2],
                 });
                 Ok(())
             }
@@ -207,6 +247,7 @@ impl Capture {
                     } else {
                         self.devices[index].sequence = None;
                         self.devices[index].pending.clear();
+                        self.devices[index].pixels = [0.0; 2];
                     }
                 }
                 Ok(())
@@ -236,9 +277,30 @@ impl Capture {
                     .context("frame arrived from an unknown capture device")?;
                 device.frame(expected, batch)
             }
-            ffi::POINTER_MOTION | ffi::BUTTON_BUTTON | ffi::SCROLL_DISCRETE | ffi::KEYBOARD_KEY => {
+            ffi::POINTER_MOTION
+            | ffi::BUTTON_BUTTON
+            | ffi::SCROLL_DELTA
+            | ffi::SCROLL_STOP
+            | ffi::SCROLL_CANCEL
+            | ffi::SCROLL_DISCRETE
+            | ffi::KEYBOARD_KEY => {
                 let ptr = self.event_device(event)?;
-                let sample = self.sample(event, kind)?;
+                let sample = match kind {
+                    ffi::SCROLL_DELTA | ffi::SCROLL_STOP | ffi::SCROLL_CANCEL => {
+                        ensure!(
+                            self.options.scroll,
+                            "Wayland scroll capture was not enabled"
+                        );
+                        // SAFETY: the device belongs to this live scroll event. Only
+                        // virtual devices report logical pixels, not millimetres.
+                        let device_type = unsafe { (self.api.ei_device_get_type)(ptr.as_ptr()) };
+                        if device_type != ffi::DEVICE_VIRTUAL {
+                            return Ok(());
+                        }
+                        self.smooth_scroll(event, kind)?
+                    }
+                    _ => Pending::Ready(self.sample(event, kind)?),
+                };
                 let device = self
                     .devices
                     .iter_mut()
@@ -301,6 +363,25 @@ impl Capture {
             .context("the compositor did not provide a capture device")
     }
 
+    fn smooth_scroll(&self, event: *mut Event, kind: i32) -> Result<Pending> {
+        // SAFETY: the caller has checked the event kind and device units.
+        unsafe {
+            if kind == ffi::SCROLL_DELTA {
+                let delta = [
+                    (self.api.ei_event_scroll_get_dx)(event),
+                    (self.api.ei_event_scroll_get_dy)(event),
+                ];
+                ensure!(delta.iter().all(|v| v.is_finite()), "invalid scroll delta");
+                Ok(Pending::Pixels(delta))
+            } else {
+                Ok(Pending::End([
+                    (self.api.ei_event_scroll_get_stop_x)(event),
+                    (self.api.ei_event_scroll_get_stop_y)(event),
+                ]))
+            }
+        }
+    }
+
     fn sample(&self, event: *mut Event, kind: i32) -> Result<Sample> {
         // SAFETY: each getter is selected by the documented event type.
         unsafe {
@@ -358,27 +439,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smooth_scroll_stays_with_its_device_axes_and_activation() -> Result<()> {
+        let make = || DeviceState {
+            ptr: NonNull::dangling(),
+            pointer: true,
+            sequence: Some(8),
+            pixels: [0.0; 2],
+            pending: Vec::new(),
+        };
+        let mut a = make();
+        let mut b = make();
+        let mut batch = Batch::default();
+        for device in [&mut a, &mut b] {
+            device.pending.push(Pending::Pixels([10.0, -10.0]));
+            device.frame(Some(8), &mut batch)?;
+        }
+        assert!(batch.discrete && batch.samples.is_empty());
+        a.pending.push(Pending::End([true, false]));
+        a.pending.push(Pending::Pixels([5.0, -5.0]));
+        a.frame(Some(8), &mut batch)?;
+        assert!(matches!(
+            batch.samples.as_slice(),
+            [Sample::Input(Input::Scroll { x: 0, y: 1 })]
+        ));
+        b.frame(Some(9), &mut batch)?;
+        assert_eq!(b.pixels, [0.0; 2]);
+        a.pending.push(Pending::Pixels([15.0, -15.0]));
+        a.pending.push(Pending::Ready(Sample::Wheel(120, -120)));
+        a.frame(Some(8), &mut batch)?;
+        assert_eq!(batch.samples.len(), 2);
+        assert!(matches!(batch.samples[1], Sample::Wheel(120, -120)));
+        assert_eq!(a.pixels, [0.0; 2]);
+        Ok(())
+    }
+
+    #[test]
     fn only_complete_frames_for_the_requested_activation_reach_the_batch() -> Result<()> {
         let mut device = DeviceState {
             ptr: NonNull::dangling(),
             pointer: true,
             sequence: Some(14),
+            pixels: [0.0; 2],
             pending: vec![
-                Sample::Motion(1.0, 2.0),
-                Sample::Input(Input::Key {
+                Pending::Ready(Sample::Motion(1.0, 2.0)),
+                Pending::Ready(Sample::Input(Input::Key {
                     usage: 4,
                     down: true,
-                }),
+                })),
             ],
         };
         let mut batch = Batch::default();
         device.frame(Some(15), &mut batch)?;
         assert!(batch.samples.is_empty() && !batch.discrete);
         device.sequence = Some(15);
-        device.pending.push(Sample::Input(Input::Key {
-            usage: 4,
-            down: true,
-        }));
+        device
+            .pending
+            .push(Pending::Ready(Sample::Input(Input::Key {
+                usage: 4,
+                down: true,
+            })));
         device.frame(Some(15), &mut batch)?;
         assert!(batch.discrete);
         assert_eq!(batch.samples.len(), 1);
