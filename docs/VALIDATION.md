@@ -1,5 +1,13 @@
 # Validation record
 
+### Initial connection identity changes
+
+The managed first-wait smoke binds a silent UDP listener and observes the first
+connection attempt before replacing its temporary enrolled certificate. Expect
+failure without another waiting transition, authentication, or enabled input.
+Keep the original 12-second process limit. Polling is confined to initial
+negotiation and its backoff. The final verification before admission still applies.
+
 ### Wayland continuous scroll
 
 The Linux capture tests cover two devices, per-axis stops, activation changes
