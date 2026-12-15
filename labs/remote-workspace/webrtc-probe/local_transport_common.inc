@@ -118,6 +118,9 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
                 return;
             }
             std::lock_guard lock(mutex_);
+            if (retired_) {
+                return;
+            }
             latest_ = frame.video_frame_buffer();
             arrived_ = Clock::now();
             return;
@@ -133,6 +136,17 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
     }
 
     unsigned matches() const { return matches_.load(); }
+
+    void Retire() {
+        std::lock_guard lock(mutex_);
+        retired_ = true;
+        latest_ = nullptr;
+    }
+
+    bool HasPendingFrame() {
+        std::lock_guard lock(mutex_);
+        return latest_ != nullptr;
+    }
 
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> Take(Clock::time_point& received_at) {
         std::lock_guard lock(mutex_);
@@ -152,6 +166,7 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
     std::mutex mutex_;
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_;
     Clock::time_point arrived_;
+    bool retired_ = false;
 };
 
 class Observer final : public webrtc::PeerConnectionObserver {
@@ -259,6 +274,9 @@ class Endpoint {
     }
 
     bool Close() {
+        // Close admission before detaching. An in-flight decode must not
+        // repopulate the queue while the signaling thread drains the track.
+        observer.sink.Retire();
         if (!peer) {
             return true;
         }
@@ -570,6 +588,36 @@ bool Exercise(Runtime& runtime, uint8_t color, std::string& offer, bool check_su
     return receiving.observer.sink.matches() == stopped;
 }
 
+bool RetiresPendingFrame(Runtime& runtime) {
+    Endpoint sending(*runtime.signaling, 0);
+    Endpoint receiving(*runtime.signaling, 0, true);
+    auto source =
+        runtime.signaling->BlockingCall([] { return webrtc::make_ref_counted<FixtureTrack>(); });
+    std::string offer;
+    if (!runtime.Connect(sending, receiving, source, offer)) {
+        return false;
+    }
+    auto& sink = receiving.observer.sink;
+    for (unsigned i = 0; i < 120 && !sink.HasPendingFrame(); ++i) {
+        source->Send(120);
+        std::this_thread::sleep_for(40ms);
+    }
+    if (!sink.HasPendingFrame() || sending.observer.invalid() || receiving.observer.invalid()) {
+        std::fputs("loopback: no verified pending decoded frame before close\n", stderr);
+        return false;
+    }
+    if (!receiving.Close() || sink.HasPendingFrame() || !sending.Close()) {
+        return false;
+    }
+    // Deterministically replay a late decoder callback after the real close.
+    auto late = webrtc::VideoFrame::Builder()
+                    .set_video_frame_buffer(webrtc::I420Buffer::Create(kWidth, kHeight))
+                    .build();
+    sink.OnFrame(late);
+    Clock::time_point receipt;
+    return !sink.HasPendingFrame() && !sink.Take(receipt) && receiving.Close();
+}
+
 std::string IceUser(const std::string& sdp) {
     constexpr char leader[] = "a=ice-ufrag:";
     const auto at = sdp.find(leader);
@@ -596,6 +644,11 @@ int Run() {
     if (!passed || IceUser(first).empty() || IceUser(second).empty() || IceUser(first) == IceUser(second)) {
         return 4;
     }
+    if (!RetiresPendingFrame(runtime)) {
+        std::fputs("loopback: decoded queue retirement failed\n", stderr);
+        return 5;
+    }
+    std::puts("Loopback close: discarded pending decoded frame and rejected late callback.");
     std::puts("Loopback offer and answer: fingerprint, ICE, direction and extra media rejected.");
     std::printf("Loopback UDP/DTLS %s: decoded video, closed peers, and fresh ICE reconnection passed.\n",
                 kVideoCodec);
