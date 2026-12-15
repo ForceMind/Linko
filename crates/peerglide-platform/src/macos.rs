@@ -30,6 +30,8 @@ const WHEEL_AXIS2: u32 = 12;
 const WHEEL_CONTINUOUS: u32 = 88;
 const WHEEL_FIXED_AXIS1: u32 = 93;
 const WHEEL_FIXED_AXIS2: u32 = 94;
+const WHEEL_PHASE: u32 = 99;
+const WHEEL_MOMENTUM: u32 = 123;
 const ONE_LINE: i64 = 1 << 16;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -370,6 +372,42 @@ impl FractionalWheel {
         }
     }
 
+    fn sample(
+        &mut self,
+        route: CaptureRoute,
+        continuous: bool,
+        integer: [i16; 2],
+        fixed: [i64; 2],
+        phase: i64,
+        momentum: i64,
+    ) -> Option<[i16; 2]> {
+        // Inertia belongs to the original remote lease. Never let its tail
+        // initiate recovery on a receiver or move a newly selected target.
+        if momentum != 0 && self.route != Some(route) {
+            return None;
+        }
+        if phase & (1 | 128) != 0 {
+            self.remainder = [0; 2];
+        }
+        if phase & 8 != 0 {
+            *self = Self::new();
+            return None;
+        }
+        let empty = integer == [0; 2] && fixed == [0; 2];
+        if empty && self.route != Some(route) {
+            *self = Self::new();
+            return None;
+        }
+        let delta = self.steps(route, continuous, integer, fixed);
+        if momentum == 3 {
+            *self = Self::new();
+        } else if phase & 4 != 0 {
+            // Keep the owner for a possible inertial continuation.
+            self.remainder = [0; 2];
+        }
+        (!empty).then_some(delta)
+    }
+
     fn steps(
         &mut self,
         route: CaptureRoute,
@@ -702,8 +740,7 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                     CGEventGetIntegerValueField(event, WHEEL_AXIS2).clamp(-1200, 1200) as i16,
                     CGEventGetIntegerValueField(event, WHEEL_AXIS1).clamp(-1200, 1200) as i16,
                 ];
-                let continuous =
-                    route.remote() && CGEventGetIntegerValueField(event, WHEEL_CONTINUOUS) != 0;
+                let continuous = CGEventGetIntegerValueField(event, WHEEL_CONTINUOUS) != 0;
                 let fixed = if continuous {
                     [
                         CGEventGetIntegerValueField(event, WHEEL_FIXED_AXIS2),
@@ -712,8 +749,16 @@ unsafe extern "C" fn callback(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                 } else {
                     [0; 2]
                 };
-                let [x, y] =
-                    WHEEL.with_borrow_mut(|wheel| wheel.steps(route, continuous, integer, fixed));
+                let phase = CGEventGetIntegerValueField(event, WHEEL_PHASE);
+                let momentum = CGEventGetIntegerValueField(event, WHEEL_MOMENTUM);
+                let Some([x, y]) = WHEEL.with_borrow_mut(|wheel| {
+                    wheel.sample(route, continuous, integer, fixed, phase, momentum)
+                }) else {
+                    return match route {
+                        CaptureRoute::Receiving(epoch) => !s.gate.local_pointer(epoch),
+                        _ => route.remote(),
+                    };
+                };
                 return s.scroll_routed(x, y, route);
             }
             _ => (),
@@ -1832,6 +1877,24 @@ mod display_layout_tests {
 }
 
 #[cfg(test)]
+pub(super) fn probe_scroll(gate: &CaptureGate, phase: i64, momentum: i64, fixed: i64) -> bool {
+    let (mut state, _events) = crate::hook_tests::state(32);
+    state.gate = gate.clone();
+    STATE.set(Some(state));
+    let blocked = unsafe {
+        let raw = CGEventCreateScrollWheelEvent2(null_mut(), 0, 2, 0, 0, 0);
+        let event = OwnedEvent::created(raw).unwrap();
+        CGEventSetIntegerValueField(event.0, WHEEL_CONTINUOUS, 1);
+        CGEventSetIntegerValueField(event.0, WHEEL_PHASE, phase);
+        CGEventSetIntegerValueField(event.0, WHEEL_MOMENTUM, momentum);
+        CGEventSetIntegerValueField(event.0, WHEEL_FIXED_AXIS1, fixed);
+        callback(null_mut(), 22, event.0, null_mut()).is_null()
+    };
+    let _ = STATE.take();
+    blocked
+}
+
+#[cfg(test)]
 mod fractional_wheel_tests {
     use super::*;
 
@@ -1840,6 +1903,27 @@ mod fractional_wheel_tests {
             instance: 1,
             generation,
         }
+    }
+
+    #[test]
+    fn fractions_and_inertia_are_scoped_to_one_gesture_and_lease() {
+        let mut wheel = FractionalWheel::new();
+        let a = CaptureRoute::Remote(epoch(1));
+        let b = CaptureRoute::Remote(epoch(2));
+        let mut half = |route, phase, momentum| {
+            wheel.sample(route, true, [0; 2], [ONE_LINE / 2, 0], phase, momentum)
+        };
+        assert_eq!(half(a, 1, 0), Some([0, 0]));
+        assert_eq!(half(a, 8, 0), None);
+        assert_eq!(half(a, 0, 1), None);
+        assert_eq!(half(a, 1, 0), Some([0, 0]));
+        assert_eq!(half(a, 1, 0), Some([0, 0]));
+        assert_eq!(half(a, 4, 0), Some([1, 0]));
+        assert_eq!(half(a, 0, 1), Some([0, 0]));
+        assert_eq!(half(a, 0, 2), Some([1, 0]));
+        assert_eq!(half(b, 0, 2), None);
+        assert_eq!(half(b, 0, 3), None);
+        assert_eq!(half(b, 1, 0), Some([0, 0]));
     }
 
     #[test]
