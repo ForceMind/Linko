@@ -43,3 +43,7 @@ macOS H.264 实验调用系统编解码器。Windows H.264 factory、局域网�
 - [固定 WebRTC 提交](https://webrtc.googlesource.com/src/+/692e07f2cb2f3602af5a8083b695f4f3bc2c9a6f)
 - [固定 depot_tools 提交](https://chromium.googlesource.com/chromium/tools/depot_tools/+/1b0972d3d5e5b1e78055147cb3576361e274b9ed)
 - [现有 RW04 技术方案](https://github.com/ForceMind/Linko/pull/274)
+
+### 关闭时的未显示帧
+
+独立回环探针在连接后保留一帧真实解码输出，关闭接收端并直接核对队列已清空，再模拟迟到回调和重复关闭。以日志中的 “Loopback close: discarded pending decoded frame and rejected late callback” 为通过证据。这只验证解码队列，已经交付给渲染器的纹理仍需由显示端清理。
