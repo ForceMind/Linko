@@ -512,6 +512,9 @@ fn read_worker_output(
         } else if let Some(event) = WorkerInputEvent::parse(&line) {
             #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos", test))]
             if let Ok(mut inbox) = snapshot.7.lock() {
+                if event.terminal {
+                    inbox.revoke_delivery();
+                }
                 inbox.input(event.state);
             }
             snapshot.publish_input(event.state, event.terminal);
