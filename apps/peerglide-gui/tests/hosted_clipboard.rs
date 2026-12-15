@@ -128,19 +128,15 @@ mod hosted {
             match mode {
                 Mode::Text => {
                     let item = clipboard.snapshot()?.context("missing imported text")?;
-                    ensure!(
-                        item.origin == Origin::Imported && item.text == "屏跃",
-                        "native text mismatch"
-                    );
+                    ensure!(item.text == "屏跃", "native text mismatch");
+                    ensure!(item.origin == Origin::Imported, "lost text origin");
                 }
                 Mode::Image => {
                     let item = clipboard
                         .image_snapshot()?
                         .context("missing imported PNG")?;
-                    ensure!(
-                        item.origin == Origin::Imported && item.png.starts_with(&PNG[..8]),
-                        "native image mismatch"
-                    );
+                    ensure!(item.png.starts_with(&PNG[..8]), "native image mismatch");
+                    ensure!(item.origin == Origin::Imported, "lost PNG origin");
                 }
             }
         }
