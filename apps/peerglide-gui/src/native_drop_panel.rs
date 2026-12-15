@@ -760,17 +760,19 @@ impl Export {
                     .press
                     .take()
                     .context("接收窗口没有收到对应的鼠标按下")?;
+                let guard = handoff.reservation.delivery_guard()?;
                 let delivery = handoff.delivery.clone();
                 let write = move |destination: &std::path::Path, allowed: &dyn Fn() -> bool| {
                     let deadline = Instant::now() + Duration::from_millis(350);
                     while allowed()
+                        && guard.valid()
                         && delivery.load(Ordering::Acquire) == 0
                         && Instant::now() < deadline
                     {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     path.copy_to_drop_destination(destination, || {
-                        if allowed() && delivery.load(Ordering::Acquire) == 1 {
+                        if allowed() && guard.valid() && delivery.load(Ordering::Acquire) == 1 {
                             Ok(())
                         } else {
                             Err(io::ErrorKind::Interrupted.into())
@@ -787,6 +789,7 @@ impl Export {
             #[cfg(all(windows, target_env = "msvc"))]
             {
                 use peerglide_platform::windows_native_drop::{drag_handoff_file, Outcome};
+                let guard = handoff.reservation.delivery_guard()?;
                 let control =
                     super::file_drop_reservation::NativeDelivery::open(&handoff.reservation, app)?;
                 let mut reader = path.into_verified_reader();
@@ -794,7 +797,12 @@ impl Export {
                     file.name(),
                     reader.size(),
                     remaining,
-                    move |offset, output| reader.read_at(offset, output),
+                    move |offset, output| {
+                        ensure!(guard.valid(), "文件接棒已失效");
+                        reader.read_at(offset, output)?;
+                        ensure!(guard.valid(), "文件接棒已失效");
+                        Ok(())
+                    },
                     &|phase| control.native_check(phase),
                 );
                 control.finish(app);

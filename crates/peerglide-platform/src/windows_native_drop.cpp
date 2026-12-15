@@ -28,9 +28,11 @@ using CheckDrag = bool (*)(const void*, uint8_t);
 class DataObject final : public IDataObject {
 public:
     DataObject(HGLOBAL data, CLIPFORMAT format, ULONGLONG deadline,
-               VirtualFile* file = nullptr, CLIPFORMAT stream_format = 0, bool guarded = false)
+               VirtualFile* file = nullptr, CLIPFORMAT stream_format = 0,
+               const void* control = nullptr, CheckDrag check = nullptr)
         : data_(data), format_(format), deadline_(deadline), file_(file),
-          stream_format_(stream_format), access_(guarded ? Access::Held : Access::Local) {}
+          stream_format_(stream_format), access_(check ? Access::Held : Access::Local),
+          control_(control), check_(check) {}
 
     void admit_content() {
         auto expected = Access::Held;
@@ -90,6 +92,12 @@ public:
             return S_OK;
         }
         auto access = access_.load();
+        // The target can defer GetData until after QueryContinueDrag. Never
+        // call the borrowed Rust guard off the OLE owner thread or after close.
+        if ((access == Access::Admitted || access == Access::Read) &&
+            (GetCurrentThreadId() != owner_thread_ || !check_(control_, 2))) {
+            return STG_E_ACCESSDENIED;
+        }
         if (access == Access::Admitted && access_.compare_exchange_strong(access, Access::Read)) {
             access = Access::Read;
         }
@@ -167,6 +175,9 @@ private:
     ComPtr<VirtualFile> file_;
     CLIPFORMAT stream_format_;
     std::atomic<Access> access_;
+    const DWORD owner_thread_ = GetCurrentThreadId();
+    const void* const control_;
+    const CheckDrag check_;
 };
 
 class DropSource final : public IDropSource {
@@ -261,7 +272,7 @@ int32_t start_drag(HGLOBAL allocation, CLIPFORMAT format, ULONGLONG deadline,
     const bool guarded_content = check && !file;
     ComPtr<DataObject> data;
     data.Attach(new (std::nothrow) DataObject(
-        allocation, format, deadline, file, stream_format, guarded_content));
+        allocation, format, deadline, file, stream_format, control, guarded_content ? check : nullptr));
     if (!data) {
         GlobalFree(allocation);
         return E_OUTOFMEMORY;
@@ -524,9 +535,10 @@ extern "C" int32_t linko_windows_guarded_copy_regression() {
             return 1;
         }
         ComPtr<DataObject> data;
-        data.Attach(new DataObject(memory, CF_UNICODETEXT, deadline, nullptr, 0, true));
+        bool live = approved;
+        data.Attach(new DataObject(memory, CF_UNICODETEXT, deadline, nullptr, 0, &live, check));
         ComPtr<DropSource> source;
-        source.Attach(new DropSource(deadline, nullptr, &approved, check, data.Get()));
+        source.Attach(new DropSource(deadline, nullptr, &live, check, data.Get()));
         STGMEDIUM medium{};
         if (data->QueryGetData(&format) != S_OK ||
             source->QueryContinueDrag(false, MK_LBUTTON) != S_OK ||
@@ -539,6 +551,10 @@ extern "C" int32_t linko_windows_guarded_copy_regression() {
                 return 3;
             }
             ReleaseStgMedium(&medium);
+            live = false;
+            if (data->GetData(&format, &medium) != STG_E_ACCESSDENIED) {
+                return 6;
+            }
         } else if (result != DRAGDROP_S_CANCEL) {
             return 4;
         }

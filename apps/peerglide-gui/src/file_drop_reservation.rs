@@ -4,6 +4,10 @@ use peerglide_protocol::{
     worker::{WorkerInputState, WorkerState},
 };
 use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 const EVENT_LIMIT: usize = 8;
 
@@ -14,6 +18,7 @@ pub(super) struct Inbox {
     authenticated: bool,
     overflow: bool,
     events: VecDeque<Reply>,
+    delivery: Arc<AtomicBool>,
 }
 
 struct Reply {
@@ -22,19 +27,27 @@ struct Reply {
 }
 
 impl Inbox {
+    pub(super) fn revoke_delivery(&self) {
+        self.delivery.store(false, Ordering::Release);
+    }
+
     pub(super) fn connection(&mut self, state: WorkerState) {
         match state {
-            WorkerState::Authenticated
+            WorkerState::Listening
+            | WorkerState::WaitingForPeer
+            | WorkerState::PeerWaitExpired
+            | WorkerState::Authenticated
             | WorkerState::Disconnected
             | WorkerState::Reconnecting
             | WorkerState::Stopped
             | WorkerState::Failed => {
+                self.revoke_delivery();
                 self.epoch = self.epoch.saturating_add(1);
                 self.authenticated = state == WorkerState::Authenticated && self.epoch < u64::MAX;
                 self.overflow = false;
                 self.events.clear();
             }
-            _ => (),
+            WorkerState::ProbePassed => (),
         }
     }
 
@@ -50,6 +63,7 @@ impl Inbox {
         }
         if self.events.len() == EVENT_LIMIT {
             self.events.clear();
+            self.revoke_delivery();
             self.overflow = true;
         } else {
             self.events.push_back(Reply {
@@ -63,6 +77,8 @@ impl Inbox {
     fn begin(&mut self) -> Option<u64> {
         self.events.clear();
         self.overflow = false;
+        self.revoke_delivery();
+        self.delivery = Arc::new(AtomicBool::new(self.authenticated));
         self.authenticated.then_some(self.epoch)
     }
 
@@ -203,7 +219,43 @@ mod native {
         phase: Phase,
     }
 
+    // A successful mouse-up can precede a delayed native data request.
+    // The worker reader invalidates this handle even during a modal OS drag.
+    #[derive(Clone)]
+    pub(crate) struct DeliveryGuard {
+        worker: Arc<WorkerSnapshot>,
+        live: Arc<std::sync::atomic::AtomicBool>,
+        expires: Instant,
+    }
+
+    impl DeliveryGuard {
+        pub(crate) fn valid(&self) -> bool {
+            Instant::now() < self.expires
+                && !self.worker.2.load(Ordering::Acquire)
+                && !self.worker.3.load(Ordering::Acquire)
+                && self.live.load(Ordering::Acquire)
+        }
+    }
+
     impl Reservation {
+        pub(crate) fn delivery_guard(&self) -> Result<DeliveryGuard> {
+            let Phase::TargetDown(link, _, _, fence) = &self.phase else {
+                anyhow::bail!("没有当前文件接棒的鼠标按下");
+            };
+            let inbox = link.worker.7.lock().ok().context("工作进程已退出")?;
+            ensure!(
+                inbox.authenticated && inbox.epoch == link.epoch && inbox.lease_fence == *fence,
+                "文件接棒会话已变化"
+            );
+            let guard = DeliveryGuard {
+                worker: link.worker.clone(),
+                live: inbox.delivery.clone(),
+                expires: self.expires,
+            };
+            ensure!(guard.valid(), "文件接棒已失效");
+            Ok(guard)
+        }
+
         pub(crate) fn new(proof: String, request: u32, bind: SocketAddr, expires: Instant) -> Self {
             Self::with_direction(proof, request, Direction::Receive(bind), expires)
         }
@@ -630,7 +682,7 @@ mod native {
         signal: Arc<std::sync::atomic::AtomicU8>,
         started: std::sync::mpsc::SyncSender<()>,
         owner: Option<std::thread::JoinHandle<Option<std::process::ChildStdin>>>,
-        worker: Arc<WorkerSnapshot>,
+        guard: DeliveryGuard,
     }
 
     impl NativeDelivery {
@@ -639,6 +691,7 @@ mod native {
                 anyhow::bail!("没有当前文件接棒的鼠标按下");
             };
             ensure!(link.current(app), "文件接棒会话已变化");
+            let guard = reservation.delivery_guard()?;
             let (link, session, lease, fence) = (link.clone(), *session, *lease, *fence);
             let mut reservation = Reservation {
                 proof: None,
@@ -654,7 +707,6 @@ mod native {
                 .context("工作进程控制通道不可用")?;
             let signal = Arc::new(std::sync::atomic::AtomicU8::new(0));
             let shared = signal.clone();
-            let worker = link.worker.clone();
             let (started, start) = std::sync::mpsc::sync_channel(1);
             let owner = std::thread::Builder::new()
                 .name("linko-native-drop-control".into())
@@ -746,15 +798,18 @@ mod native {
                 signal,
                 started,
                 owner: Some(owner),
-                worker,
+                guard,
             })
         }
 
         pub(crate) fn native_check(&self, phase: u8) -> bool {
+            if !self.guard.valid() {
+                return false;
+            }
             match phase {
                 0 => self.started.try_send(()).is_ok(),
                 1 => self.signal.load(Ordering::Acquire) != 2,
-                2 => wait_release(&self.signal),
+                2 => wait_release(&self.signal) && self.guard.valid(),
                 _ => false,
             }
         }
@@ -762,10 +817,12 @@ mod native {
         #[cfg(target_os = "macos")]
         pub(crate) fn content_gate(&self) -> impl Fn() -> bool + Send + Sync + 'static {
             let signal = self.signal.clone();
-            move || wait_release(&signal)
+            let guard = self.guard.clone();
+            move || guard.valid() && wait_release(&signal) && guard.valid()
         }
 
         fn cancel_wait(&self) {
+            self.guard.live.store(false, Ordering::Release);
             let _ = self
                 .signal
                 .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
@@ -782,7 +839,7 @@ mod native {
             if app
                 .worker_state
                 .as_ref()
-                .is_some_and(|worker| Arc::ptr_eq(worker, &self.worker))
+                .is_some_and(|worker| Arc::ptr_eq(worker, &self.guard.worker))
             {
                 if let Some(child) = app.child.as_mut().filter(|child| child.stdin.is_none()) {
                     child.stdin = pipe;
@@ -826,6 +883,35 @@ mod native {
                 }
             }
             Ok(())
+        }
+
+        #[test]
+        fn pending_content_is_bound_to_one_live_worker_and_deadline() {
+            let worker = Arc::new(WorkerSnapshot::default());
+            let mut inbox = worker.7.lock().unwrap();
+            inbox.connection(WorkerState::Authenticated);
+            inbox.begin().unwrap();
+            let guard = DeliveryGuard {
+                worker: worker.clone(),
+                live: inbox.delivery.clone(),
+                expires: Instant::now() + Duration::from_secs(60),
+            };
+            inbox.input(WorkerInputState::Local);
+            assert!(guard.valid());
+            let mut expired = guard.clone();
+            expired.expires = Instant::now();
+            assert!(!expired.valid());
+            inbox.connection(WorkerState::Disconnected);
+            inbox.connection(WorkerState::Authenticated);
+            inbox.begin().unwrap();
+            assert!(!guard.valid());
+            let current = DeliveryGuard {
+                live: inbox.delivery.clone(),
+                ..guard
+            };
+            assert!(current.valid());
+            worker.2.store(true, Ordering::Release);
+            assert!(!current.valid());
         }
 
         #[test]
@@ -908,6 +994,8 @@ mod native {
                 .publish(Event::new(3, 5, State::TargetDown, Some(9)));
             reservation.tick(&mut app, &pin, now)?;
             assert!(reservation.target_down());
+            let delayed_read = reservation.delivery_guard()?;
+            assert!(delayed_read.valid());
 
             #[cfg(target_os = "macos")]
             {
@@ -927,6 +1015,11 @@ mod native {
                 drop(inbox);
                 reservation.tick(&mut app, &pin, now)?;
                 assert!(reservation.target_released());
+                assert!(delayed_read.valid());
+                let mut inbox = worker.7.lock().unwrap();
+                inbox.connection(WorkerState::Disconnected);
+                inbox.connection(WorkerState::Authenticated);
+                assert!(!delayed_read.valid());
             }
             #[cfg(all(windows, target_env = "msvc"))]
             let consumed = {
@@ -963,6 +1056,14 @@ mod native {
                 inbox.input(WorkerInputState::Local);
                 drop(inbox);
                 assert!(delivery.native_check(2));
+                let mut inbox = worker.7.lock().unwrap();
+                inbox.connection(WorkerState::Disconnected);
+                inbox.connection(WorkerState::Authenticated);
+                drop(inbox);
+                assert!(
+                    !delivery.native_check(2),
+                    "old drop release survived reconnection"
+                );
                 delivery.finish(&mut app);
                 // Keep stdout open until the echo child has finished writing.
                 (commands, reader.join().unwrap())
@@ -1105,10 +1206,13 @@ mod tests {
         assert!(inbox.begin().is_none());
         inbox.connection(WorkerState::Authenticated);
         let first = inbox.begin().unwrap();
+        let permit = inbox.delivery.clone();
+        assert!(permit.load(Ordering::Acquire));
         for request in 1..=EVENT_LIMIT as u32 + 1 {
             inbox.publish(Event::new(1, request, State::Rejected, None));
         }
         assert!(inbox.take(first).is_none());
+        assert!(!permit.load(Ordering::Acquire));
         inbox.connection(WorkerState::Disconnected);
         inbox.publish(Event::armed(1, 9, 24872));
         assert!(inbox.begin().is_none());
