@@ -149,7 +149,98 @@ fn create_fixture() -> Result<(Temporary, PathBuf, PathBuf, quinn::Endpoint)> {
     Ok((temp, source_dir, target_dir, endpoint))
 }
 
-async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
+async fn idle_with_lease(tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream) -> Result<()> {
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        transport::send(tx, &Message::Ping { lease: 1 }).await?;
+        ensure!(matches!(
+            transport::receive(rx).await?,
+            Message::Pong { lease: 1 }
+        ));
+    }
+    Ok(())
+}
+
+async fn handoff_on_receiver(tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream) -> Result<()> {
+    let layout = peerglide_platform::read_display_layout()?;
+    let bounds = layout
+        .displays()
+        .iter()
+        .find(|display| display.id == layout.primary())
+        .context("missing primary display")?
+        .bounds;
+    let width = bounds.right - bounds.left - 1.0;
+    let point = Point {
+        x: bounds.left + width * 0.4,
+        y: (bounds.top + bounds.bottom) * 0.5,
+    };
+    idle_with_lease(tx, rx).await.context("before handoff")?;
+    move_cursor(point, 4.0)?;
+    let Message::PointerStop { lease: 1, request } = transport::receive(rx).await? else {
+        bail!("receiving worker did not request an idle handoff");
+    };
+    transport::send(
+        tx,
+        &Message::PointerStopped {
+            lease: 1,
+            request,
+            accepted: true,
+        },
+    )
+    .await?;
+    ensure!(matches!(
+        transport::receive(rx).await?,
+        Message::PointerLocal { lease: 1, request: id } if id == request
+    ));
+    move_cursor(point, 4.0)?;
+    idle_with_lease(tx, rx).await.context("after handoff")?;
+    transport::send(
+        tx,
+        &Message::PointerReturn {
+            lease: 1,
+            request,
+            attempt: 1,
+        },
+    )
+    .await?;
+    let Message::PointerReady {
+        lease: 1,
+        request: id,
+        attempt: 1,
+        position: Some([x, _]),
+    } = transport::receive(rx).await?
+    else {
+        bail!("worker did not return a local cursor anchor");
+    };
+    ensure!(id == request && (x - 0.4).abs() * width <= 2.0);
+    transport::send(
+        tx,
+        &Message::PointerResume {
+            request,
+            attempt: 1,
+            cursor: Motion {
+                lease: 1,
+                sequence: 1,
+                x: 0.7,
+                y: 0.5,
+            },
+        },
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while !peerglide_platform::cursor_position()
+            .is_some_and(|[x, _]| (x - bounds.left - width * 0.7).abs() <= 2.0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("resumed motion did not reach the macOS cursor")?;
+    println!("mac worker: negotiated stop, local cursor anchor and resumed movement observed");
+    Ok(())
+}
+
+async fn keyboard_on_receiving_worker(mutual: bool, handoff: bool) -> Result<()> {
     const F13: u16 = 105;
     const F14: u16 = 107;
     const F13_HID: u16 = 0x68;
@@ -171,6 +262,7 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
                 "--allow-control",
                 "--shared-keyboard",
             ])
+            .args(handoff.then_some("--pointer-handoff"))
             .stdin(Stdio::piped())
             .spawn()?,
     );
@@ -187,6 +279,7 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
         input_hello::offers(hello).shared_keyboard,
         "worker did not offer keyboard sharing"
     );
+    ensure!(input_hello::offers(hello).pointer_stop == handoff);
     let capabilities =
         InputCapabilities::new(&[F13_HID], true, 0, false).map_err(anyhow::Error::msg)?;
     transport::send_frame(
@@ -196,7 +289,7 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
             input_hello::Offers {
                 diagnostics: false,
                 shared_keyboard: mutual,
-                pointer_stop: false,
+                pointer_stop: handoff,
             },
         )?,
     )
@@ -218,6 +311,9 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
         ),
         "worker did not grant receive control"
     );
+    if handoff {
+        handoff_on_receiver(&mut tx, &mut rx).await?;
+    }
     if !mutual {
         post_local_key(F14, true)?;
         let release = transport::receive(&mut rx).await;
@@ -239,7 +335,7 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
                 },
                 cursor: Motion {
                     lease,
-                    sequence: 1,
+                    sequence: 2,
                     x: 0.3,
                     y: 0.5,
                 },
@@ -253,7 +349,7 @@ async fn keyboard_on_receiving_worker(mutual: bool) -> Result<()> {
             wait_key(F14, true).await?;
             post_local_key(F14, false)?;
             wait_key(F14, false).await?;
-            for (sequence, down) in [(2, false), (3, true)] {
+            for (sequence, down) in [(3, false), (4, true)] {
                 transport::send(
                     &mut tx,
                     &Message::Input {
@@ -447,13 +543,13 @@ async fn hosted_worker_waits_for_cursor_and_restores_across_session_endings() ->
             .with_context(|| format!("timed out testing {end:?} on the real worker"))?
             .with_context(|| format!("{end:?} on the real worker"))?;
     }
-    for mutual in [true, false] {
+    for (mutual, handoff) in [(true, false), (false, false), (true, true)] {
         tokio::time::timeout(
             Duration::from_secs(12),
-            keyboard_on_receiving_worker(mutual),
+            keyboard_on_receiving_worker(mutual, handoff),
         )
         .await
-        .with_context(|| format!("timed out testing keyboard offer mutual={mutual}"))??;
+        .with_context(|| format!("worker timeout mutual={mutual} handoff={handoff}"))??;
     }
     Ok(())
 }
