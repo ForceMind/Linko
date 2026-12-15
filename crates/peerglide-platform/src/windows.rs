@@ -1322,7 +1322,9 @@ mod tests {
             ensure!(matches!(session.gate.route(), Some(CaptureRoute::Local(_))));
             ensure!(cursor_info().flags == CURSOR_SHOWING);
         }
+        windows_cursor_host::DEFER_BASELINE.store(mode == "normal", Ordering::Release);
         let first = source_grant(&session)?;
+        ensure!(!windows_cursor_host::DEFER_BASELINE.load(Ordering::Acquire));
         if mode == "kill" {
             // The parent observes our hidden cursor and terminates only its
             // own disposable fixture. Bound the child if the parent exits.
