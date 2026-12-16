@@ -1135,7 +1135,14 @@ async fn run(mut o: Options, address: Option<SocketAddr>, probe: bool) -> Result
     input_status.set(WorkerInputState::Disabled);
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let result = {
-        let mut work = Box::pin(supervise(&o, address, probe, stopped, &stop, &mut input_status));
+        let mut work = Box::pin(supervise(
+            &o,
+            address,
+            probe,
+            stopped,
+            &stop,
+            &mut input_status,
+        ));
         if managed {
             let requested = managed_stop_reader(
                 stop.clone(),
