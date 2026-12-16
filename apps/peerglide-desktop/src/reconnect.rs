@@ -198,14 +198,16 @@ impl SessionPins {
         tokio::select! {
             biased;
             stopped = stop => stopped,
-            failed = async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if let Err(error) = self.check().await {
-                        break std::io::Error::other(error);
-                    }
-                }
-            } => Err(failed),
+            failed = self.changed() => Err(std::io::Error::other(failed)),
+        }
+    }
+
+    pub(crate) async fn changed(&self) -> anyhow::Error {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Err(error) = self.check().await {
+                return error;
+            }
         }
     }
 }
