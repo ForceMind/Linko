@@ -84,9 +84,7 @@ impl Offer {
         if ui.button("取消准备").clicked() {
             return Ok(Some(CANCELLED));
         }
-        let target = ui.add(egui::Button::new("按住并拖出复制").sense(egui::Sense::drag()));
-        let pressed = ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
-        if target.hovered() && pressed {
+        if super::file_drop_reservation::drag_pressed(ui, "按住并拖出复制") {
             return self.start(app);
         }
         Ok(None)

@@ -197,15 +197,7 @@ impl Handoff {
                 }
             }
             Status::Press => {
-                let drag =
-                    ui.add(egui::Button::new("按住并拖向切换边沿").sense(egui::Sense::drag()));
-                if drag.hovered()
-                    && ui.input(|input| {
-                        input.focused
-                            && input.pointer.button_pressed(egui::PointerButton::Primary)
-                            && input.pointer.primary_down()
-                    })
-                {
+                if super::file_drop_reservation::drag_pressed(ui, "按住并拖向切换边沿") {
                     self.verify_layout()?;
                     self.reservation.press(app, &self.pin, Instant::now())?;
                 }

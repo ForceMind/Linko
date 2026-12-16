@@ -120,13 +120,7 @@ impl HandoffRegion {
             self.rect = Some(rect);
             self.pressed = false;
         }
-        if region.hovered()
-            && ui.input(|input| {
-                input.focused
-                    && input.pointer.button_pressed(egui::PointerButton::Primary)
-                    && input.pointer.primary_down()
-            })
-        {
+        if region.hovered() && super::file_drop_reservation::owns_press(&region) {
             #[cfg(target_os = "macos")]
             {
                 self.press = peerglide_platform::macos_native_drop::HandoffPress::current();
@@ -904,6 +898,7 @@ impl Export {
                 }
             }
             State::Ready(_) => {
+                use super::file_drop_reservation::drag_pressed;
                 let copy = drag_pressed(ui, "按住并拖出文件副本");
                 let reference = drag_pressed(ui, "按住并拖出文件引用");
                 if copy || reference {
@@ -930,14 +925,6 @@ impl Export {
 
 fn admission_error(error: drop_admission::Error) -> anyhow::Error {
     anyhow::anyhow!("文件拖放票据已失效 ({error:?})")
-}
-
-fn drag_pressed(ui: &mut egui::Ui, label: &str) -> bool {
-    let target = ui.add(egui::Button::new(label).sense(egui::Sense::drag()));
-    target.hovered()
-        && ui.input(|input| {
-            input.focused && input.pointer.button_pressed(egui::PointerButton::Primary)
-        })
 }
 
 #[cfg(test)]

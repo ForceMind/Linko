@@ -1,5 +1,25 @@
 # Validation record
 
+### Windows source cursor baseline timing
+
+[Hosted first motion](https://github.com/ForceMind/Linko/actions/runs/49678806981/job/153022256158)
+reported a missing client cursor after Granted. The controlled child delays
+panel preparation by 55 ms before the existing deferred readback. The 50 ms
+baseline starts after the nonactivating window has passed hit and foreground
+checks and the client arrow is ready. The separate hidden confirmation, 250 ms
+overall acquisition budget and recovery checks remain in force. Failure reports
+the attempt count only. A slow panel is a possible cause of the original failure.
+[Controlled failure before the timing change](https://github.com/ForceMind/Linko/actions/runs/49679979182/job/153026377558)
+reported an unavailable client cursor and cancelled the grant.
+
+### Drag source and target press ownership
+
+Exercise the actual egui drag button with an outside press followed by a move
+inside, a same-frame release, a second button, lost focus and a normal press.
+Only one live primary press starting in the visible interaction rectangle may
+arm delivery. The target landing label stays hover-only and retains the separate
+lease and native cursor checks. These frames do not validate Finder or Explorer.
+
 ### macOS 接收超时定位
 
 Mac 和 Windows 沿用同一可选字段 `first_rx_to`。十位仍为命令类别，个位在 Mac
