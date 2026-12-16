@@ -73,6 +73,7 @@ struct SourceHandoff {
     pin: Pin,
     edge: String,
     layout: peerglide_platform::display_layout::Layout,
+    layout_check: super::file_drop_reservation::LayoutPoll,
     reservation: super::file_drop_reservation::Reservation,
 }
 
@@ -91,6 +92,7 @@ impl SourceHandoff {
             pin,
             edge: app.displayed_edge().to_owned(),
             layout,
+            layout_check: super::file_drop_reservation::LayoutPoll::new(std::time::Instant::now()),
             reservation: super::file_drop_reservation::Reservation::source(
                 receipt, request, target, expires,
             ),
@@ -497,7 +499,9 @@ impl Panel {
             return;
         }
         let now = std::time::Instant::now();
-        if handoff.reservation.tick(app, &handoff.pin, now).is_err() {
+        if handoff.layout_check.check(&handoff.layout, now).is_err()
+            || handoff.reservation.tick(app, &handoff.pin, now).is_err()
+        {
             self.cancel_source_handoff(app);
         } else if matches!(handoff.reservation.status(), Status::SourceReleased) {
             self.sending_handoff = None;

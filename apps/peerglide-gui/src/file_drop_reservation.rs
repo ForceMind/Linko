@@ -148,6 +148,33 @@ mod native {
     };
 
     const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+    const LAYOUT_POLL: Duration = Duration::from_millis(500);
+
+    pub(crate) struct LayoutPoll(Instant);
+
+    impl LayoutPoll {
+        pub(crate) fn new(now: Instant) -> Self {
+            Self(now + LAYOUT_POLL)
+        }
+
+        pub(crate) fn check(&mut self, layout: &Layout, now: Instant) -> Result<()> {
+            self.check_with(layout, now, peerglide_platform::read_display_layout)
+        }
+
+        fn check_with(
+            &mut self,
+            layout: &Layout,
+            now: Instant,
+            read: impl FnOnce() -> Result<Layout>,
+        ) -> Result<()> {
+            if now >= self.0 {
+                let current = read().context("无法重新读取本机显示器")?;
+                ensure!(layout.same_configuration(&current), "显示器布局已变化");
+                self.0 = now + LAYOUT_POLL;
+            }
+            Ok(())
+        }
+    }
 
     #[derive(Clone)]
     struct Link {
@@ -1283,6 +1310,26 @@ mod native {
         }
 
         #[test]
+        fn drag_layout_poll_rejects_stale_and_unavailable_screens() -> Result<()> {
+            let layout = peerglide_platform::read_display_layout()?;
+            let now = Instant::now();
+            let mut poll = LayoutPoll::new(now);
+            poll.check_with(&layout, now, || panic!("early enumeration"))?;
+            let due = now + LAYOUT_POLL;
+            poll.check(&layout, due)?;
+            poll.check_with(&layout, due, || panic!("repeated enumeration"))?;
+            let next = due + LAYOUT_POLL;
+            let mut displays = layout.displays().to_vec();
+            displays[0].scale += 0.25;
+            let changed = Layout::new(layout.primary(), displays).unwrap();
+            assert!(poll.check_with(&layout, next, || Ok(changed)).is_err());
+            assert!(poll
+                .check_with(&layout, next, || anyhow::bail!("unavailable"))
+                .is_err());
+            Ok(())
+        }
+
+        #[test]
         fn source_pipe_waits_for_an_explicit_press_and_accepts_only_the_matching_release(
         ) -> Result<()> {
             let fixture = crate::tests::Fixture::new()?;
@@ -1370,7 +1417,7 @@ mod native {
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 pub(super) use native::NativeDelivery;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-pub(super) use native::{next_request, Reservation, Status};
+pub(super) use native::{next_request, LayoutPoll, Reservation, Status};
 
 #[cfg(test)]
 mod tests {
