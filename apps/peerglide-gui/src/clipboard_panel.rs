@@ -251,6 +251,7 @@ impl Panel {
         anyhow::ensure!(self.active.is_none(), "请先结束当前共享");
         let for_drop = self.for_drop;
         let (pin, identity, peer) = Pin::load(app)?;
+        let peer = data_access::job_peer(app, peer);
         let wake = app.wake_ui.clone();
         let (job, _address) = if send {
             let address =
@@ -577,6 +578,42 @@ fn outcome_label(outcome: TextOutcome, for_drop: bool) -> &'static str {
 #[cfg(all(test, any(all(windows, target_env = "msvc"), target_os = "macos")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpair_stops_the_copy_listener_without_another_gui_tick() -> Result<()> {
+        let fixture = crate::tests::Fixture::new()?;
+        let mut app = App::load(fixture.path.clone());
+        transport::Identity::create(&app.identity_dir())?;
+        let peer = transport::Identity::generate()?;
+        let path = app.dir.join("trusted-peer.crt.der");
+        std::fs::write(&path, &peer.certificate)?;
+        app.config.fingerprint = Some(peer.fingerprint());
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let mut panel = Panel {
+            bind: socket.local_addr()?.to_string(),
+            for_drop: true,
+            ..Panel::default()
+        };
+        drop(socket);
+        panel.start(&app, false)?;
+        let job = &mut panel.active.as_mut().context("missing copy job")?.job;
+        let mut next = || -> Result<Event> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(event) = job.poll() {
+                    return Ok(event);
+                }
+                anyhow::ensure!(std::time::Instant::now() < deadline, "copy job timed out");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        assert!(matches!(next()?, Event::Listening(_)));
+        std::fs::remove_file(path)?;
+        assert!(matches!(next()?, Event::Failed(_)));
+        drop(panel);
+        drop(app);
+        fixture.close()
+    }
 
     #[test]
     fn invalid_share_address_preserves_the_existing_copy_offer_and_result() -> Result<()> {

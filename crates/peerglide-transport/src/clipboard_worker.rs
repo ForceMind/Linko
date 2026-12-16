@@ -95,6 +95,7 @@ enum PendingFrame {
 }
 
 pub struct PendingClipboard {
+    enrollment: data::Enrollment,
     consent: data::Consent,
     frame: PendingFrame,
     for_drop: bool,
@@ -140,6 +141,7 @@ impl PendingClipboard {
     }
 
     pub fn import(mut self, backend: &mut (impl Backend + ImageBackend)) -> Result<Completion> {
+        self.enrollment.verify()?;
         ensure!(
             !self.for_drop,
             "copy preparation cannot write the system clipboard"
@@ -172,6 +174,7 @@ impl PendingClipboard {
     }
 
     pub fn prepare_drop(mut self) -> Result<(Completion, DragPayload)> {
+        self.enrollment.verify()?;
         ensure!(
             self.for_drop,
             "the peer did not agree to prepare a copy drag"
@@ -307,7 +310,7 @@ enum Operation {
 pub fn send(
     target: SocketAddr,
     identity: Identity,
-    pinned_peer: Vec<u8>,
+    pinned_peer: impl Into<data::PeerPin>,
     payload: LocalPayload,
     for_drop: bool,
     wake: Wake,
@@ -331,7 +334,7 @@ pub fn send(
 pub fn receive(
     bind: data::ReceiveBind,
     identity: Identity,
-    pinned_peer: Vec<u8>,
+    pinned_peer: impl Into<data::PeerPin>,
     revision: Option<u64>,
     mode: Mode,
     wake: Wake,
@@ -352,6 +355,7 @@ pub fn receive(
 }
 
 struct Events {
+    enrollment: data::Enrollment,
     tx: mpsc::SyncSender<Event>,
     wake: Wake,
 }
@@ -369,25 +373,32 @@ impl Events {
 fn spawn(
     operation: Operation,
     identity: Identity,
-    pinned_peer: Vec<u8>,
+    pinned_peer: impl Into<data::PeerPin>,
     decision: Option<oneshot::Sender<Completion>>,
     wake: Wake,
 ) -> Result<Job> {
+    let (pinned_peer, enrollment) = pinned_peer.into().bind(&identity);
     let (tx, events) = mpsc::sync_channel(4);
     let (stop, mut stopped) = watch::channel(false);
     let owner = thread::Builder::new()
         .name("linko-clipboard-data".into())
         .spawn(move || {
-            let events = Events { tx, wake };
+            let events = Events {
+                enrollment,
+                tx,
+                wake,
+            };
             let result = (|| -> Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
-                    .max_blocking_threads(1)
+                    .max_blocking_threads(2)
                     .enable_all()
                     .build()?;
                 runtime.block_on(async {
+                    events.enrollment.check().await?;
                     let result = tokio::select! {
                         biased;
                         _ = stopped.wait_for(|stopped| *stopped) => None,
+                        _ = events.enrollment.invalidated() => anyhow::bail!("data enrollment revoked"),
                         result = run(operation, identity, pinned_peer, &events) => Some(result),
                     };
                     match result {
@@ -448,6 +459,7 @@ async fn run(
             };
             let (mut consent, mut send, mut receive) =
                 stream.into_session(mode.budget(), CONTROL_BYTES)?;
+            events.enrollment.check().await?;
             consent.grant(mode.permissions(true), GRANT_MS)?;
             let (sequence, outcome) = match payload {
                 PreparedPayload::Text(text) => {
@@ -496,6 +508,7 @@ async fn run(
             };
             let (mut consent, mut send, mut receive) =
                 stream.into_session(CONTROL_BYTES, mode.budget())?;
+            events.enrollment.check().await?;
             consent.grant(mode.permissions(false), GRANT_MS)?;
             let frame = match (mode, revision) {
                 (Mode::Text, revision) => {
@@ -512,7 +525,9 @@ async fn run(
                 }
                 (Mode::Image, None) => PendingFrame::Image(receive.read_image_for_drop().await?),
             };
+            events.enrollment.check().await?;
             events.post(Event::Pending(Box::new(PendingClipboard {
+                enrollment: events.enrollment.clone(),
                 consent,
                 frame,
                 for_drop,
@@ -588,6 +603,68 @@ mod tests {
             self.images += 1;
             WriteResult::Submitted
         }
+    }
+
+    #[test]
+    fn revoked_pending_text_and_png_never_reach_the_backend_or_copy_drag() -> Result<()> {
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let wait = Duration::from_secs(5);
+        for mode in [Mode::Text, Mode::Image] {
+            for for_drop in [false, true] {
+                let sender = Identity::generate()?;
+                let root =
+                    std::env::temp_dir().join(format!("linko-copy-{}", sender.fingerprint()));
+                std::fs::create_dir(&root)?;
+                let dir = Directory(root);
+                let receiver = Identity::create(&dir.0)?;
+                let certificate = receiver.certificate.clone();
+                let path = dir.0.join("peer.der");
+                std::fs::write(&path, &sender.certificate)?;
+                let pin = data::PeerPin::enrolled(
+                    sender.certificate.clone(),
+                    dir.0.clone(),
+                    path.clone(),
+                );
+                let bind = data::ReceiveBind::Explicit("127.0.0.1:0".parse()?);
+                let revision = (!for_drop).then_some(5);
+                let wake: Wake = Arc::new(|| {});
+                let job = receive(bind, receiver, pin, revision, mode, wake.clone())?;
+                let Event::Listening(target) = job.events.recv_timeout(wait)? else {
+                    anyhow::bail!("clipboard listener unavailable");
+                };
+                let _source = send(
+                    target,
+                    sender,
+                    certificate,
+                    test_payload(mode),
+                    for_drop,
+                    wake,
+                )?;
+                let Event::Pending(pending) = job.events.recv_timeout(wait)? else {
+                    anyhow::bail!("missing clipboard payload");
+                };
+                std::fs::remove_file(path)?;
+                let mut backend = Memory {
+                    revision: 5,
+                    text: "keep".into(),
+                    images: 0,
+                };
+                if for_drop {
+                    assert!(pending.prepare_drop().is_err());
+                } else {
+                    assert!(pending.import(&mut backend).is_err());
+                }
+                assert_eq!(backend.revision, 5);
+                assert_eq!(backend.text, "keep");
+                assert_eq!(backend.images, 0);
+            }
+        }
+        Ok(())
     }
 
     #[test]

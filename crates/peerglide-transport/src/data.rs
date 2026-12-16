@@ -1,4 +1,8 @@
 //! Independent data negotiation over pinned mutual TLS. Capability is not consent.
+mod enrollment;
+pub(crate) use enrollment::Enrollment;
+pub use enrollment::PeerPin;
+
 use super::data_frames::{FrameReceiver, FrameSender};
 pub use super::data_session::{
     AdmittedFrame, AdmittedImage, ClipboardCompletion, Consent, ImageCompletion, Receiver, Sender,

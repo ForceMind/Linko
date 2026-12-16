@@ -231,8 +231,20 @@ impl Manager {
     pub fn commit_checked(
         &mut self,
         id: [u8; 16],
+        clock: impl FnMut() -> u64,
+        check: impl FnMut() -> io::Result<()>,
+    ) -> Result<PathBuf, Error> {
+        self.commit_revalidated(id, clock, check, || Ok(()))
+    }
+
+    /// On the storage worker, re-read local enrollment after hashing and
+    /// marker sync. Keep the per-chunk cancellation check free of disk I/O.
+    pub fn commit_revalidated(
+        &mut self,
+        id: [u8; 16],
         mut clock: impl FnMut() -> u64,
         mut check: impl FnMut() -> io::Result<()>,
+        revalidate: impl FnMut() -> io::Result<()>,
     ) -> Result<PathBuf, Error> {
         check()?;
         let entry = self.entries.get_mut(&id).ok_or(Error::UnknownId)?;
@@ -257,12 +269,18 @@ impl Manager {
         }
         let receiver = entry.receiver.take().ok_or(Error::Inactive)?;
         entry.summary.state = State::UnknownOutcome;
-        let result = receiver.commit_checked(&self.root, || {
-            check()?;
-            self.session
-                .validate(&entry.permit, Capability::FileReceive, clock())
-                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "file grant expired"))
-        });
+        let result = receiver.commit_revalidated(
+            &self.root,
+            || {
+                check()?;
+                self.session
+                    .validate(&entry.permit, Capability::FileReceive, clock())
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::PermissionDenied, "file grant expired")
+                    })
+            },
+            revalidate,
+        );
         match result {
             Ok(path) => {
                 entry.summary.state = State::Committed;
@@ -444,6 +462,33 @@ mod tests {
             State::UnknownOutcome
         );
         assert!(manager.commit([1; 16], || 1001).is_err());
+    }
+
+    #[test]
+    fn enrollment_failure_at_either_publication_boundary_prevents_the_link() {
+        for fail_at in [1, 2] {
+            let fixture = Fixture::new();
+            let (mut manager, manifest) = fixture.setup(100);
+            grant(&mut manager);
+            manager.accept(binding(1), manifest, false, 0).unwrap();
+            manager.write_chunk([1; 16], 0, b"file data", 1).unwrap();
+            let mut calls = 0;
+            let result = manager.commit_revalidated(
+                [1; 16],
+                || 2,
+                || Ok(()),
+                || {
+                    calls += 1;
+                    if calls == fail_at {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(calls, fail_at);
+            assert!(result.is_err());
+            assert!(!manager.root.join("source.txt").exists());
+        }
     }
 
     #[test]

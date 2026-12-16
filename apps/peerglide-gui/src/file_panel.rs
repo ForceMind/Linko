@@ -378,9 +378,14 @@ impl Panel {
             "设备配对状态已变化"
         );
         let sending = matches!(request, Request::Send { .. });
-        let job =
-            file_worker::start_checked(request.clone(), identity, peer, app.wake_ui.clone(), stamp)
-                .context("无法启动文件后台任务")?;
+        let job = file_worker::start_checked(
+            request.clone(),
+            identity,
+            data_access::job_peer(app, peer),
+            app.wake_ui.clone(),
+            stamp,
+        )
+        .context("无法启动文件后台任务")?;
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         self.export.stop(app);
         self.active = Some(Active {
@@ -1083,6 +1088,33 @@ mod tests {
         output.drop_without_applying_deltas();
         assert_eq!(paused_badge, confirmed, "incorrect pause badge");
         assert_eq!(retry_badge, !confirmed, "incorrect retry badge");
+    }
+
+    #[test]
+    fn unpair_stops_the_idle_file_listener_without_another_gui_tick() -> Result<()> {
+        let fixture = super::super::tests::Fixture::new()?;
+        let mut app = App::load(fixture.path.clone());
+        transport::Identity::create(&app.identity_dir())?;
+        let peer = transport::Identity::generate()?;
+        let path = app.dir.join("trusted-peer.crt.der");
+        std::fs::write(&path, &peer.certificate)?;
+        app.config.fingerprint = Some(peer.fingerprint());
+        let mut panel = Panel::default();
+        panel.start_job(
+            &mut app,
+            Request::Receive {
+                bind: ReceiveBind::Explicit("127.0.0.1:0".parse()?),
+                budget: file_worker::MAX_FILE_BYTES,
+            },
+            None,
+        )?;
+        let job = &mut panel.active.as_mut().context("missing file job")?.job;
+        assert!(matches!(next_event(job)?, Event::Listening(_)));
+        std::fs::remove_file(path)?;
+        assert!(matches!(next_event(job)?, Event::Failed));
+        drop(panel);
+        drop(app);
+        fixture.close()
     }
 
     #[test]

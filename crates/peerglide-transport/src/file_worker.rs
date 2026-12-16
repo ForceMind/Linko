@@ -151,7 +151,7 @@ pub fn start(
 pub fn start_checked(
     mut request: Request,
     identity: Identity,
-    pinned_peer: Vec<u8>,
+    pinned_peer: impl Into<data::PeerPin>,
     wake: Arc<dyn Fn() + Send + Sync>,
     expected: Option<SourceStamp>,
 ) -> Result<Job> {
@@ -162,7 +162,8 @@ pub fn start_checked(
     let (approve, decision) = oneshot::channel();
     let receive = matches!(request, Request::Receive { .. });
     let (stop, mut stopped) = watch::channel(false);
-    let cancellation = Cancellation::default();
+    let (pinned_peer, enrollment) = pinned_peer.into().bind(&identity);
+    let cancellation = Cancellation::bound(enrollment.clone());
     let progress = Arc::new(Mutex::new(None));
     let status = Status {
         expected,
@@ -176,10 +177,12 @@ pub fn start_checked(
         .spawn(move || {
             let result = (|| -> Result<Event> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
-                    .max_blocking_threads(1)
+                    // Keep enrollment checks independent of long file hashing.
+                    .max_blocking_threads(2)
                     .enable_all()
                     .build()?;
                 runtime.block_on(async {
+                    enrollment.check().await?;
                     let publishing = AtomicBool::new(false);
                     let finalization = ReceiveFinalization {
                         started: &publishing,
@@ -204,11 +207,18 @@ pub fn start_checked(
                                 Ok(Event::Stopped)
                             }
                         }
+                        _ = enrollment.invalidated() => {
+                            if publishing.load(Ordering::Acquire) {
+                                job.await
+                            } else {
+                                Ok(Event::Failed)
+                            }
+                        }
                         result = &mut job => result,
                     }
                 })
                 // Drop the dedicated runtime before posting the terminal event.
-                // At most one blocking disk operation can still be unwinding.
+                // This also joins any in-flight file and enrollment checks.
             })();
             let _ = status.post(result.unwrap_or(Event::Failed));
         })?;
@@ -477,6 +487,42 @@ mod tests {
                 })
                 .await
         }
+    }
+
+    #[tokio::test]
+    async fn changed_peer_after_approval_blocks_the_final_file() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let source = fixture.0.join("shared.bin");
+        let destination = fixture.0.join("received");
+        let bytes = b"file fixture";
+        fs::write(&source, bytes)?;
+        fs::create_dir(&destination)?;
+        let sender = Identity::generate()?;
+        let local = fixture.0.join("identity");
+        let receiver = Identity::create(&local)?;
+        let certificate = receiver.certificate.clone();
+        let path = fixture.0.join("peer.der");
+        fs::write(&path, &sender.certificate)?;
+        let pin = data::PeerPin::enrolled(sender.certificate.clone(), local, path.clone());
+        let bind = data::ReceiveBind::Explicit("127.0.0.1:0".parse()?);
+        let request = Request::Receive { bind, budget: 1024 };
+        let mut job = start_checked(request, receiver, pin, Arc::new(|| {}), None)?;
+        let id = [9; 16];
+        let manifest = Manifest::from_file(&source)?;
+        let mut peer = FilePeer::offer(&mut job, &sender, &certificate, id, manifest).await?;
+        job.decide(Decision::Accept {
+            directory: destination.clone(),
+            resume: false,
+        })?;
+        assert!(matches!(
+            peer.reply(Kind::FileAccepted).await?,
+            Frame::FileAccepted { next_chunk: 0, .. }
+        ));
+        fs::write(path, Identity::generate()?.certificate)?;
+        peer.chunk(id, 0, bytes).await?;
+        assert!(matches!(next_async(&mut job).await?, Event::Failed));
+        assert!(!destination.join("shared.bin").exists());
+        Ok(())
     }
 
     #[tokio::test]

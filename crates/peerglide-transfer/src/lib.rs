@@ -376,9 +376,18 @@ impl Receiver {
     /// Checks current local permission during verification and before publication.
     /// Callback failure preserves staged data and never retries publication.
     pub fn commit_checked(
+        self,
+        root: &Path,
+        check: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<PathBuf> {
+        self.commit_revalidated(root, check, || Ok(()))
+    }
+
+    fn commit_revalidated(
         mut self,
         root: &Path,
         mut check: impl FnMut() -> io::Result<()>,
+        mut revalidate: impl FnMut() -> io::Result<()>,
     ) -> io::Result<PathBuf> {
         check()?;
         if !self.progress().chunks_complete {
@@ -409,10 +418,12 @@ impl Receiver {
         let destination = root.join(&self.manifest.name);
         // Persist a terminal marker before publication. Resume must never mutate
         // a hard-linked final file, including after a crash/move by the user.
+        revalidate()?;
         check()?;
         let marker = exclusive(&self.dir.join("committing"))?;
         marker.sync_all()?;
         sync_dir(&self.dir)?;
+        revalidate()?;
         check()?;
         fs::hard_link(self.dir.join("partial"), &destination)?;
         sync_dir(root)?;
