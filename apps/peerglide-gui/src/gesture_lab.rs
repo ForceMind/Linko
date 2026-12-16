@@ -463,7 +463,7 @@ impl GestureLab {
 
     #[cfg(target_os = "macos")]
     fn probe_trackpad(&mut self, ui: &mut egui::Ui, canvas: &egui::Response) -> bool {
-        use peerglide_platform::macos_trackpad::Phase;
+        use peerglide_platform::macos_trackpad::{Phase, Swipe};
 
         let Some(observed) = self.trackpad.as_mut() else {
             return false;
@@ -492,7 +492,15 @@ impl GestureLab {
             Some(Phase::Waiting) => "等待输入",
             None => status(seen),
         };
-        ui.label("将指针留在画布内，试做缩放、旋转和双轴滚动。");
+        let swipe = observed.monitor.as_ref().and_then(|m| m.last_swipe());
+        ui.label(match swipe {
+            Some(Swipe::Left) => "上次滑动 ←",
+            Some(Swipe::Right) => "上次滑动 →",
+            Some(Swipe::Up) => "上次滑动 ↑",
+            Some(Swipe::Down) => "上次滑动 ↓",
+            None if phases.is_some() => "在画布内试做缩放、旋转、双轴滚动和滑动。",
+            None => "在画布内试做缩放、旋转和双轴滚动。",
+        });
         ui.horizontal_wrapped(|ui| {
             for (label, status) in [
                 ("缩放", stage(0, observed.pinch)),
