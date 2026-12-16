@@ -499,6 +499,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_listener_stops_when_the_enrolled_peer_changes() -> Result<()> {
+        let peer = transport::Identity::generate()?;
+        let root = std::env::temp_dir().join(format!("linko-x11-pin-{}", peer.fingerprint()));
+        std::fs::create_dir(&root)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let local = transport::Identity::create(&root)?;
+        let pin = root.join("peer.der");
+        std::fs::write(&pin, &peer.certificate)?;
+        // No connection or X11 worker. Poll the real listener before changing the pin.
+        let listener = run(&root, &pin, "127.0.0.1:0".parse()?, true, false, false);
+        tokio::pin!(listener);
+        tokio::select! {
+            biased;
+            result = &mut listener => anyhow::bail!("listener ended before revocation: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => (),
+        }
+        std::fs::write(&pin, &local.certificate)?;
+        let result = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .context("listener retained a revoked peer")?;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("identity files changed"));
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires the dedicated GitHub Actions Xvfb server"]
     async fn authenticated_release_confirms_x11_recovery_only_after_cleanup() -> Result<()> {
         ensure!(
