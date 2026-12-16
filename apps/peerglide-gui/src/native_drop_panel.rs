@@ -784,8 +784,11 @@ impl Export {
             {
                 use peerglide_platform::windows_native_drop::{drag_handoff_file, Outcome};
                 let guard = handoff.reservation.delivery_guard()?;
-                let control =
-                    super::file_drop_reservation::NativeDelivery::open(&handoff.reservation, app)?;
+                let control = super::file_drop_reservation::NativeDelivery::open(
+                    &handoff.reservation,
+                    app,
+                    &handoff.attempt.scope.layout,
+                )?;
                 let mut reader = path.into_verified_reader();
                 let result = drag_handoff_file(
                     file.name(),

@@ -234,7 +234,7 @@ impl Handoff {
                 drag_handoff_png, drag_handoff_text, Outcome,
             };
             let _ = region;
-            let delivery = NativeDelivery::open(&self.reservation, app)?;
+            let delivery = NativeDelivery::open(&self.reservation, app, &self.layout)?;
             let check = |phase| delivery.native_check(phase);
             let outcome = match payload {
                 DragPayload::Text(text) => drag_handoff_text(&text, remaining, &check),
@@ -251,7 +251,7 @@ impl Handoff {
         {
             use peerglide_platform::macos_native_drop::Drag;
             let press = region.press.context("接收窗口未收到对应的鼠标按下")?;
-            let delivery = NativeDelivery::open(&self.reservation, app)?;
+            let delivery = NativeDelivery::open(&self.reservation, app, &self.layout)?;
             let check = delivery.content_gate();
             let drag = match payload {
                 DragPayload::Text(text) => Drag::start_handoff_text(&text, remaining, press, check),
