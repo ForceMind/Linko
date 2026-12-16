@@ -1,5 +1,17 @@
 # Validation record
 
+### Windows source cursor baseline timing
+
+[Hosted first motion](https://github.com/ForceMind/Linko/actions/runs/49678806981/job/153022256158)
+reported a missing client cursor after Granted. The controlled child delays
+panel preparation by 55 ms before the existing deferred readback. The 50 ms
+baseline starts after the nonactivating window has passed hit and foreground
+checks and the client arrow is ready. The separate hidden confirmation, 250 ms
+overall acquisition budget and recovery checks remain in force. Failure reports
+the attempt count only. A slow panel is a possible cause of the original failure.
+[Controlled failure before the timing change](https://github.com/ForceMind/Linko/actions/runs/49679979182/job/153026377558)
+reported an unavailable client cursor and cancelled the grant.
+
 ### Drag source and target press ownership
 
 Exercise the actual egui drag button with an outside press followed by a move
