@@ -1135,7 +1135,14 @@ async fn run(mut o: Options, address: Option<SocketAddr>, probe: bool) -> Result
     input_status.set(WorkerInputState::Disabled);
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let result = {
-        let mut work = Box::pin(supervise(&o, address, probe, stopped, &mut input_status));
+        let mut work = Box::pin(supervise(
+            &o,
+            address,
+            probe,
+            stopped,
+            &stop,
+            &mut input_status,
+        ));
         if managed {
             let requested = managed_stop_reader(
                 stop.clone(),
@@ -1182,6 +1189,7 @@ async fn supervise(
     address: Option<SocketAddr>,
     probe: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    cancel: &tokio::sync::watch::Sender<bool>,
     input_status: &mut InputReporter,
 ) -> Result<()> {
     let id = transport::Identity::load(&o.identity)?;
@@ -1196,6 +1204,9 @@ async fn supervise(
         peer != id.certificate,
         "a peer must have a distinct identity"
     );
+    let pins = reconnect::SessionPins::new(&o.identity, &o.peer_cert, &id.certificate, &peer);
+    let changed = pins.changed();
+    tokio::pin!(changed);
     let mut backoff = reconnect::Backoff::default();
     let mut initial = reconnect::InitialWait::new(o.wait_for_peer_secs);
     let mut rebuilding_display_layout = false;
@@ -1205,20 +1216,33 @@ async fn supervise(
         }
         reconnect::verify_pins(&o.identity, &o.peer_cert, &id.certificate, &peer)?;
         initial.check()?;
-        let result = run_inner(
-            Attempt {
-                o,
-                address,
-                probe,
-                id: &id,
-                peer: &peer,
-                initial: &mut initial,
-                rebuilding_display_layout,
-            },
-            stop.clone(),
-            input_status,
-        )
-        .await;
+        let result = {
+            let attempt = run_inner(
+                Attempt {
+                    o,
+                    address,
+                    probe,
+                    id: &id,
+                    peer: &peer,
+                    initial: &mut initial,
+                    rebuilding_display_layout,
+                },
+                stop.clone(),
+                input_status,
+            );
+            tokio::pin!(attempt);
+            tokio::select! {
+                biased;
+                error = &mut changed => {
+                    // Never drop an active native session. Wake the sole owner
+                    // and wait for its release, shutdown and terminal receipt.
+                    let _ = cancel.send(true);
+                    request_native_stop();
+                    return attempt.await.and(Err(error));
+                }
+                result = &mut attempt => result,
+            }
+        };
         if *stop.borrow() {
             return result;
         }
@@ -1265,7 +1289,7 @@ async fn supervise(
             biased;
             _ = stop_requested(&mut stop) => return Ok(()),
             _ = initial_wait_deadline(initial.deadline()) => return Err(reconnect::InitialWaitExpired.into()),
-            error = changed_identity(o, &id.certificate, &peer), if initial.waiting() => return Err(error),
+            error = &mut changed => return Err(error),
             _ = tokio::time::sleep(backoff.next_delay()) => (),
         }
     }
@@ -1278,16 +1302,6 @@ struct Attempt<'a> {
     peer: &'a [u8],
     initial: &'a mut reconnect::InitialWait,
     rebuilding_display_layout: bool,
-}
-// Only selected before the first session. A silent peer can keep a single
-// handshake pending, so checking just at retry boundaries is insufficient.
-async fn changed_identity(o: &Options, local: &[u8], peer: &[u8]) -> anyhow::Error {
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Err(error) = reconnect::verify_pins(&o.identity, &o.peer_cert, local, peer) {
-            return error;
-        }
-    }
 }
 
 async fn initial_wait_deadline(deadline: Option<tokio::time::Instant>) {
@@ -1339,7 +1353,6 @@ async fn run_inner(
         biased;
         _ = stop_requested(&mut stop) => None,
         _ = initial_wait_deadline(initial.deadline()) => Some(Err(reconnect::InitialWaitExpired.into())),
-        error = changed_identity(o, &id.certificate, peer), if initial.waiting() => Some(Err(error)),
         result = async {
     let (c, mut tx, mut rx) = if let Some(addr) = address {
         let c = tokio::time::timeout(Duration::from_secs(5), e.connect(addr, "peerglide.local")?)

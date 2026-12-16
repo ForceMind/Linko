@@ -114,6 +114,25 @@ with tempfile.TemporaryDirectory(prefix="peerglide-reconnect-") as work:
             child = launch(["listen", "--identity", str(identity), "--peer-cert", str(a / "node.crt.der"), "--bind", bind], server_log)
             wait_for(lambda: re.search(r"Listening on (127\.0\.0\.1:\d+)", server_log.read_text()), child, server_log)
             return child
+        # Keep the original peer connected while retiring its local enrollment.
+        live = server(b, "127.0.0.1:0")
+        client_args[1] = re.search(r"Listening on (127\.0\.0\.1:\d+)", server_log.read_text())[1]
+        active = launch(client_args, client_log, managed=True)
+        wait_for(lambda: "Authenticated" in states(client_log), active, client_log)
+        pin.write_bytes((c / "node.crt.der").read_bytes())
+        try:
+            assert active.wait(timeout=8) != 0, client_log.read_text()
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError("live input worker retained a replaced peer") from error
+        assert "identity files changed" in client_log.read_text(), client_log.read_text()
+        assert states(client_log)[-2:] == ["Disconnected", "Failed"], client_log.read_text()
+        assert states(client_log).count("Authenticated") == 1
+        assert "Reconnecting" not in states(client_log)
+        assert_input_disabled(client_log, finished=True)
+        stop(live)
+        pin.write_bytes(original_pin)
+        print("PASS: replacing an enrolled peer retires the live session without reconnecting")
+
         first = server(b, "127.0.0.1:0")
         address = re.search(r"Listening on (127\.0\.0\.1:\d+)", server_log.read_text())[1]
         client_args[1] = address
