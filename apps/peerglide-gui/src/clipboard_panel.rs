@@ -251,6 +251,7 @@ impl Panel {
         anyhow::ensure!(self.active.is_none(), "请先结束当前共享");
         let for_drop = self.for_drop;
         let (pin, identity, peer) = Pin::load(app)?;
+        let peer = data_access::job_peer(app, peer);
         let wake = app.wake_ui.clone();
         let (job, _address) = if send {
             let address =

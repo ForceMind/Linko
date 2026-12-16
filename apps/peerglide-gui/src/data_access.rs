@@ -67,6 +67,14 @@ impl Pin {
     }
 }
 
+pub(super) fn job_peer(app: &App, certificate: Vec<u8>) -> transport::data::PeerPin {
+    transport::data::PeerPin::enrolled(
+        certificate,
+        app.identity_dir(),
+        app.dir.join("trusted-peer.crt.der"),
+    )
+}
+
 pub(super) fn parse_address(text: &str) -> Result<SocketAddr> {
     let address: SocketAddr = text.trim().parse()?;
     anyhow::ensure!(

@@ -69,15 +69,25 @@ impl Pacer {
 }
 
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation {
+    stopped: Arc<AtomicBool>,
+    enrollment: data::Enrollment,
+}
 
 impl Cancellation {
+    pub(super) fn bound(enrollment: data::Enrollment) -> Self {
+        Self {
+            stopped: Arc::default(),
+            enrollment,
+        }
+    }
+
     pub fn stop(&self) {
-        self.0.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
     }
 
     fn check(&self) -> io::Result<()> {
-        if self.0.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || self.enrollment.revoked() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "file task stopped",
@@ -103,6 +113,12 @@ impl Guard {
                 "file session ended",
             ));
         }
+        Ok(())
+    }
+
+    async fn recheck(&self) -> Result<()> {
+        self.stop.enrollment.check().await?;
+        self.check()?;
         Ok(())
     }
 
@@ -310,6 +326,7 @@ pub async fn send(
     let id = source.id;
     let total_bytes = source.manifest.size();
     let total_chunks = source.manifest.chunks();
+    guard.recheck().await?;
     send.write(&Frame::Offer {
         id,
         manifest: source.manifest.clone(),
@@ -330,6 +347,7 @@ pub async fn send(
         } if received == id => return Ok(outcome),
         _ => anyhow::bail!("file approval differs from the offered transfer"),
     };
+    guard.recheck().await?;
     let mut queued_bytes = (next as u64 * CHUNK_BYTES as u64).min(total_bytes);
     progress(SentProgress {
         queued_bytes,
@@ -351,6 +369,7 @@ pub async fn send(
             source = opened;
             let len = bytes.len() as u64;
             pacing.wait().await;
+            guard.check()?;
             send.write(&Frame::Chunk {
                 id,
                 index: u32::try_from(index)?,
@@ -465,6 +484,7 @@ where
 
     // Use the digest bound by the authenticated connection, independently of
     // the transfer ID and local directory supplied by the controller.
+    guard.recheck().await?;
     let origin = consent.file_receive_origin(id)?;
     let peer = origin.peer;
     let receipt = Receipt::from_data(connection, pinned_peer, id).ok();
@@ -549,6 +569,7 @@ where
             Err(_) => return Ok(report(connection, &mut send, id, FileOutcome::Failed, None).await),
         }
     }
+    guard.recheck().await?;
     // Keep the result of the final disk operation even if the controller stops
     // while publication or the network receipt is in progress.
     let stopped = finalization.map(|finalization| {
@@ -559,7 +580,12 @@ where
         let guard = guard.clone();
         move || {
             manager
-                .commit_checked(id, || guard.elapsed_ms(), || guard.check())
+                .commit_revalidated(
+                    id,
+                    || guard.elapsed_ms(),
+                    || guard.check(),
+                    || guard.stop.enrollment.verify().map_err(io::Error::other),
+                )
                 .ok()
         }
     })

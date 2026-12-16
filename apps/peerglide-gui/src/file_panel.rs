@@ -378,9 +378,14 @@ impl Panel {
             "设备配对状态已变化"
         );
         let sending = matches!(request, Request::Send { .. });
-        let job =
-            file_worker::start_checked(request.clone(), identity, peer, app.wake_ui.clone(), stamp)
-                .context("无法启动文件后台任务")?;
+        let job = file_worker::start_checked(
+            request.clone(),
+            identity,
+            data_access::job_peer(app, peer),
+            app.wake_ui.clone(),
+            stamp,
+        )
+        .context("无法启动文件后台任务")?;
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         self.export.stop(app);
         self.active = Some(Active {
