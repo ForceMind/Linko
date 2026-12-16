@@ -109,7 +109,8 @@ async fn share(
         time::Duration,
     };
 
-    let identity = transport::Identity::load(identity)?;
+    let identity_path = identity;
+    let identity = transport::Identity::load(identity_path)?;
     let pin = transport::read_certificate(peer_certificate)?;
     if let Some(supervisor) = supervisor {
         supervisor.verify(&identity.certificate, &pin)?;
@@ -123,7 +124,14 @@ async fn share(
         Source::System => audio::endpoint(bind, &identity, &pin)?,
         Source::Microphone => audio::microphone::endpoint(bind, &identity, &pin)?,
     };
-    let stop = super::audio_stop::requested(supervisor.is_some_and(|owner| owner.managed));
+    let pins = crate::reconnect::SessionPins::new(
+        identity_path,
+        peer_certificate,
+        &identity.certificate,
+        &pin,
+    );
+    let requested = super::audio_stop::requested(supervisor.is_some_and(|owner| owner.managed));
+    let stop = pins.stop_on(requested);
     tokio::pin!(stop);
     let connection = tokio::select! {
         biased;
@@ -152,6 +160,13 @@ async fn share(
     };
     let expiry = session.consent_expiry();
     tokio::pin!(expiry);
+    tokio::select! {
+        biased;
+        result = &mut stop => return result.map_err(Into::into),
+        _ = &mut expiry => anyhow::bail!("audio consent expired"),
+        _ = connection.closed() => anyhow::bail!("audio playback peer disconnected"),
+        result = pins.check() => result?,
+    }
     let stopped = Arc::new(AtomicBool::new(false));
     let stop_capture = stopped.clone();
     let (samples, mut received) = tokio::sync::mpsc::channel(2);

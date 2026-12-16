@@ -104,7 +104,8 @@ async fn play(
     supervisor: Option<&super::audio_stop::Options>,
 ) -> Result<()> {
     let (device, volume) = output;
-    let identity = transport::Identity::load(identity)?;
+    let identity_path = identity;
+    let identity = transport::Identity::load(identity_path)?;
     let pin = transport::read_certificate(peer_certificate)?;
     if let Some(supervisor) = supervisor {
         supervisor.verify(&identity.certificate, &pin)?;
@@ -117,7 +118,14 @@ async fn play(
         "Waiting for the authenticated audio source on {}.",
         endpoint.local_addr()?
     );
-    let stop = super::audio_stop::requested(supervisor.is_some_and(|owner| owner.managed));
+    let pins = crate::reconnect::SessionPins::new(
+        identity_path,
+        peer_certificate,
+        &identity.certificate,
+        &pin,
+    );
+    let requested = super::audio_stop::requested(supervisor.is_some_and(|owner| owner.managed));
+    let stop = pins.stop_on(requested);
     tokio::pin!(stop);
     let connection = tokio::select! {
         biased;
@@ -144,6 +152,12 @@ async fn play(
             }
         } => result?,
     };
+    tokio::select! {
+        biased;
+        result = &mut stop => return result.map_err(Into::into),
+        _ = connection.closed() => anyhow::bail!("audio source disconnected"),
+        result = pins.check() => result?,
+    }
     session.check_playback()?;
     let mut player = open_player(device)?;
     let result = drive(&session, &mut stop, |samples| {
@@ -189,9 +203,8 @@ where
         tokio::select! {
             biased;
             result = &mut stop => {
-                result?;
                 buffer.stop();
-                return Ok(());
+                return result.map_err(Into::into);
             }
             _ = tick.tick() => {
                 let playout = buffer.render(epoch, &mut output);
@@ -220,12 +233,8 @@ mod tests {
     #[tokio::test]
     async fn waiting_microphone_listener_retires_on_unpair() -> Result<()> {
         let peer = transport::Identity::generate()?;
-        let path = std::env::temp_dir().join(format!("linko-audio-{}", peer.fingerprint()));
-        std::fs::create_dir(&path)?;
-        let dir = crate::reconnect::PinDir(path);
-        let _local = transport::Identity::create(&dir.0)?;
+        let (dir, _local, _) = crate::reconnect::test_session_pins(&peer.certificate)?;
         let pin = dir.0.join("peer.der");
-        std::fs::write(&pin, &peer.certificate)?;
         // No sender connects. The production listener must never open a device.
         let waiting = play(
             Source::Microphone,

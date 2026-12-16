@@ -64,7 +64,7 @@ pub(super) async fn run(
     let identity = transport::Identity::load(identity_path)?;
     let peer = transport::read_certificate(peer_path)?;
     let pins =
-        crate::reconnect::LinuxPins::new(identity_path, peer_path, &identity.certificate, &peer);
+        crate::reconnect::SessionPins::new(identity_path, peer_path, &identity.certificate, &peer);
     ensure!(
         peer != identity.certificate,
         "the Wayland pointer source must be another computer"
@@ -117,7 +117,7 @@ async fn drive(
     connection: &quinn::Connection,
     stop: impl Future<Output = std::io::Result<()>>,
     pointer: &mut impl InputOwner,
-    pins: &crate::reconnect::LinuxPins,
+    pins: &crate::reconnect::SessionPins,
 ) -> Result<()> {
     tokio::pin!(stop);
     let local = pointer.capabilities()?;
@@ -344,7 +344,7 @@ mod tests {
 
     async fn loopback(case: Case) -> Result<()> {
         let source = transport::Identity::generate()?;
-        let (dir, destination, pins) = crate::reconnect::test_linux_pins(&source.certificate)?;
+        let (dir, destination, pins) = crate::reconnect::test_session_pins(&source.certificate)?;
         let address = "127.0.0.1:0".parse()?;
         let sender = transport::endpoint(address, &source, &destination.certificate)?;
         let receiver = transport::endpoint(address, &destination, &source.certificate)?;

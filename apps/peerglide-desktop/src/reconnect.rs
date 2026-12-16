@@ -138,16 +138,13 @@ pub fn verify_pins(identity: &Path, peer_path: &Path, local: &[u8], peer: &[u8])
     })()
     .context(IdentityFilesUnavailable)
 }
-/// Single-lease Linux sessions can wait indefinitely for a portal or an edge.
-/// Keep the same stop future across setup and forwarding. Disk reads stay off
-/// the input owner, and failure uses the caller's normal cleanup path.
-#[cfg(target_os = "linux")]
-pub(crate) struct LinuxPins {
+/// Keep one cancellation future across setup and forwarding. Disk reads stay
+/// off the input and audio owners. Failure uses the normal cleanup path.
+pub(crate) struct SessionPins {
     verify: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
-#[cfg(target_os = "linux")]
-impl LinuxPins {
+impl SessionPins {
     pub(crate) fn new(identity: &Path, path: &Path, local: &[u8], peer: &[u8]) -> Self {
         let identity = identity.to_owned();
         let path = path.to_owned();
@@ -158,18 +155,49 @@ impl LinuxPins {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn mix(
+        identity: &Path,
+        local: &[u8],
+        paths: &[std::path::PathBuf],
+        peers: &[Vec<u8>],
+    ) -> Result<Self> {
+        anyhow::ensure!(!paths.is_empty() && paths.len() == peers.len());
+        let checks: Vec<_> = paths
+            .iter()
+            .zip(peers)
+            .map(|(path, peer)| Self::new(identity, path, local, peer))
+            .collect();
+        Ok(Self {
+            verify: std::sync::Arc::new(move || {
+                for check in &checks {
+                    (check.verify)()?;
+                }
+                Ok(())
+            }),
+        })
+    }
+
     pub(crate) async fn check(&self) -> Result<()> {
         let verify = self.verify.clone();
         let work = tokio::task::spawn_blocking(move || verify());
         tokio::time::timeout(Duration::from_secs(1), work)
             .await
-            .context("Linux input identity check timed out")??
+            .context("session identity check timed out")??
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) async fn stop(&self) -> std::io::Result<()> {
+        self.stop_on(tokio::signal::ctrl_c()).await
+    }
+
+    pub(crate) async fn stop_on(
+        &self,
+        stop: impl std::future::Future<Output = std::io::Result<()>>,
+    ) -> std::io::Result<()> {
         tokio::select! {
             biased;
-            stopped = tokio::signal::ctrl_c() => stopped,
+            stopped = stop => stopped,
             failed = async {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -192,18 +220,18 @@ impl Drop for PinDir {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn test_linux_pins(
+#[cfg(test)]
+pub(crate) fn test_session_pins(
     peer: &[u8],
-) -> Result<(PinDir, peerglide_transport::Identity, LinuxPins)> {
+) -> Result<(PinDir, peerglide_transport::Identity, SessionPins)> {
     let name = peerglide_transport::fingerprint(peer);
-    let root = std::env::temp_dir().join(format!("linko-linux-pins-{name}"));
+    let root = std::env::temp_dir().join(format!("linko-session-pins-{name}"));
     std::fs::create_dir(&root)?;
     let dir = PinDir(root);
     let local = peerglide_transport::Identity::create(&dir.0)?;
     let path = dir.0.join("peer.der");
     std::fs::write(&path, peer)?;
-    let pins = LinuxPins::new(&dir.0, &path, &local.certificate, peer);
+    let pins = SessionPins::new(&dir.0, &path, &local.certificate, peer);
     Ok((dir, local, pins))
 }
 
