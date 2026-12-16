@@ -196,6 +196,18 @@ mod native {
             self.current_pipe(app) && app.connected && app.stopping.is_none() && !app.input_terminal
         }
 
+        fn drop_current(&self, session: u32, request: u32, fence: u64) -> bool {
+            self.worker.7.lock().is_ok_and(|inbox| {
+                inbox.lease_fence == fence
+                    && inbox.epoch == self.epoch
+                    && inbox.authenticated
+                    && !inbox.overflow
+                    && inbox.events.iter().all(|reply| {
+                        reply.event.session != session || reply.event.request != request
+                    })
+            })
+        }
+
         fn send(&self, app: &mut App, command: Command) -> Result<()> {
             let current = if matches!(command, Command::Cancel { .. }) {
                 self.current_pipe(app)
@@ -518,6 +530,10 @@ mod native {
             let Phase::TargetDrop(link, session, lease, fence) = &self.phase else {
                 anyhow::bail!("没有当前文件接棒的正常释放");
             };
+            ensure!(
+                Instant::now() < self.expires && link.drop_current(*session, self.request, *fence),
+                "文件拖放已结束"
+            );
             link.send(
                 app,
                 Command::TargetDropReady {
@@ -851,14 +867,14 @@ mod native {
                                 }
                             } else {
                                 ensure!(current == fence, "输入租约已结束");
-                                for reply in events {
-                                    if reply.event.session != session
-                                        || reply.event.request != reservation.request
-                                    {
-                                        continue;
-                                    }
+                                let request = reservation.request;
+                                let mut matching = events.iter().filter(|reply| {
+                                    reply.event.session == session && reply.event.request == request
+                                });
+                                if let Some(reply) = matching.next() {
                                     ensure!(
-                                        reply.event.state == State::TargetDrop
+                                        matching.next().is_none()
+                                            && reply.event.state == State::TargetDrop
                                             && reply.event.lease == Some(lease)
                                             && reply.lease_fence == fence,
                                         "文件拖放已结束"
@@ -880,12 +896,7 @@ mod native {
                                             && actual.displays() == displays
                                             && permit.valid()
                                             && shared.load(Ordering::Acquire) == 0
-                                            && link.worker.7.lock().is_ok_and(|inbox| {
-                                                inbox.lease_fence == fence
-                                                    && inbox.epoch == link.epoch
-                                                    && inbox.authenticated
-                                                    && !inbox.overflow
-                                            }),
+                                            && link.drop_current(session, request, fence),
                                         "拖放布局或输入租约已变化"
                                     );
                                     send(Command::TargetDropReady {
@@ -1043,6 +1054,7 @@ mod native {
         enum DropFault {
             Scale,
             Disconnect,
+            Cancelled,
             Unavailable,
         }
 
@@ -1051,6 +1063,7 @@ mod native {
             for fault in [
                 DropFault::Scale,
                 DropFault::Disconnect,
+                DropFault::Cancelled,
                 DropFault::Unavailable,
             ] {
                 exercise_approval(Some(fault))?;
@@ -1165,6 +1178,13 @@ mod native {
                             let mut inbox = observer.7.lock().unwrap();
                             inbox.connection(WorkerState::Disconnected);
                             inbox.connection(WorkerState::Authenticated);
+                        }
+                        DropFault::Cancelled => {
+                            observer
+                                .7
+                                .lock()
+                                .unwrap()
+                                .publish(Event::new(3, 5, State::Cancelled, None));
                         }
                         DropFault::Unavailable => anyhow::bail!("no display"),
                     }
