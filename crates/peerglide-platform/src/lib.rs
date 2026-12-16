@@ -84,6 +84,8 @@ mod windows_cursor_host;
 mod windows_display;
 #[cfg(all(windows, target_env = "msvc"))]
 pub mod windows_native_drop;
+#[cfg(windows)]
+pub mod windows_touchpad;
 #[cfg(target_os = "macos")]
 use macos as native;
 #[cfg(windows)]

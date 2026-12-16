@@ -14,6 +14,18 @@ binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/peer
 statuses = {"unsupported", "no_foreground", "no_focus", "changed_during_read", "permission_denied", "identifier_unavailable", "identifier_too_long", "query_failed", "available"}
 permission_statuses = {"granted", "denied", "not_required", "unknown", "unsupported"}
 with tempfile.TemporaryDirectory(prefix="peerglide-context-") as temporary:
+    if sys.platform == "win32":
+        probe = subprocess.run([str(binary), "diagnose-touchpad"], cwd=temporary,
+                               capture_output=True, text=True, timeout=15)
+        assert probe.returncode == 0, "touchpad window probe or cleanup failed"
+        assert probe.stdout.strip() in {
+            "touchpad-window/1 window_api_missing",
+            "touchpad-window/1 contact_api_missing",
+            "touchpad-window/1 registration_rejected",
+            "touchpad-window/1 registered_and_removed",
+        }
+        print(probe.stdout.strip())
+        assert not list(pathlib.Path(temporary).iterdir())
     for include in (False, True):
         command = [str(binary), "diagnose-context"]
         if include:

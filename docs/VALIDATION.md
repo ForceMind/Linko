@@ -1,5 +1,17 @@
 # Validation record
 
+### Windows 触摸板窗口注册
+
+Windows 的 `peerglide.exe diagnose-touchpad` 只查找 User32 公开命名导出。
+`window_api_missing` 或 `contact_api_missing` 表示对应命名接口缺失。
+两者都存在时只为新建的隐藏窗口调用
+[RegisterTouchpadCapableWindow](https://learn.microsoft.com/en-us/windows/win32/input-precisiontouchpad/precision-touchpad-portal)。
+`registration_rejected` 表示系统未接受注册，`registered_and_removed` 表示注册及撤销均成功。
+撤销或销毁失败会使诊断与 CI 失败。只在支持注册的机器上才能验证实际撤销。
+
+此检查不以线程为单位注册，不采集触点，不推断硬件存在，也不启用跨机手势。
+输入仍沿用 v5 双轴滚轮。设备、焦点和真实手势留待 #3/C06。
+
 ### 拖动期间复核屏幕
 
 文件发送端和剪贴板沿用按下时的即时检查，拖动期间在界面轮询时每隔
