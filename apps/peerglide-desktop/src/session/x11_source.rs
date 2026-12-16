@@ -316,8 +316,8 @@ fn outward(edge: Edge, dx: f64, dy: f64) -> bool {
 }
 
 pub(crate) async fn run(
-    identity: &Path,
-    certificate: &Path,
+    identity_path: &Path,
+    peer_path: &Path,
     address: SocketAddr,
     edge: Edge,
     options: OptIn,
@@ -326,8 +326,14 @@ pub(crate) async fn run(
         options.pointer,
         "Xorg pointer sending requires explicit local consent"
     );
-    let identity = transport::Identity::load(identity)?;
-    let certificate = transport::read_certificate(certificate)?;
+    let identity = transport::Identity::load(identity_path)?;
+    let certificate = transport::read_certificate(peer_path)?;
+    let pins = crate::reconnect::LinuxPins::new(
+        identity_path,
+        peer_path,
+        &identity.certificate,
+        &certificate,
+    );
     ensure!(
         certificate != identity.certificate,
         "Xorg source cannot control itself"
@@ -338,7 +344,7 @@ pub(crate) async fn run(
         secondary_layout: None,
     };
     let mut native = Native::start(edge, options.keyboard)?;
-    let stop = tokio::signal::ctrl_c();
+    let stop = pins.stop();
     tokio::pin!(stop);
     println!("Move the local pointer to the selected edge. Ctrl+C stops pointer sending.");
     let setup = tokio::select! {
@@ -357,7 +363,10 @@ pub(crate) async fn run(
     let result = tokio::select! {
         biased;
         stopped = &mut stop => stopped.map(|()| None).map_err(Into::into),
-        result = send_pointer(&mut link, &mut native, edge, along, offered, &mut attempted) => result,
+        result = async {
+            pins.check().await?;
+            send_pointer(&mut link, &mut native, edge, along, offered, &mut attempted).await
+        } => result,
     };
     native.stop();
     let cursor = result.as_ref().ok().copied().flatten();

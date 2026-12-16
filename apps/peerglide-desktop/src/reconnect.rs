@@ -138,6 +138,75 @@ pub fn verify_pins(identity: &Path, peer_path: &Path, local: &[u8], peer: &[u8])
     })()
     .context(IdentityFilesUnavailable)
 }
+/// Single-lease Linux sessions can wait indefinitely for a portal or an edge.
+/// Keep the same stop future across setup and forwarding. Disk reads stay off
+/// the input owner, and failure uses the caller's normal cleanup path.
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxPins {
+    verify: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxPins {
+    pub(crate) fn new(identity: &Path, path: &Path, local: &[u8], peer: &[u8]) -> Self {
+        let identity = identity.to_owned();
+        let path = path.to_owned();
+        let local = local.to_vec();
+        let peer = peer.to_vec();
+        Self {
+            verify: std::sync::Arc::new(move || verify_pins(&identity, &path, &local, &peer)),
+        }
+    }
+
+    pub(crate) async fn check(&self) -> Result<()> {
+        let verify = self.verify.clone();
+        let work = tokio::task::spawn_blocking(move || verify());
+        tokio::time::timeout(Duration::from_secs(1), work)
+            .await
+            .context("Linux input identity check timed out")??
+    }
+
+    pub(crate) async fn stop(&self) -> std::io::Result<()> {
+        tokio::select! {
+            biased;
+            stopped = tokio::signal::ctrl_c() => stopped,
+            failed = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if let Err(error) = self.check().await {
+                        break std::io::Error::other(error);
+                    }
+                }
+            } => Err(failed),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct PinDir(pub(crate) std::path::PathBuf);
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for PinDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_linux_pins(
+    peer: &[u8],
+) -> Result<(PinDir, peerglide_transport::Identity, LinuxPins)> {
+    let name = peerglide_transport::fingerprint(peer);
+    let root = std::env::temp_dir().join(format!("linko-linux-pins-{name}"));
+    std::fs::create_dir(&root)?;
+    let dir = PinDir(root);
+    let local = peerglide_transport::Identity::create(&dir.0)?;
+    let path = dir.0.join("peer.der");
+    std::fs::write(&path, peer)?;
+    let pins = LinuxPins::new(&dir.0, &path, &local.certificate, peer);
+    Ok((dir, local, pins))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
