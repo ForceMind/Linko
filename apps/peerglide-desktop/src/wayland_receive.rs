@@ -51,8 +51,8 @@ impl InputOwner for WaylandInput {
 }
 
 pub(super) async fn run(
-    identity: &Path,
-    certificate: &Path,
+    identity_path: &Path,
+    peer_path: &Path,
     bind: SocketAddr,
     allowed: bool,
     options: Options,
@@ -61,13 +61,15 @@ pub(super) async fn run(
         allowed,
         "Wayland pointer control requires explicit local consent"
     );
-    let identity = transport::Identity::load(identity)?;
-    let peer = transport::read_certificate(certificate)?;
+    let identity = transport::Identity::load(identity_path)?;
+    let peer = transport::read_certificate(peer_path)?;
+    let pins =
+        crate::reconnect::LinuxPins::new(identity_path, peer_path, &identity.certificate, &peer);
     ensure!(
         peer != identity.certificate,
         "the Wayland pointer source must be another computer"
     );
-    let stop = tokio::signal::ctrl_c();
+    let stop = pins.stop();
     tokio::pin!(stop);
     println!("Approve the requested devices in the Wayland RemoteDesktop dialog. Ctrl+C cancels.");
     let mut pointer = tokio::select! {
@@ -90,7 +92,7 @@ pub(super) async fn run(
         } => result?,
     };
     transport::verify_peer(&connection, &peer)?;
-    let result = drive(&connection, &mut stop, &mut pointer).await;
+    let result = drive(&connection, &mut stop, &mut pointer, &pins).await;
     let cleanup = pointer.finish().await;
     drop(pointer);
     let reason = if result.is_ok() && cleanup.is_ok() {
@@ -115,6 +117,7 @@ async fn drive(
     connection: &quinn::Connection,
     stop: impl Future<Output = std::io::Result<()>>,
     pointer: &mut impl InputOwner,
+    pins: &crate::reconnect::LinuxPins,
 ) -> Result<()> {
     tokio::pin!(stop);
     let local = pointer.capabilities()?;
@@ -173,7 +176,10 @@ async fn drive(
                             biased;
                             result = &mut stop => return result.map_err(Into::into),
                             _ = connection.closed() => return Ok(()),
-                            result = tokio::time::timeout(ACQUIRE, pointer.begin(ReceivePoint { x, y })) => result,
+                            result = tokio::time::timeout(ACQUIRE, async {
+                                pins.check().await?;
+                                pointer.begin(ReceivePoint { x, y }).await
+                            }) => result,
                         };
                         if !matches!(admitted, Ok(Ok(()))) || !receiver.accepts(lease, now_ms()) {
                             send(&mut send_stream, &Message::Denied { lease }).await?;
@@ -312,8 +318,14 @@ mod tests {
         loopback(Case::DeniedKeyboard).await
     }
 
+    #[tokio::test]
+    async fn wayland_rechecks_enrollment_after_hello_before_pointer_admission() -> Result<()> {
+        loopback(Case::Unpaired).await
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Case {
+        Unpaired,
         Pointer,
         Revoked,
         Keyboard,
@@ -332,7 +344,7 @@ mod tests {
 
     async fn loopback(case: Case) -> Result<()> {
         let source = transport::Identity::generate()?;
-        let destination = transport::Identity::generate()?;
+        let (dir, destination, pins) = crate::reconnect::test_linux_pins(&source.certificate)?;
         let address = "127.0.0.1:0".parse()?;
         let sender = transport::endpoint(address, &source, &destination.certificate)?;
         let receiver = transport::endpoint(address, &destination, &source.certificate)?;
@@ -345,8 +357,9 @@ mod tests {
         let server = async {
             let connection = receiver.accept().await.context("listener closed")?.await?;
             transport::verify_peer(&connection, &source.certificate)?;
-            let result = drive(&connection, std::future::pending(), &mut model).await;
+            let result = drive(&connection, std::future::pending(), &mut model, &pins).await;
             let expected_error = match case {
+                Case::Unpaired => Some("identity files changed or are unavailable"),
                 Case::Revoked => Some("test portal revoked"),
                 Case::DeniedKeyboard => Some("Wayland input capability is not enabled"),
                 _ => None,
@@ -390,6 +403,9 @@ mod tests {
                     y: 0.5,
                 },
             };
+            if case == Case::Unpaired {
+                std::fs::remove_file(dir.0.join("peer.der"))?;
+            }
             send(&mut tx, &input(1, 7, true)).await?;
             send(
                 &mut tx,
@@ -400,6 +416,10 @@ mod tests {
                 },
             )
             .await?;
+            if case == Case::Unpaired {
+                connection.closed().await;
+                return Ok(());
+            }
             assert!(matches!(
                 transport::receive(&mut rx).await?,
                 Message::Granted { lease: 7 }
@@ -448,7 +468,7 @@ mod tests {
             tokio::try_join!(server, client)
         })
         .await??;
-        assert_eq!(model.starts, 1);
+        assert_eq!(model.starts, usize::from(case != Case::Unpaired));
         // Restore after both keys, but never move through a pressed button.
         let motions = match case {
             Case::Keyboard => 3,
@@ -458,7 +478,7 @@ mod tests {
         assert_eq!(model.motions, motions);
         let expected: &[bool] = match case {
             Case::Revoked => &[true],
-            Case::DeniedKeyboard => &[],
+            Case::Unpaired | Case::DeniedKeyboard => &[],
             _ => &[true, false],
         };
         assert_eq!(model.effects.len(), expected.len());

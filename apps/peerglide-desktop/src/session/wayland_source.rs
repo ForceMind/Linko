@@ -160,6 +160,7 @@ struct Route {
 }
 
 struct Source {
+    pins: crate::reconnect::LinuxPins,
     identity: transport::Identity,
     peer: Peer,
     edge: Edge,
@@ -169,8 +170,8 @@ struct Source {
 }
 
 pub(crate) async fn run(
-    identity: &Path,
-    certificate: &Path,
+    identity_path: &Path,
+    peer_path: &Path,
     address: SocketAddr,
     edge: Edge,
     zone: Option<(i32, i32)>,
@@ -181,13 +182,20 @@ pub(crate) async fn run(
         allowed,
         "Wayland pointer capture requires explicit local consent"
     );
-    let identity = transport::Identity::load(identity)?;
-    let certificate = transport::read_certificate(certificate)?;
+    let identity = transport::Identity::load(identity_path)?;
+    let certificate = transport::read_certificate(peer_path)?;
+    let pins = crate::reconnect::LinuxPins::new(
+        identity_path,
+        peer_path,
+        &identity.certificate,
+        &certificate,
+    );
     ensure!(
         certificate != identity.certificate,
         "the Wayland source cannot control itself"
     );
     let source = Source {
+        pins,
         identity,
         peer: Peer {
             address,
@@ -200,7 +208,7 @@ pub(crate) async fn run(
         offered: options.capabilities()?,
     };
     let mut capture = Capture::reserve(options)?;
-    let stop = tokio::signal::ctrl_c();
+    let stop = source.pins.stop();
     tokio::pin!(stop);
     println!("Approve the selected devices in the Wayland InputCapture dialog. Ctrl+C cancels.");
     let portal = tokio::select! {
@@ -392,6 +400,7 @@ async fn run_session(
         return Ok(());
     };
     route.activation = Some(activation);
+    source.pins.check().await?;
     acquire_and_forward(capture, &mut signals, route, source, zone_set).await
 }
 

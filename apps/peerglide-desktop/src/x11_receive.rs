@@ -256,22 +256,24 @@ async fn capabilities(allow_discrete: bool, allow_scroll: bool) -> Result<InputC
 }
 
 pub(super) async fn run(
-    identity: &Path,
-    certificate: &Path,
+    identity_path: &Path,
+    peer_path: &Path,
     bind: SocketAddr,
     allow: bool,
     allow_discrete: bool,
     allow_scroll: bool,
 ) -> Result<()> {
     ensure!(allow, "X11 pointer control requires explicit local consent");
-    let identity = transport::Identity::load(identity)?;
-    let peer = transport::read_certificate(certificate)?;
+    let identity = transport::Identity::load(identity_path)?;
+    let peer = transport::read_certificate(peer_path)?;
+    let pins =
+        crate::reconnect::LinuxPins::new(identity_path, peer_path, &identity.certificate, &peer);
     ensure!(
         peer != identity.certificate,
         "X11 pointer source must be another computer"
     );
     let endpoint = transport::endpoint(bind, &identity, &peer)?;
-    let stop = tokio::signal::ctrl_c();
+    let stop = pins.stop();
     tokio::pin!(stop);
     println!(
         "Waiting for one verified computer on {}. Ctrl+C stops input control.",
@@ -290,6 +292,7 @@ pub(super) async fn run(
         &connection,
         &peer,
         &mut stop,
+        &pins,
         allow_discrete,
         allow_scroll,
     )
@@ -301,6 +304,7 @@ async fn serve<F>(
     connection: &quinn::Connection,
     peer: &[u8],
     stop: F,
+    pins: &crate::reconnect::LinuxPins,
     allow_discrete: bool,
     allow_scroll: bool,
 ) -> Result<()>
@@ -309,7 +313,7 @@ where
 {
     let result = async {
         transport::verify_peer(connection, peer)?;
-        drive(connection, stop, allow_discrete, allow_scroll).await
+        drive(connection, stop, pins, allow_discrete, allow_scroll).await
     }
     .await;
     // A successful drive returns only after the local input worker has retired.
@@ -327,6 +331,7 @@ where
 async fn drive<F>(
     connection: &quinn::Connection,
     stop: F,
+    pins: &crate::reconnect::LinuxPins,
     allow_discrete: bool,
     allow_scroll: bool,
 ) -> Result<()>
@@ -374,6 +379,14 @@ where
                                 reply(&mut send, &Message::Denied { lease }).await?;
                                 continue;
                             }
+                            tokio::select! {
+                                biased;
+                                result = &mut stop => return result.map_err(Into::into),
+                                _ = connection.closed() => return Ok(()),
+                                result = tokio::time::timeout(ADMISSION, pins.check()) => result
+                                    .context("X11 identity check timed out")??,
+                            }
+                            ensure!(receiver.accepts(lease, now_ms()), "X11 lease expired during identity check");
                             let (x, y) = super::session::entry_position(edge.opposite(), along);
                             let (owner, admitted) = Worker::start(ReceivePoint { x, y }, now)?;
                             worker = Some(owner);
@@ -499,6 +512,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_listener_stops_when_the_enrolled_peer_changes() -> Result<()> {
+        let peer = transport::Identity::generate()?;
+        let (dir, local, _) = crate::reconnect::test_linux_pins(&peer.certificate)?;
+        let root = dir.0.as_path();
+        let pin = root.join("peer.der");
+        // No connection or X11 worker. Poll the real listener before changing the pin.
+        let listener = run(root, &pin, "127.0.0.1:0".parse()?, true, false, false);
+        tokio::pin!(listener);
+        tokio::select! {
+            biased;
+            result = &mut listener => anyhow::bail!("listener ended before revocation: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => (),
+        }
+        std::fs::write(&pin, &local.certificate)?;
+        let result = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .context("listener retained a revoked peer")?;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("identity files changed"));
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires the dedicated GitHub Actions Xvfb server"]
     async fn authenticated_release_confirms_x11_recovery_only_after_cleanup() -> Result<()> {
         ensure!(
@@ -507,7 +545,7 @@ mod tests {
             "this test requires the dedicated CI display"
         );
         let source = transport::Identity::generate()?;
-        let destination = transport::Identity::generate()?;
+        let (_dir, destination, pins) = crate::reconnect::test_linux_pins(&source.certificate)?;
         let address = "127.0.0.1:0".parse()?;
         let sender = transport::endpoint(address, &source, &destination.certificate)?;
         for fail in [false, true] {
@@ -519,6 +557,7 @@ mod tests {
                     &connection,
                     &source.certificate,
                     pending(),
+                    &pins,
                     true,
                     false,
                 )
