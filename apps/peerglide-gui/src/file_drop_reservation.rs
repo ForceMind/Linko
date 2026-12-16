@@ -1021,7 +1021,11 @@ mod native {
 
         #[test]
         fn changed_drop_context_cancels_before_the_native_release_receipt() -> Result<()> {
-            for fault in [DropFault::Scale, DropFault::Disconnect, DropFault::Unavailable] {
+            for fault in [
+                DropFault::Scale,
+                DropFault::Disconnect,
+                DropFault::Unavailable,
+            ] {
                 exercise_approval(Some(fault))?;
             }
             Ok(())
@@ -1159,7 +1163,10 @@ mod native {
                 let output = app.child.take().unwrap().wait_with_output()?;
                 assert!(output.status.success());
                 let commands = String::from_utf8(output.stdout)?;
-                assert_eq!(commands.matches("fixture fd target-started 3 5 9").count(), 1);
+                assert_eq!(
+                    commands.matches("fixture fd target-started 3 5 9").count(),
+                    1
+                );
                 assert!(!commands.contains("fixture fd target-drop-ready"));
                 assert_eq!(commands.matches("fixture fd cancel 3 5").count(), 1);
                 drop(app);
