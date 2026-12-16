@@ -63,12 +63,8 @@ pub(super) async fn run(
     );
     let identity = transport::Identity::load(identity_path)?;
     let peer = transport::read_certificate(peer_path)?;
-    let pins = crate::reconnect::LinuxPins::new(
-        identity_path,
-        peer_path,
-        &identity.certificate,
-        &peer,
-    );
+    let pins =
+        crate::reconnect::LinuxPins::new(identity_path, peer_path, &identity.certificate, &peer);
     ensure!(
         peer != identity.certificate,
         "the Wayland pointer source must be another computer"

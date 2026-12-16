@@ -266,12 +266,8 @@ pub(super) async fn run(
     ensure!(allow, "X11 pointer control requires explicit local consent");
     let identity = transport::Identity::load(identity_path)?;
     let peer = transport::read_certificate(peer_path)?;
-    let pins = crate::reconnect::LinuxPins::new(
-        identity_path,
-        peer_path,
-        &identity.certificate,
-        &peer,
-    );
+    let pins =
+        crate::reconnect::LinuxPins::new(identity_path, peer_path, &identity.certificate, &peer);
     ensure!(
         peer != identity.certificate,
         "X11 pointer source must be another computer"
