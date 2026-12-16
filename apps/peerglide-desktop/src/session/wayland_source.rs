@@ -160,7 +160,7 @@ struct Route {
 }
 
 struct Source {
-    pins: crate::reconnect::LinuxPins,
+    pins: crate::reconnect::SessionPins,
     identity: transport::Identity,
     peer: Peer,
     edge: Edge,
@@ -184,7 +184,7 @@ pub(crate) async fn run(
     );
     let identity = transport::Identity::load(identity_path)?;
     let certificate = transport::read_certificate(peer_path)?;
-    let pins = crate::reconnect::LinuxPins::new(
+    let pins = crate::reconnect::SessionPins::new(
         identity_path,
         peer_path,
         &identity.certificate,

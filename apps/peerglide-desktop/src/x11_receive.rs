@@ -267,7 +267,7 @@ pub(super) async fn run(
     let identity = transport::Identity::load(identity_path)?;
     let peer = transport::read_certificate(peer_path)?;
     let pins =
-        crate::reconnect::LinuxPins::new(identity_path, peer_path, &identity.certificate, &peer);
+        crate::reconnect::SessionPins::new(identity_path, peer_path, &identity.certificate, &peer);
     ensure!(
         peer != identity.certificate,
         "X11 pointer source must be another computer"
@@ -304,7 +304,7 @@ async fn serve<F>(
     connection: &quinn::Connection,
     peer: &[u8],
     stop: F,
-    pins: &crate::reconnect::LinuxPins,
+    pins: &crate::reconnect::SessionPins,
     allow_discrete: bool,
     allow_scroll: bool,
 ) -> Result<()>
@@ -331,7 +331,7 @@ where
 async fn drive<F>(
     connection: &quinn::Connection,
     stop: F,
-    pins: &crate::reconnect::LinuxPins,
+    pins: &crate::reconnect::SessionPins,
     allow_discrete: bool,
     allow_scroll: bool,
 ) -> Result<()>
@@ -514,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_listener_stops_when_the_enrolled_peer_changes() -> Result<()> {
         let peer = transport::Identity::generate()?;
-        let (dir, local, _) = crate::reconnect::test_linux_pins(&peer.certificate)?;
+        let (dir, local, _) = crate::reconnect::test_session_pins(&peer.certificate)?;
         let root = dir.0.as_path();
         let pin = root.join("peer.der");
         // No connection or X11 worker. Poll the real listener before changing the pin.
@@ -545,7 +545,7 @@ mod tests {
             "this test requires the dedicated CI display"
         );
         let source = transport::Identity::generate()?;
-        let (_dir, destination, pins) = crate::reconnect::test_linux_pins(&source.certificate)?;
+        let (_dir, destination, pins) = crate::reconnect::test_session_pins(&source.certificate)?;
         let address = "127.0.0.1:0".parse()?;
         let sender = transport::endpoint(address, &source, &destination.certificate)?;
         for fail in [false, true] {

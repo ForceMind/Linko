@@ -25,18 +25,26 @@ pub(super) async fn run(
         (1..=MAX_SOURCES).contains(&certificates.len()),
         "expected one to four audio sources"
     );
-    let identity = Identity::load(identity)?;
+    let identity_path = identity;
+    let identity = Identity::load(identity_path)?;
     let peers = certificates
         .iter()
         .map(|path| transport::read_certificate(path))
         .collect::<Result<Vec<_>>>()?;
+    let pins = crate::reconnect::SessionPins::mix(
+        identity_path,
+        &identity.certificate,
+        certificates,
+        &peers,
+    )?;
     let listener = PlaybackListener::bind(bind, &identity, peers)?;
     println!(
         "Waiting for authenticated audio sources on {}.",
         listener.local_addr()?
     );
     let mut player = None;
-    let result = drive(&listener, duration, tokio::signal::ctrl_c(), |samples| {
+    let stop = tokio::signal::ctrl_c();
+    let result = drive(&listener, &pins, duration, stop, |samples| {
         if let Some(samples) = samples {
             if player.is_none() {
                 player = Some(super::audio_playback::open_player(device)?);
@@ -73,8 +81,23 @@ impl BufferedSource {
     }
 }
 
+async fn checked_source(
+    listener: &PlaybackListener,
+    pins: &crate::reconnect::SessionPins,
+    remaining: Duration,
+) -> Result<Option<(usize, peerglide_transport::audio::Session)>> {
+    let Ok((slot, session)) = listener.accept(remaining).await else {
+        return Ok(None);
+    };
+    // Check inside the pending accept so existing sources can keep rendering.
+    // A closed connection only retires that peer. Revocation stops the mix.
+    pins.check().await?;
+    Ok(session.check_playback().is_ok().then_some((slot, session)))
+}
+
 async fn drive<F>(
     listener: &PlaybackListener,
+    pins: &crate::reconnect::SessionPins,
     duration: Duration,
     stop: F,
     mut submit: impl FnMut(Option<&[i16; SAMPLES]>) -> Result<()>,
@@ -88,9 +111,10 @@ where
     let mut tick = tokio::time::interval(PERIOD);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = Instant::now() + duration;
-    let incoming = listener.accept(duration);
+    let incoming = checked_source(listener, pins, duration);
     let mut output = [0; SAMPLES];
     let mut playing = false;
+    let stop = pins.stop_on(stop);
     tokio::pin!(incoming, stop);
     loop {
         tokio::select! {
@@ -116,7 +140,7 @@ where
                 }
             }
             accepted = &mut incoming => {
-                if let Ok((slot, session)) = accepted {
+                if let Some((slot, session)) = accepted? {
                     if let Some(source) = mix.start(slot) {
                         let (send, frames) = mpsc::channel(SOURCE_QUEUE);
                         sources[slot] = Some(BufferedSource { source, frames });
@@ -130,7 +154,8 @@ where
                         });
                     }
                 }
-                incoming.set(listener.accept(deadline.saturating_duration_since(Instant::now())));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                incoming.set(checked_source(listener, pins, remaining));
             }
         }
     }
@@ -185,9 +210,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mix_driver_delivers_authenticated_audio_and_retires_the_last_output() -> Result<()> {
-        let sink = Identity::generate()?;
+    async fn replacing_another_enrolled_source_stops_active_mix() -> Result<()> {
         let source = Identity::generate()?;
+        let other = Identity::generate()?;
+        let (dir, sink, _) = crate::reconnect::test_session_pins(&source.certificate)?;
+        let paths = [dir.0.join("peer.der"), dir.0.join("other.der")];
+        std::fs::write(&paths[1], &other.certificate)?;
+        let peers = vec![source.certificate.clone(), other.certificate];
+        let pins = crate::reconnect::SessionPins::mix(&dir.0, &sink.certificate, &paths, &peers)?;
+        let bind = "127.0.0.1:0".parse()?;
+        let listener = PlaybackListener::bind(bind, &sink, peers)?;
+        let duration = Duration::from_secs(10);
+        let (played, heard) = oneshot::channel();
+        let mut played = Some(played);
+        let receiver = drive(
+            &listener,
+            &pins,
+            duration,
+            std::future::pending(),
+            |samples| {
+                if samples == Some(&[33; SAMPLES]) {
+                    if let Some(played) = played.take() {
+                        let _ = played.send(());
+                    }
+                }
+                Ok(())
+            },
+        );
+        let sender = async {
+            let endpoint = audio::endpoint(bind, &source, &sink.certificate)?;
+            let connection = endpoint
+                .connect(listener.local_addr()?, "peerglide.local")?
+                .await?;
+            let mut session = audio::open(
+                &connection,
+                &sink.certificate,
+                audio::Direction::Send,
+                duration,
+            )
+            .await?;
+            assert!(session.send(&Frame {
+                sequence: 1,
+                samples: [33; SAMPLES]
+            })?);
+            heard.await?;
+            std::fs::write(&paths[1], &source.certificate)?;
+            connection.closed().await;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(receiver, sender)
+        })
+        .await?;
+        sent?;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("identity files changed"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mix_driver_delivers_authenticated_audio_and_retires_the_last_output() -> Result<()> {
+        let source = Identity::generate()?;
+        let (_dir, sink, pins) = crate::reconnect::test_session_pins(&source.certificate)?;
         let bind = "127.0.0.1:0".parse()?;
         let listener = PlaybackListener::bind(bind, &sink, vec![source.certificate.clone()])?;
         let address = listener.local_addr()?;
@@ -198,6 +284,7 @@ mod tests {
         let mut stopped = Some(stopped);
         let receiver = drive(
             &listener,
+            &pins,
             duration,
             async {
                 stop.await
