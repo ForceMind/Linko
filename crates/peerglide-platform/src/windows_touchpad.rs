@@ -69,7 +69,11 @@ mod tests {
             let mut calls = Vec::new();
             let result = registration(|on| {
                 calls.push(on);
-                if on { enabled } else { removed }
+                if on {
+                    enabled
+                } else {
+                    removed
+                }
             });
             if !enabled {
                 assert_eq!(calls, [true]);
