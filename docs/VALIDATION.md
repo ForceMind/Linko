@@ -1,5 +1,15 @@
 # Validation record
 
+### Windows source cursor baseline timing
+
+[Hosted first motion](https://github.com/ForceMind/Linko/actions/runs/49678806981/job/153022256158)
+reported a missing client cursor after Granted. The controlled child delays
+panel preparation by 55 ms before the existing deferred readback. The 50 ms
+baseline starts after the nonactivating window has passed hit and foreground
+checks and the client arrow is ready. The separate hidden confirmation, 250 ms
+overall acquisition budget and recovery checks remain in force. Failure reports
+the attempt count only. A slow panel is a possible cause of the original failure.
+
 ### macOS 接收超时定位
 
 Mac 和 Windows 沿用同一可选字段 `first_rx_to`。十位仍为命令类别，个位在 Mac

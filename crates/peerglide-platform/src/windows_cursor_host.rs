@@ -46,6 +46,7 @@ struct Panel {
     previous: HCURSOR,
     since: u64,
     waiting: bool,
+    baseline_attempts: u32,
 }
 
 impl Panel {
@@ -96,9 +97,17 @@ impl Panel {
             hwnd,
             front,
             previous: before.hCursor,
-            since: now_ms(),
+            // Each phase starts its own clock once the window is ready.
+            since: 0,
+            baseline_attempts: 0,
             waiting: before.flags != CURSOR_SHOWING || before.hCursor.is_null(),
         };
+        // On the disposable hosted desktop, delay panel preparation before
+        // the first baseline request, independent of the deferred readback.
+        #[cfg(test)]
+        if DEFER_BASELINE.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(55));
+        }
         // Zero alpha would also remove the window from hit testing.
         if SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) == 0 {
             return None;
@@ -121,6 +130,7 @@ impl Panel {
                 return None;
             }
             panel.previous = arrow;
+            panel.since = now_ms();
         } else if !panel.hide() {
             return None;
         }
@@ -147,7 +157,10 @@ impl Panel {
             return true;
         }
         if now_ms().saturating_sub(self.since) >= 50 {
-            eprintln!("Windows cursor admission: client cursor unavailable");
+            eprintln!(
+                "Windows cursor admission: client cursor unavailable after {} attempts",
+                self.baseline_attempts
+            );
             return false;
         }
         // SAFETY: the window and shared arrow belong to this message loop.
@@ -159,6 +172,7 @@ impl Panel {
         if !info().is_some_and(owns) {
             return false;
         }
+        self.baseline_attempts = self.baseline_attempts.saturating_add(1);
         unsafe { SetCursor(self.previous) };
         #[cfg(test)]
         if DEFER_BASELINE.swap(false, Ordering::AcqRel) {
