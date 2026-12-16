@@ -617,7 +617,8 @@ mod tests {
         for mode in [Mode::Text, Mode::Image] {
             for for_drop in [false, true] {
                 let sender = Identity::generate()?;
-                let root = std::env::temp_dir().join(format!("linko-copy-{}", sender.fingerprint()));
+                let root =
+                    std::env::temp_dir().join(format!("linko-copy-{}", sender.fingerprint()));
                 std::fs::create_dir(&root)?;
                 let dir = Directory(root);
                 let receiver = Identity::create(&dir.0)?;
@@ -636,7 +637,14 @@ mod tests {
                 let Event::Listening(target) = job.events.recv_timeout(wait)? else {
                     anyhow::bail!("clipboard listener unavailable");
                 };
-                let _source = send(target, sender, certificate, test_payload(mode), for_drop, wake)?;
+                let _source = send(
+                    target,
+                    sender,
+                    certificate,
+                    test_payload(mode),
+                    for_drop,
+                    wake,
+                )?;
                 let Event::Pending(pending) = job.events.recv_timeout(wait)? else {
                     anyhow::bail!("missing clipboard payload");
                 };
