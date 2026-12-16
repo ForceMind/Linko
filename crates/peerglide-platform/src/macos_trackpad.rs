@@ -30,10 +30,35 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swipe {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Swipe {
+    fn direction(dx: f64, dy: f64) -> Option<Self> {
+        match (dx, dy) {
+            (1., 0.) => Some(Self::Left),
+            (-1., 0.) => Some(Self::Right),
+            (0., 1.) => Some(Self::Up),
+            (0., -1.) => Some(Self::Down),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Raw {
+    Continuous(NSEventType, NSEventPhase),
+    Swipe(f64, f64),
+}
+
 #[derive(Clone, Copy)]
 struct Sample {
-    kind: NSEventType,
-    phase: NSEventPhase,
+    raw: Raw,
     x: f64,
     y: f64,
 }
@@ -44,6 +69,7 @@ struct Buffer {
     events: [Option<Sample>; 32],
     len: usize,
     phases: [Phase; 2],
+    swipe: Option<Swipe>,
 }
 
 impl Buffer {
@@ -59,6 +85,7 @@ impl Buffer {
         self.len = 0;
         self.events.fill(None);
         self.phases = [Phase::Waiting; 2];
+        self.swipe = None;
     }
 
     fn drain(&mut self, [left, bottom, right, top]: [f64; 4]) -> [Phase; 2] {
@@ -68,10 +95,16 @@ impl Buffer {
             };
             if !(left..right).contains(&event.x) || !(bottom..top).contains(&event.y) {
                 self.phases = [Phase::Waiting; 2];
+                self.swipe = None;
                 continue;
             }
-            let index = usize::from(event.kind == NSEventType::Rotate);
-            self.phases[index].advance(event.phase);
+            match event.raw {
+                Raw::Continuous(kind, phase) => {
+                    let index = usize::from(kind == NSEventType::Rotate);
+                    self.phases[index].advance(phase);
+                }
+                Raw::Swipe(dx, dy) => self.swipe = Swipe::direction(dx, dy),
+            }
         }
         self.len = 0;
         self.phases
@@ -95,9 +128,14 @@ impl WindowGestures {
             if let Ok(mut queue) = sink.try_borrow_mut() {
                 if queue.window == Some(event.windowNumber()) {
                     let point = event.locationInWindow();
+                    let kind = event.r#type();
+                    let raw = if kind == NSEventType::Swipe {
+                        Raw::Swipe(event.deltaX(), event.deltaY())
+                    } else {
+                        Raw::Continuous(kind, event.phase())
+                    };
                     queue.push(Sample {
-                        kind: event.r#type(),
-                        phase: event.phase(),
+                        raw,
                         x: point.x,
                         y: point.y,
                     });
@@ -106,10 +144,10 @@ impl WindowGestures {
             ptr.as_ptr()
         });
         // SAFETY: AppKit copies the block and dispatches it on the main thread.
-        // Only these two local event types are observed, never suppressed.
+        // Observe only local gesture events, never suppress them.
         let token = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                NSEventMask::Magnify | NSEventMask::Rotate,
+                NSEventMask::Magnify | NSEventMask::Rotate | NSEventMask::Swipe,
                 &handler,
             )
         }?;
@@ -139,6 +177,10 @@ impl WindowGestures {
         }
         queue.drain([left, height - bottom, right, height - top])
     }
+
+    pub fn last_swipe(&self) -> Option<Swipe> {
+        self.buffer.borrow().swipe
+    }
 }
 
 impl Drop for WindowGestures {
@@ -156,10 +198,39 @@ mod tests {
 
     fn sample(kind: NSEventType, phase: NSEventPhase) -> Sample {
         Sample {
-            kind,
-            phase,
+            raw: Raw::Continuous(kind, phase),
             x: 5.,
             y: 5.,
+        }
+    }
+
+    #[test]
+    fn window_gestures_swipe_requires_one_axis_and_stays_inside_canvas() {
+        let mut queue = Buffer::default();
+        for (dx, dy, expected) in [
+            (1., 0., Some(Swipe::Left)),
+            (-1., 0., Some(Swipe::Right)),
+            (0., 1., Some(Swipe::Up)),
+            (0., -1., Some(Swipe::Down)),
+            (0., 0., None),
+            (1., 1., None),
+            (f64::NAN, 0., None),
+        ] {
+            let event = Sample {
+                raw: Raw::Swipe(dx, dy),
+                x: 1.,
+                y: 1.,
+            };
+            queue.push(event);
+            assert_eq!(queue.drain(RECT), [Phase::Waiting; 2]);
+            assert_eq!(queue.swipe, expected);
+            queue.push(Sample { y: 10., ..event });
+            queue.drain(RECT);
+            assert_eq!(queue.swipe, None);
+            queue.push(event);
+            queue.drain(RECT);
+            queue.reset();
+            assert_eq!(queue.swipe, None);
         }
     }
 
