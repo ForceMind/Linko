@@ -122,6 +122,9 @@ enum Command {
         #[arg(long, required = true)]
         managed: bool,
     },
+    /// 在本进程临时隐藏窗口检查触摸板注册与撤销，不捕获或注入输入。
+    #[cfg(windows)]
+    DiagnoseTouchpad,
     /// 只读检查本进程的前台/焦点与系统权限，不创建身份或启用输入。
     DiagnoseContext {
         /// 明确输出应用标识（Windows 可能包含个人安装路径）；默认不输出。
@@ -488,6 +491,12 @@ fn main() -> Result<()> {
         } => run_cli_future(|| {
             pairing_worker::run(identity, pairing_worker::Mode::Connect(address), managed)
         }),
+        #[cfg(windows)]
+        Command::DiagnoseTouchpad => {
+            let status = peerglide_platform::windows_touchpad::probe_window()?;
+            println!("touchpad-window/1 {status}");
+            Ok(())
+        }
         Command::DiagnoseContext {
             include_application_id,
             observe_ms,
