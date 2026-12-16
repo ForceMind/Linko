@@ -138,6 +138,7 @@ mod native {
     use super::super::{data_access::Pin, App, SessionMode, WorkerSnapshot};
     use super::Reply;
     use anyhow::{ensure, Context, Result};
+    use peerglide_platform::display_layout::Layout;
     use peerglide_protocol::file_drop_ipc::{Command, EntryPoint, State};
     use std::{
         io::Write,
@@ -147,6 +148,33 @@ mod native {
     };
 
     const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+    const LAYOUT_POLL: Duration = Duration::from_millis(500);
+
+    pub(crate) struct LayoutPoll(Instant);
+
+    impl LayoutPoll {
+        pub(crate) fn new(now: Instant) -> Self {
+            Self(now + LAYOUT_POLL)
+        }
+
+        pub(crate) fn check(&mut self, layout: &Layout, now: Instant) -> Result<()> {
+            self.check_with(layout, now, peerglide_platform::read_display_layout)
+        }
+
+        fn check_with(
+            &mut self,
+            layout: &Layout,
+            now: Instant,
+            read: impl FnOnce() -> Result<Layout>,
+        ) -> Result<()> {
+            if now >= self.0 {
+                let current = read().context("无法重新读取本机显示器")?;
+                ensure!(layout.same_configuration(&current), "显示器布局已变化");
+                self.0 = now + LAYOUT_POLL;
+            }
+            Ok(())
+        }
+    }
 
     #[derive(Clone)]
     struct Link {
@@ -166,6 +194,18 @@ mod native {
 
         fn current(&self, app: &App) -> bool {
             self.current_pipe(app) && app.connected && app.stopping.is_none() && !app.input_terminal
+        }
+
+        fn drop_current(&self, session: u32, request: u32, fence: u64) -> bool {
+            self.worker.7.lock().is_ok_and(|inbox| {
+                inbox.lease_fence == fence
+                    && inbox.epoch == self.epoch
+                    && inbox.authenticated
+                    && !inbox.overflow
+                    && inbox.events.iter().all(|reply| {
+                        reply.event.session != session || reply.event.request != request
+                    })
+            })
         }
 
         fn send(&self, app: &mut App, command: Command) -> Result<()> {
@@ -490,6 +530,10 @@ mod native {
             let Phase::TargetDrop(link, session, lease, fence) = &self.phase else {
                 anyhow::bail!("没有当前文件接棒的正常释放");
             };
+            ensure!(
+                Instant::now() < self.expires && link.drop_current(*session, self.request, *fence),
+                "文件拖放已结束"
+            );
             link.send(
                 app,
                 Command::TargetDropReady {
@@ -730,12 +774,34 @@ mod native {
     }
 
     impl NativeDelivery {
-        pub(crate) fn open(reservation: &Reservation, app: &mut App) -> Result<Self> {
+        pub(crate) fn open(
+            reservation: &Reservation,
+            app: &mut App,
+            layout: &Layout,
+        ) -> Result<Self> {
+            Self::open_with_layout(
+                reservation,
+                app,
+                layout,
+                peerglide_platform::read_display_layout,
+            )
+        }
+
+        fn open_with_layout(
+            reservation: &Reservation,
+            app: &mut App,
+            layout: &Layout,
+            read: impl FnOnce() -> Result<Layout> + Send + 'static,
+        ) -> Result<Self> {
+            let primary = layout.primary();
+            let displays = layout.displays().to_vec();
+            let mut read = Some(read);
             let Phase::TargetDown(link, session, lease, fence) = &reservation.phase else {
                 anyhow::bail!("没有当前文件接棒的鼠标按下");
             };
             ensure!(link.current(app), "文件接棒会话已变化");
             let guard = reservation.delivery_guard()?;
+            let permit = guard.clone();
             let (link, session, lease, fence) = (link.clone(), *session, *lease, *fence);
             let mut reservation = Reservation {
                 proof: None,
@@ -763,7 +829,10 @@ mod native {
                     };
                     let result = (|| -> Result<()> {
                         start.recv_timeout(Duration::from_millis(600))?;
-                        ensure!(shared.load(Ordering::Acquire) == 0, "拖放已取消");
+                        ensure!(
+                            shared.load(Ordering::Acquire) == 0 && permit.valid(),
+                            "拖放已取消"
+                        );
                         send(Command::TargetStarted {
                             session,
                             request: reservation.request,
@@ -798,20 +867,38 @@ mod native {
                                 }
                             } else {
                                 ensure!(current == fence, "输入租约已结束");
-                                for reply in events {
-                                    if reply.event.session != session
-                                        || reply.event.request != reservation.request
-                                    {
-                                        continue;
-                                    }
+                                let request = reservation.request;
+                                let mut matching = events.iter().filter(|reply| {
+                                    reply.event.session == session && reply.event.request == request
+                                });
+                                if let Some(reply) = matching.next() {
                                     ensure!(
-                                        reply.event.state == State::TargetDrop
+                                        matching.next().is_none()
+                                            && reply.event.state == State::TargetDrop
                                             && reply.event.lease == Some(lease)
                                             && reply.lease_fence == fence,
                                         "文件拖放已结束"
                                     );
                                     reservation.phase =
                                         Phase::TargetDrop(link.clone(), session, lease, fence);
+                                    // Never enumerate displays in an OS drag callback. Bound
+                                    // the read so a stalled display server cannot hold stdin.
+                                    let read = read.take().context("重复的拖放请求")?;
+                                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                                    std::thread::Builder::new()
+                                        .name("linko-drop-layout".into())
+                                        .spawn(move || {
+                                            let _ = tx.send(read());
+                                        })?;
+                                    let actual = rx.recv_timeout(Duration::from_millis(250))??;
+                                    ensure!(
+                                        actual.primary() == primary
+                                            && actual.displays() == displays
+                                            && permit.valid()
+                                            && shared.load(Ordering::Acquire) == 0
+                                            && link.drop_current(session, request, fence),
+                                        "拖放布局或输入租约已变化"
+                                    );
                                     send(Command::TargetDropReady {
                                         session,
                                         request: reservation.request,
@@ -826,6 +913,7 @@ mod native {
                         anyhow::bail!("文件拖放已结束");
                     })();
                     if result.is_err() {
+                        permit.live.store(false, Ordering::Release);
                         shared.store(2, Ordering::Release);
                         if send(Command::Cancel {
                             session,
@@ -960,6 +1048,30 @@ mod native {
 
         #[test]
         fn approval_writes_one_current_arm_and_cancels_only_that_request() -> Result<()> {
+            exercise_approval(None)
+        }
+
+        enum DropFault {
+            Scale,
+            Disconnect,
+            Cancelled,
+            Unavailable,
+        }
+
+        #[test]
+        fn changed_drop_context_cancels_before_the_native_release_receipt() -> Result<()> {
+            for fault in [
+                DropFault::Scale,
+                DropFault::Disconnect,
+                DropFault::Cancelled,
+                DropFault::Unavailable,
+            ] {
+                exercise_approval(Some(fault))?;
+            }
+            Ok(())
+        }
+
+        fn exercise_approval(fault: Option<DropFault>) -> Result<()> {
             let fixture = crate::tests::Fixture::new()?;
             let mut app = App::load(fixture.path.clone());
             Identity::create(&app.identity_dir())?;
@@ -1041,6 +1153,74 @@ mod native {
             let delayed_read = reservation.delivery_guard()?;
             assert!(delayed_read.valid());
 
+            if let Some(fault) = fault {
+                use peerglide_platform::display_layout::{Bounds, Display, DisplayId, Rotation};
+                let screen = Display {
+                    id: DisplayId(1),
+                    bounds: Bounds {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 1920.0,
+                        bottom: 1080.0,
+                    },
+                    scale: 1.0,
+                    rotation: Rotation::Upright,
+                };
+                let layout = Layout::new(screen.id, vec![screen]).unwrap();
+                let observer = worker.clone();
+                let (queried, query) = std::sync::mpsc::channel();
+                let read = move || {
+                    queried.send(())?;
+                    let mut current = screen;
+                    match fault {
+                        DropFault::Scale => current.scale = 2.0,
+                        DropFault::Disconnect => {
+                            let mut inbox = observer.7.lock().unwrap();
+                            inbox.connection(WorkerState::Disconnected);
+                            inbox.connection(WorkerState::Authenticated);
+                        }
+                        DropFault::Cancelled => {
+                            observer.7.lock().unwrap().publish(Event::new(
+                                3,
+                                5,
+                                State::Cancelled,
+                                None,
+                            ));
+                        }
+                        DropFault::Unavailable => anyhow::bail!("no display"),
+                    }
+                    Ok(Layout::new(current.id, vec![current]).unwrap())
+                };
+                let delivery =
+                    NativeDelivery::open_with_layout(&reservation, &mut app, &layout, read)?;
+                assert!(delivery.native_check(0));
+                worker
+                    .7
+                    .lock()
+                    .unwrap()
+                    .publish(Event::new(3, 5, State::TargetDrop, Some(9)));
+                query.recv_timeout(Duration::from_secs(5))?;
+                let until = Instant::now() + Duration::from_secs(5);
+                while delivery.signal.load(Ordering::Acquire) == 0 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(delivery.signal.load(Ordering::Acquire), 2);
+                assert!(!delivery.native_check(2));
+                assert!(!delayed_read.valid());
+                delivery.finish(&mut app);
+                let output = app.child.take().unwrap().wait_with_output()?;
+                assert!(output.status.success());
+                let commands = String::from_utf8(output.stdout)?;
+                assert_eq!(
+                    commands.matches("fixture fd target-started 3 5 9").count(),
+                    1
+                );
+                assert!(!commands.contains("fixture fd target-drop-ready"));
+                assert_eq!(commands.matches("fixture fd cancel 3 5").count(), 1);
+                drop(app);
+                return fixture.close();
+            }
+
             #[cfg(target_os = "macos")]
             {
                 reservation.target_started(&mut app)?;
@@ -1067,7 +1247,8 @@ mod native {
             }
             #[cfg(all(windows, target_env = "msvc"))]
             let consumed = {
-                let delivery = NativeDelivery::open(&reservation, &mut app)?;
+                let layout = peerglide_platform::read_display_layout()?;
+                let delivery = NativeDelivery::open(&reservation, &mut app, &layout)?;
                 assert!(delivery.native_check(0));
                 worker
                     .7
@@ -1147,6 +1328,26 @@ mod native {
             assert_eq!(commands.matches("fixture fd cancel 3 5").count(), 0);
             drop(app);
             fixture.close()
+        }
+
+        #[test]
+        fn drag_layout_poll_rejects_stale_and_unavailable_screens() -> Result<()> {
+            let layout = peerglide_platform::read_display_layout()?;
+            let now = Instant::now();
+            let mut poll = LayoutPoll::new(now);
+            poll.check_with(&layout, now, || panic!("early enumeration"))?;
+            let due = now + LAYOUT_POLL;
+            poll.check(&layout, due)?;
+            poll.check_with(&layout, due, || panic!("repeated enumeration"))?;
+            let next = due + LAYOUT_POLL;
+            let mut displays = layout.displays().to_vec();
+            displays[0].scale += 0.25;
+            let changed = Layout::new(layout.primary(), displays).unwrap();
+            assert!(poll.check_with(&layout, next, || Ok(changed)).is_err());
+            assert!(poll
+                .check_with(&layout, next, || anyhow::bail!("unavailable"))
+                .is_err());
+            Ok(())
         }
 
         #[test]
@@ -1237,7 +1438,7 @@ mod native {
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 pub(super) use native::NativeDelivery;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-pub(super) use native::{next_request, Reservation, Status};
+pub(super) use native::{next_request, LayoutPoll, Reservation, Status};
 
 #[cfg(test)]
 mod tests {

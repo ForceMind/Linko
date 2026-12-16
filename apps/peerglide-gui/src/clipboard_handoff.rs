@@ -1,19 +1,15 @@
 //! Clipboard handoff on the existing managed input and drag owners.
 use super::{
     clipboard_drop, data_access, desktop_state, egui,
-    file_drop_reservation::{next_request, NativeDelivery, Reservation, Status},
+    file_drop_reservation::{next_request, LayoutPoll, NativeDelivery, Reservation, Status},
     native_drop_panel::HandoffRegion,
     App, Page, SessionMode,
 };
 use anyhow::{ensure, Context, Result};
 use peerglide_platform::{display_layout::Layout, read_display_layout};
 use peerglide_transport::{clipboard_worker::DragPayload, file_drop_link::ClipboardReceipt};
-use std::{
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, time::Instant};
 
-const LAYOUT_POLL: Duration = Duration::from_millis(500);
 const SOURCE_RELEASED: &str = "已将释放交给另一台电脑，请在目标应用确认复制。";
 const COPIED: &str = "系统报告跨机复制拖放已完成。";
 const CANCELLED: &str = "本次跨机复制拖放已取消。";
@@ -57,7 +53,7 @@ pub(super) struct Handoff {
     layout: Layout,
     edge: String,
     expires: Instant,
-    layout_check: Instant,
+    layout_check: LayoutPoll,
     receiving: bool,
 }
 
@@ -91,7 +87,7 @@ impl Handoff {
             layout,
             edge: app.displayed_edge().to_owned(),
             expires,
-            layout_check: Instant::now() + LAYOUT_POLL,
+            layout_check: LayoutPoll::new(Instant::now()),
             receiving,
         })
     }
@@ -129,10 +125,7 @@ impl Handoff {
                     && !input.viewport().minimized.unwrap_or(false)),
             "跨机拖放许可已失效"
         );
-        if now >= self.layout_check {
-            self.verify_layout()?;
-            self.layout_check = now + LAYOUT_POLL;
-        }
+        self.layout_check.check(&self.layout, now)?;
         #[cfg(target_os = "macos")]
         if let Stage::Dragging {
             drag,
@@ -234,7 +227,7 @@ impl Handoff {
                 drag_handoff_png, drag_handoff_text, Outcome,
             };
             let _ = region;
-            let delivery = NativeDelivery::open(&self.reservation, app)?;
+            let delivery = NativeDelivery::open(&self.reservation, app, &self.layout)?;
             let check = |phase| delivery.native_check(phase);
             let outcome = match payload {
                 DragPayload::Text(text) => drag_handoff_text(&text, remaining, &check),
@@ -251,7 +244,7 @@ impl Handoff {
         {
             use peerglide_platform::macos_native_drop::Drag;
             let press = region.press.context("接收窗口未收到对应的鼠标按下")?;
-            let delivery = NativeDelivery::open(&self.reservation, app)?;
+            let delivery = NativeDelivery::open(&self.reservation, app, &self.layout)?;
             let check = delivery.content_gate();
             let drag = match payload {
                 DragPayload::Text(text) => Drag::start_handoff_text(&text, remaining, press, check),

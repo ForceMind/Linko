@@ -1,5 +1,18 @@
 # Validation record
 
+### 拖动期间复核屏幕
+
+文件发送端和剪贴板沿用按下时的即时检查，拖动期间在界面轮询时每隔
+500 毫秒复核布局。变更或读取失败则取消预约，保留已接收文件。
+
+Windows 文件和两端剪贴板的原生拖放控制线程在收到 TargetDrop 后，重新读取
+主屏和显示配置。核对布局、连接、租约及取消状态后才发送 TargetDropReady。
+读取超过 250 毫秒、失败或状态变化时撤销延迟读取许可并取消本次接棒。
+Mac 文件承诺继续使用原有 AppKit 路径的布局校验。
+
+私有管道回归覆盖缩放改变、读取失败和读取期间取消或断线重连。检查一次取消、
+没有放置确认、旧内容读取许可失效。真实目标应用的交付仍归 C06。
+
 ### Windows source cursor baseline timing
 
 [Hosted first motion](https://github.com/ForceMind/Linko/actions/runs/49678806981/job/153022256158)
