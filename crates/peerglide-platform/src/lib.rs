@@ -28,6 +28,8 @@ mod inject_thread;
 pub mod input_diagnostics;
 #[cfg(target_os = "macos")]
 mod macos_pointer_receipt;
+#[cfg(target_os = "macos")]
+pub mod macos_trackpad;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod mouse_handoff_probe;
 #[cfg(any(windows, target_os = "macos"))]

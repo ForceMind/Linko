@@ -47,6 +47,8 @@ struct Active {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 struct TrackpadEvents {
+    #[cfg(target_os = "macos")]
+    monitor: Option<peerglide_platform::macos_trackpad::WindowGestures>,
     pinch: bool,
     rotation: bool,
     horizontal: bool,
@@ -250,7 +252,10 @@ impl GestureLab {
                 let start = self.trackpad.is_none();
                 self.cancel();
                 if start {
-                    self.trackpad = Some(TrackpadEvents::default());
+                    self.trackpad = Some(TrackpadEvents {
+                        monitor: peerglide_platform::macos_trackpad::WindowGestures::start(),
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -458,6 +463,8 @@ impl GestureLab {
 
     #[cfg(target_os = "macos")]
     fn probe_trackpad(&mut self, ui: &mut egui::Ui, canvas: &egui::Response) -> bool {
+        use peerglide_platform::macos_trackpad::Phase;
+
         let Some(observed) = self.trackpad.as_mut() else {
             return false;
         };
@@ -466,15 +473,33 @@ impl GestureLab {
                 input.smooth_scroll_delta = egui::Vec2::ZERO;
             }
         });
+        let phases = observed.monitor.as_mut().map(|monitor| {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+            let bounds = canvas.hovered().then(|| {
+                let rect = canvas.rect.intersect(ui.clip_rect());
+                let zoom = f64::from(ui.ctx().zoom_factor());
+                [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|v| f64::from(v) * zoom)
+            });
+            monitor.poll(bounds)
+        });
+        let status = |seen| if seen { "已收到" } else { "等待输入" };
+        let stage = |index: usize, seen| match phases.map(|pair| pair[index]) {
+            Some(Phase::Began) => "开始",
+            Some(Phase::Changed) => "进行中",
+            Some(Phase::Ended) => "已结束",
+            Some(Phase::Cancelled) => "已取消",
+            Some(Phase::Waiting) => "等待输入",
+            None => status(seen),
+        };
         ui.label("将指针留在画布内，试做缩放、旋转和双轴滚动。");
         ui.horizontal_wrapped(|ui| {
-            for (label, seen) in [
-                ("缩放", observed.pinch),
-                ("旋转", observed.rotation),
-                ("横向滚动", observed.horizontal),
-                ("纵向滚动", observed.vertical),
+            for (label, status) in [
+                ("缩放", stage(0, observed.pinch)),
+                ("旋转", stage(1, observed.rotation)),
+                ("横向滚动", status(observed.horizontal)),
+                ("纵向滚动", status(observed.vertical)),
             ] {
-                let status = if seen { "已收到" } else { "等待输入" };
                 ui.label(format!("{label} {status}"));
             }
         });
