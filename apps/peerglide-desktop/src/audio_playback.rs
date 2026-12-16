@@ -216,6 +216,43 @@ mod tests {
     use peerglide_protocol::audio::Frame;
     use tokio::sync::oneshot;
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn waiting_microphone_listener_retires_on_unpair() -> Result<()> {
+        let peer = transport::Identity::generate()?;
+        let path = std::env::temp_dir().join(format!("linko-audio-{}", peer.fingerprint()));
+        std::fs::create_dir(&path)?;
+        let dir = crate::reconnect::PinDir(path);
+        let _local = transport::Identity::create(&dir.0)?;
+        let pin = dir.0.join("peer.der");
+        std::fs::write(&pin, &peer.certificate)?;
+        // No sender connects. The production listener must never open a device.
+        let waiting = play(
+            Source::Microphone,
+            &dir.0,
+            &pin,
+            "127.0.0.1:0".parse()?,
+            (None, 50),
+            Duration::from_secs(30),
+            None,
+        );
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            result = &mut waiting => anyhow::bail!("listener ended before unpair: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => (),
+        }
+        std::fs::remove_file(&pin)?;
+        let stopped = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .context("microphone listener retained a revoked peer")?;
+        assert!(stopped
+            .unwrap_err()
+            .to_string()
+            .contains("identity files changed"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn authenticated_audio_reaches_local_sink_and_stop_ends_playout() -> Result<()> {
         let source = transport::Identity::generate()?;

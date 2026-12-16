@@ -182,10 +182,10 @@ impl LinuxPins {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) struct PinDir(pub(crate) std::path::PathBuf);
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 impl Drop for PinDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
