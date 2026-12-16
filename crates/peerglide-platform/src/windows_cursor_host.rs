@@ -99,6 +99,12 @@ impl Panel {
             since: now_ms(),
             waiting: before.flags != CURSOR_SHOWING || before.hCursor.is_null(),
         };
+        // On the disposable hosted desktop, delay panel preparation before
+        // the first baseline request, independent of the deferred readback.
+        #[cfg(test)]
+        if DEFER_BASELINE.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(55));
+        }
         // Zero alpha would also remove the window from hit testing.
         if SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) == 0 {
             return None;
