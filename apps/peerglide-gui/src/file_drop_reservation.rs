@@ -1180,11 +1180,12 @@ mod native {
                             inbox.connection(WorkerState::Authenticated);
                         }
                         DropFault::Cancelled => {
-                            observer
-                                .7
-                                .lock()
-                                .unwrap()
-                                .publish(Event::new(3, 5, State::Cancelled, None));
+                            observer.7.lock().unwrap().publish(Event::new(
+                                3,
+                                5,
+                                State::Cancelled,
+                                None,
+                            ));
                         }
                         DropFault::Unavailable => anyhow::bail!("no display"),
                     }
