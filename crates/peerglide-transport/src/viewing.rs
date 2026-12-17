@@ -85,6 +85,7 @@ impl Listener {
             view.send(&mut tx, window, OFFER, sdp).await?;
             let (echo, answer) = view.receive(&mut rx, ANSWER).await?;
             ensure!(window == echo, "viewing generation changed");
+            view.monitor();
             Ok((view, answer))
         };
         tokio::select! {
@@ -112,6 +113,7 @@ impl Listener {
                 response = answer(offer) => response?,
             };
             view.send(&mut tx, window, ANSWER, &sdp).await?;
+            view.monitor();
             Ok((view, window))
         };
         tokio::select! {
@@ -155,13 +157,24 @@ impl Drop for View {
 }
 
 impl View {
+    // A media adapter may be busy starting its decoder. Keep the consent
+    // deadline independent of when that adapter first polls ended().
+    fn monitor(&self) {
+        let enrollment = self.enrollment.clone();
+        let connection = self.connection.clone();
+        let deadline = self.deadline;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = connection.closed() => return,
+                _ = enrollment.invalidated() => (),
+                _ = tokio::time::sleep_until(deadline) => (),
+            }
+            connection.close(0u8.into(), b"view ended");
+        });
+    }
+
     pub async fn ended(&self) {
-        tokio::select! {
-            _ = self.connection.closed() => (),
-            _ = self.enrollment.invalidated() => (),
-            _ = tokio::time::sleep_until(self.deadline) => (),
-        }
-        self.connection.close(0u8.into(), b"view ended");
+        self.connection.closed().await;
     }
 
     async fn check(&self) -> Result<()> {
@@ -328,6 +341,50 @@ mod tests {
             sent?;
             ensure!(result.is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_adapter_cannot_extend_or_resurrect_viewing_consent() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("linko-view-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path)?;
+        let local = path.join("viewer");
+        let pin = path.join("peer.der");
+        let source = Identity::generate()?;
+        let viewer = Identity::create(&local)?;
+        for replace in [true, false] {
+            std::fs::write(&pin, &source.certificate)?;
+            let left = listener(&source, &viewer).await?;
+            let right = Listener::bind(
+                "127.0.0.1:0".parse()?,
+                &viewer,
+                PeerPin::enrolled(source.certificate.clone(), local.clone(), pin.clone()),
+                if replace {
+                    WAIT
+                } else {
+                    Duration::from_secs(3)
+                },
+            )
+            .await?;
+            let addr = left.local_addr()?;
+            let offer = fixture(OFFER);
+            let ((sender, _), (receiver, _)) = tokio::try_join!(
+                left.offer(WINDOW, &offer),
+                right.watch(addr, |_| async { Ok(Zeroizing::new(fixture(ANSWER))) })
+            )?;
+            if replace {
+                std::fs::write(&pin, Identity::generate()?.certificate)?;
+            }
+            // Observe the raw transport only. Neither owner polls ended().
+            tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(sender.connection.closed(), receiver.connection.closed())
+            })
+            .await?;
+            std::fs::write(&pin, &source.certificate)?;
+            ensure!(sender.check().await.is_err() && receiver.check().await.is_err());
+            ensure!(receiver.enrollment.revoked() == replace);
+        }
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 
