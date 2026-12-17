@@ -806,7 +806,7 @@ int SinglePeer(bool sending) {
     return runtime.Start() && Exercise(runtime, 55, offer, true) ? 0 : 13;
 }
 
-int Run() {
+[[maybe_unused]] int Run() {
     if (!KeepsReceiptTime()) {
         std::fputs("loopback: dequeue replaced the decoded frame timestamp\n", stderr);
         return 7;
