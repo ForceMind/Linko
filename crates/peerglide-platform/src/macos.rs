@@ -858,11 +858,17 @@ pub(super) fn receive_pointer(
     if !(ReceivePoint { x, y }).valid() {
         return Err(NativeFailure::BeforeSubmission);
     }
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-    receive_global_pointer(Point {
-        x: b.origin.x + x * (b.size.width - 1.0),
-        y: b.origin.y + y * (b.size.height - 1.0),
-    })
+    receive_global_pointer(
+        Point {
+            x: b.origin.x + x * (b.size.width - 1.0),
+            y: b.origin.y + y * (b.size.height - 1.0),
+        },
+        #[cfg(test)]
+        started,
+    )
 }
 
 pub(super) fn receive_on_display(
@@ -872,6 +878,8 @@ pub(super) fn receive_on_display(
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
     let id = u32::try_from(expected.id.0).map_err(|_| NativeFailure::TargetLost)?;
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     // SAFETY: CoreGraphics checks the scalar ID, and the pointer coordinates
     // are only sent if the selected monitor still occupies that region.
     let (rect, rotation) = unsafe {
@@ -895,16 +903,23 @@ pub(super) fn receive_on_display(
     if actual != expected.bounds || rotation.rem_euclid(360.0) != angle {
         return Err(NativeFailure::TargetLost);
     }
-    receive_global_pointer(Point {
-        x: placement.desktop_x,
-        y: placement.desktop_y,
-    })
+    receive_global_pointer(
+        Point {
+            x: placement.desktop_x,
+            y: placement.desktop_y,
+        },
+        #[cfg(test)]
+        started,
+    )
 }
 
 fn receive_global_pointer(
     point: Point,
+    #[cfg(test)] started: std::time::Instant,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
+    #[cfg(test)]
+    let located = std::time::Instant::now();
     unsafe {
         let buttons = BUTTONS.load(Ordering::Acquire);
         let (kind, button) = if buttons & 1 != 0 {
@@ -917,6 +932,8 @@ fn receive_global_pointer(
             (5, 0)
         };
         let event = OwnedEvent::created(CGEventCreateMouseEvent(null_mut(), kind, point, button))?;
+        #[cfg(test)]
+        let created = std::time::Instant::now();
         let modifiers = MODIFIERS
             .lock()
             .map_err(|_| NativeFailure::BeforeSubmission)?;
@@ -932,7 +949,27 @@ fn receive_global_pointer(
                 _ => Ok(TAG),
             }
         })?;
+        #[cfg(test)]
+        let prepared = std::time::Instant::now();
         event.submit_tagged(modifier_flags(*modifiers), tag);
+        #[cfg(test)]
+        {
+            let posted = std::time::Instant::now();
+            drop(modifiers);
+            drop(event);
+            let released = std::time::Instant::now();
+            let times = [started, located, created, prepared, posted, released];
+            STATE.with_borrow(|state| {
+                let gate = state.as_ref().map(|s| &s.gate);
+                let Some(probe) = gate.and_then(|g| g.0.mouse_handoff_probe.get()) else {
+                    return;
+                };
+                for (max, pair) in probe.pointer_max_us.iter().zip(times.windows(2)) {
+                    let elapsed = pair[1].duration_since(pair[0]).as_micros() as u64;
+                    max.fetch_max(elapsed, Ordering::Relaxed);
+                }
+            });
+        }
         Ok(())
     }
 }
@@ -1474,6 +1511,12 @@ mod tests {
         }
         .await;
         let shutdown = session.shutdown();
+        let peaks = probe.pointer_max_us.each_ref();
+        let [display, create, prepare, post, release] = peaks.map(|v| v.load(Ordering::Relaxed));
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            format!("macOS pointer max_us: mapped={mapped} display={display} create={create} prepare={prepare} tag_post={post} release={release}\n").as_bytes(),
+        )?;
         let summary = diagnostics
             .snapshot(input_diagnostics::Phase::End)
             .to_string();
