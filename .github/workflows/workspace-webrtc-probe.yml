@@ -77,6 +77,8 @@ jobs:
       - name: Build and run a pinned WebRTC VideoFrame probe
         shell: pwsh
         run: ./labs/remote-workspace/webrtc-probe/build.ps1
+      - name: Check continuous window workers and stop on source loss
+        run: python labs/remote-workspace/webrtc-probe/live_check.py
       - name: Install or mount the isolated media candidate and verify its own workers
         run: python labs/remote-workspace/webrtc-probe/candidate.py
       - uses: actions/upload-artifact@v4

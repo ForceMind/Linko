@@ -119,6 +119,9 @@ extern "C" CVPixelBufferRef linko_rw04_loopback_take(LinkoLoopbackPreview* previ
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc == 2 && std::string_view(argv[1]) == "--paired") return RunPaired();
+#ifdef LINKO_LIVE_VIEW
+        return 11;
+#endif
         return Run();
     }
 }

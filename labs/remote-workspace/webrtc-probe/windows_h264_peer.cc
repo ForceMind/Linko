@@ -94,6 +94,9 @@ int main(int argc, char** argv) {
     webrtc::WinsockInitializer winsock;
     if (FAILED(MFStartup(MF_VERSION))) return 8;
     const bool paired = argc == 2 && std::string_view(argv[1]) == "--paired";
+#ifdef LINKO_LIVE_VIEW
+    if (!paired) return 11;
+#endif
     const int result = paired ? RunPaired() : Run();
     const bool passed = result == 0 && (paired || (MfCodecCallbacksPassed() && WindowLoopback()));
     const HRESULT stopped = MFShutdown();
