@@ -775,6 +775,10 @@ impl CaptureGate {
     #[cfg(any(windows, target_os = "macos"))]
     fn leave_receiving(&self, epoch: CaptureEpoch, force: bool) -> bool {
         let old = self.0.control.load(Ordering::Acquire);
+        self.leave_receiving_from(epoch, force, old)
+    }
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn leave_receiving_from(&self, epoch: CaptureEpoch, force: bool, old: u64) -> bool {
         if old & (RECEIVING | STOPPED | IN_CALLBACK) != RECEIVING || self.epoch_from(old) != epoch {
             return false;
         }
@@ -786,10 +790,22 @@ impl CaptureGate {
         let new = (old & !(RECEIVING | GENERATION | COMMIT_ARMED))
             | ((generation + 1) << COUNT_BITS)
             | if force { ADMISSIONS_CLOSED } else { 0 };
-        self.0
-            .control
-            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        let control = &self.0.control;
+        match control.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            // Managed stop can fence new admissions from another thread
+            // while the native owner is returning this exact receive epoch.
+            // Preserve the fence. Any other change still invalidates cleanup.
+            Err(actual) if actual == (old | ADMISSIONS_CLOSED) => control
+                .compare_exchange(
+                    actual,
+                    new | ADMISSIONS_CLOSED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            Err(_) => false,
+        }
     }
     pub fn active(&self) -> bool {
         let word = self.0.control.load(Ordering::Acquire);
@@ -2301,6 +2317,40 @@ mod tests {
             "checking a completed SDK call never advances the original observation"
         );
     }
+    #[test]
+    fn stopping_between_retirement_read_and_publish_preserves_local_recovery() {
+        for force in [false, true] {
+            let gate = CaptureGate::default();
+            let pair = receive_driver::channel(1, Arc::new(|| {}), Some(&gate));
+            let (driver, _engine) = pair.unwrap();
+            let epoch = gate.publish_mode(RECEIVING).unwrap();
+            let word = gate.0.control.load(Ordering::Acquire);
+            driver.control().request_stop();
+            assert!(gate.leave_receiving_from(epoch, force, word));
+            assert!(matches!(gate.route(), Some(CaptureRoute::Local(_))));
+            let current = gate.0.control.load(Ordering::Acquire);
+            assert_ne!(current & ADMISSIONS_CLOSED, 0);
+            assert!(gate.publish_mode(RECEIVING).is_none());
+            assert!(!gate.try_activate());
+            assert!(!gate.leave_receiving_from(epoch, force, word));
+        }
+    }
+
+    #[test]
+    fn stop_race_does_not_override_other_retirement_conflicts() {
+        for conflict in [STOPPED, IN_CALLBACK, 1, 1 << (COUNT_BITS + 1)] {
+            let gate = CaptureGate::default();
+            let epoch = gate.publish_mode(RECEIVING).unwrap();
+            let word = gate.0.control.load(Ordering::Acquire);
+            let actual = (word ^ conflict) | ADMISSIONS_CLOSED;
+            gate.0.control.store(actual, Ordering::Release);
+            for force in [false, true] {
+                assert!(!gate.leave_receiving_from(epoch, force, word));
+                assert_eq!(gate.0.control.load(Ordering::Acquire), actual);
+            }
+        }
+    }
+
     #[test]
     fn receiving_is_a_distinct_atomic_mode_and_disable_cannot_remove_protection() {
         let gate = CaptureGate::default();
