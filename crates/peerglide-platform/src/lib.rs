@@ -40,6 +40,7 @@ mod shared_keyboard;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 pub mod system_audio_capture;
 pub mod tray;
+pub mod virtual_microphone;
 #[cfg(target_os = "linux")]
 pub mod wayland_input;
 #[cfg(target_os = "linux")]
