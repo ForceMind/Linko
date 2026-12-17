@@ -9,14 +9,18 @@
 #include "pcm.h"
 
 DRIVER_INITIALIZE DriverEntry;
+static const GUID Microphone = { STATIC_KSNODETYPE_MICROPHONE };
+static const GUID AudioType = { STATIC_KSDATAFORMAT_TYPE_AUDIO };
+static const GUID PcmType = { STATIC_KSDATAFORMAT_SUBTYPE_PCM };
+static const GUID WaveFormat = { STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX };
 
 static NTSTATUS CreatePin(PKSPIN pin, PIRP irp) {
     UNREFERENCED_PARAMETER(irp);
     const KSDATAFORMAT *format = pin->ConnectionFormat;
     if (!format || format->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX) ||
-        !IsEqualGUID(&format->MajorFormat, &KSDATAFORMAT_TYPE_AUDIO) ||
-        !IsEqualGUID(&format->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM) ||
-        !IsEqualGUID(&format->Specifier, &KSDATAFORMAT_SPECIFIER_WAVEFORMATEX))
+        !IsEqualGUID(&format->MajorFormat, &AudioType) ||
+        !IsEqualGUID(&format->SubFormat, &PcmType) ||
+        !IsEqualGUID(&format->Specifier, &WaveFormat))
         return STATUS_NO_MATCH;
     const WAVEFORMATEX *wave = &((const KSDATAFORMAT_WAVEFORMATEX *)format)->WaveFormatEx;
     if (wave->wFormatTag != WAVE_FORMAT_PCM || wave->nChannels != LinkoChannels ||
@@ -54,7 +58,7 @@ static PKSDATARANGE Ranges[] = { &Audio.DataRange };
 static const KSPIN_DESCRIPTOR_EX Capture = {
     &Dispatch, NULL,
     { 0, NULL, 0, NULL, 1, Ranges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_BOTH,
-      &KSNODETYPE_MICROPHONE, NULL, 0 },
+      &Microphone, NULL, 0 },
     KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY, 1, 0, NULL, NULL
 };
 static const GUID Categories[] = {
