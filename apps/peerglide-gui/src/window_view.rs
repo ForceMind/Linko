@@ -292,7 +292,10 @@ mod tests {
             app.poll_window_view(&ctx);
             assert!(app.window_view.image.is_none() && !app.window_view.active());
             assert!(pixels.is_closed());
-            assert_eq!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+            assert_eq!(
+                cancelled.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
         }
         drop(app);
         fixture.close()
