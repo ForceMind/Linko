@@ -51,21 +51,34 @@
 #include "rtc_base/socket_server.h"
 #include "rtc_base/ssl_adapter.h"
 #include "rtc_base/thread.h"
+#ifdef LINKO_LIVE_VIEW
+#include "third_party/libyuv/include/libyuv/convert.h"
+#include "third_party/libyuv/include/libyuv/convert_argb.h"
+#endif
 
 namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Peer = webrtc::PeerConnectionInterface;
 
+#ifdef LINKO_LIVE_VIEW
+constexpr int kWidth = 640;
+constexpr int kHeight = 480;
+// Set once via the inherited pipe before starting WebRTC threads.
+uint32_t local_address = 0x7f000001u;
+#else
 constexpr int kWidth = 128;
 constexpr int kHeight = 96;
+constexpr uint32_t local_address = 0x7f000001u;
+#endif
 
 class LoopbackNetwork final : public webrtc::NetworkManagerBase {
  public:
     LoopbackNetwork()
-        : network_("lo0", "Linko loopback fixture", webrtc::IPAddress(0x7f000000u), 8,
-                   webrtc::ADAPTER_TYPE_LOOPBACK) {
-        const webrtc::IPAddress local(0x7f000001u);
+        : network_("linko", "Linko video", webrtc::IPAddress(local_address), 32,
+                   local_address == 0x7f000001u ? webrtc::ADAPTER_TYPE_LOOPBACK
+                                               : webrtc::ADAPTER_TYPE_ETHERNET) {
+        const webrtc::IPAddress local(local_address);
         network_.AddIP(local);
         network_.set_default_local_address_provider(this);
         set_default_local_addresses(local, webrtc::IPAddress());
@@ -189,7 +202,8 @@ class Observer final : public webrtc::PeerConnectionObserver {
     }
     void OnIceCandidate(const webrtc::IceCandidate* candidate) override {
         const auto& details = candidate->candidate();
-        if (!details.address().IsLoopbackIP() || !details.is_local() || details.protocol() != "udp") {
+        if (details.address().ipaddr() != webrtc::IPAddress(local_address) ||
+            !details.is_local() || details.protocol() != "udp") {
             invalid_.store(true);
         }
         candidates.fetch_add(1);
@@ -326,7 +340,16 @@ std::optional<ViewingDescription> ReadViewingDescription(
                      })) {
         return std::nullopt;
     }
-#ifdef LINKO_RW04_MF_H264
+#if defined(LINKO_RW04_MF_H264) && defined(LINKO_LIVE_VIEW)
+    if (!std::any_of(video->codecs().begin(), video->codecs().end(), [](const auto& codec) {
+            if (codec.name != "H264") return false;
+            const auto profile = webrtc::ParseSdpForH264ProfileLevelId(codec.params);
+            const auto mode = codec.params.find("packetization-mode");
+            return profile && profile->profile == webrtc::H264Profile::kProfileConstrainedBaseline &&
+                   static_cast<int>(profile->level) == 31 &&
+                   mode != codec.params.end() && mode->second == "1";
+        })) return std::nullopt;
+#elif defined(LINKO_RW04_MF_H264)
     for (const auto& codec : video->codecs()) {
         if (codec.name != "H264") continue;
         const auto profile = webrtc::ParseSdpForH264ProfileLevelId(codec.params);
@@ -667,6 +690,41 @@ std::string IceUser(const std::string& sdp) {
     return sdp.substr(start, sdp.find_first_of("\r\n", start) - start);
 }
 
+#ifdef LINKO_LIVE_VIEW
+int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
+    std::vector<uint8_t> frame(kWidth * kHeight * 4);
+    auto deadline = Clock::now() + 8s;
+    while (!endpoint.observer.invalid() && Clock::now() < deadline) {
+        if (source) {
+            if (std::fread(frame.data(), 1, frame.size(), stdin) != frame.size()) break;
+            auto pixels = webrtc::I420Buffer::Create(kWidth, kHeight);
+            if (libyuv::ARGBToI420(frame.data(), kWidth * 4,
+                    pixels->MutableDataY(), pixels->StrideY(), pixels->MutableDataU(),
+                    pixels->StrideU(), pixels->MutableDataV(), pixels->StrideV(),
+                    kWidth, kHeight)) return 41;
+            source->SendBuffer(pixels);
+        } else {
+            Clock::time_point receipt;
+            auto decoded = endpoint.observer.sink.Take(receipt);
+            if (!decoded) {
+                std::this_thread::sleep_for(5ms);
+                continue;
+            }
+            if (decoded->width() != kWidth || decoded->height() != kHeight ||
+                Clock::now() >= receipt + 2s) return 42;
+            auto pixels = decoded->ToI420ForInspection();
+            if (!pixels || libyuv::I420ToARGB(pixels->DataY(), pixels->StrideY(),
+                    pixels->DataU(), pixels->StrideU(), pixels->DataV(), pixels->StrideV(),
+                    frame.data(), kWidth * 4, kWidth, kHeight)) return 43;
+            if (std::fwrite(frame.data(), 1, frame.size(), stdout) != frame.size() ||
+                std::fflush(stdout)) break;
+        }
+        deadline = Clock::now() + 2s;
+    }
+    return endpoint.Close() ? 0 : 44;
+}
+#endif
+
 // Each child owns one ICE agent. The descriptor comes exclusively from the
 // supervisor's authenticated, size-limited stream. Never exchange pixels here.
 int SinglePeer(bool sending) {
@@ -695,6 +753,9 @@ int SinglePeer(bool sending) {
                               webrtc::SdpType::kAnswer, local, true)) return 26;
     if (!Until([&] { return endpoint.peer->peer_connection_state() ==
                             Peer::PeerConnectionState::kConnected; }, 8s)) return 27;
+#ifdef LINKO_LIVE_VIEW
+    return StreamWindow(endpoint, track.get());
+#else
     auto& sink = endpoint.observer.sink;
     if (sending) {
         for (int i = 0; i < 60; ++i) {
@@ -718,6 +779,7 @@ int SinglePeer(bool sending) {
     if (endpoint.observer.invalid() || std::putchar('D') == EOF ||
         std::fflush(stdout) || std::getchar() != 'Q') return 30;
     return endpoint.Close() && !sink.HasPendingFrame() ? 0 : 31;
+#endif
 }
 
 [[maybe_unused]] int RunPaired() {
@@ -729,6 +791,13 @@ int SinglePeer(bool sending) {
 #endif
     uint32_t magic = 0;
     if (std::fread(&magic, sizeof(magic), 1, stdin) != 1) return 12;
+#ifdef LINKO_LIVE_VIEW
+    if (magic != 0x51575053 && magic != 0x51575056) return 12;
+    if (std::fread(&local_address, sizeof(local_address), 1, stdin) != 1) return 12;
+    if (local_address != 0x7f000001u && (local_address >> 24) != 10 &&
+        (local_address >> 20) != 0xac1 && (local_address >> 16) != 0xc0a8 &&
+        (local_address >> 16) != 0xa9fe) return 12;
+#endif
     if (magic == 0x51575053 || magic == 0x51575056) return SinglePeer(magic == 0x51575053);
     if (magic != 0x5157504c) return 12;
     paired_fixture = true;
@@ -737,7 +806,7 @@ int SinglePeer(bool sending) {
     return runtime.Start() && Exercise(runtime, 55, offer, true) ? 0 : 13;
 }
 
-int Run() {
+[[maybe_unused]] int Run() {
     if (!KeepsReceiptTime()) {
         std::fputs("loopback: dequeue replaced the decoded frame timestamp\n", stderr);
         return 7;

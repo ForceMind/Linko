@@ -32,8 +32,17 @@
 
 using Microsoft::WRL::ComPtr;
 namespace {
+#ifdef LINKO_LIVE_VIEW
+constexpr int kWidth = 640;
+constexpr int kHeight = 480;
+constexpr int kLevel = 31;
+constexpr auto kProfile = "42e01f";
+#else
 constexpr int kWidth = 128;
 constexpr int kHeight = 96;
+constexpr int kLevel = 13;
+constexpr auto kProfile = "42c00d";
+#endif
 constexpr DWORD kPixels = kWidth * kHeight * 3 / 2;
 constexpr LONGLONG kDuration = 10'000'000 / 30;
 std::atomic<unsigned> encodedFrames{0};
@@ -54,7 +63,7 @@ class ComScope {
 };
 
 webrtc::SdpVideoFormat Format() {
-    return {"H264", {{"profile-level-id", "42c00d"}, {"packetization-mode", "1"},
+    return {"H264", {{"profile-level-id", kProfile}, {"packetization-mode", "1"},
                      {"level-asymmetry-allowed", "1"}}};
 }
 
@@ -63,7 +72,7 @@ bool Supports(const webrtc::SdpVideoFormat& format) {
     const auto mode = format.parameters.find("packetization-mode");
     return format.name == "H264" && profile &&
            profile->profile == webrtc::H264Profile::kProfileConstrainedBaseline &&
-           profile->level == webrtc::H264Level::kLevel1_3 &&
+           static_cast<int>(profile->level) == kLevel &&
            mode != format.parameters.end() && mode->second == "1";
 }
 
@@ -105,14 +114,16 @@ HRESULT Read(IMFTransform* transform, ComPtr<IMFSample>& sample) {
     return status;
 }
 
-HRESULT CopyBytes(IMFSample* sample, std::vector<BYTE>& bytes) {
+HRESULT CopyBytes(IMFSample* sample, std::vector<BYTE>& bytes, DWORD decodedSize = 0) {
     ComPtr<IMFMediaBuffer> buffer;
     MF_TRY(sample->ConvertToContiguousBuffer(&buffer));
     BYTE* data{};
     DWORD size{};
     MF_TRY(buffer->Lock(&data, nullptr, &size));
-    if (size > 0 && size <= 128 * 1024) {
-        const std::span<const BYTE> source(data, size);
+    // Only compressed access units have a 128 KiB limit. The decoder may
+    // allocate trailing padding; copy just the validated NV12 planes.
+    if (decodedSize ? size >= decodedSize : (size > 0 && size <= 128 * 1024)) {
+        const std::span<const BYTE> source(data, decodedSize ? decodedSize : size);
         bytes.assign(source.begin(), source.end());
     }
     MF_TRY(buffer->Unlock());
@@ -222,7 +233,7 @@ class MfEncoder final : public webrtc::VideoEncoder {
         MF_TRY(MediaType(MFVideoFormat_H264, output));
         MF_TRY(output->SetUINT32(MF_MT_AVG_BITRATE, 500'000));
         MF_TRY(output->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base));
-        MF_TRY(output->SetUINT32(MF_MT_MPEG2_LEVEL, 13));
+        MF_TRY(output->SetUINT32(MF_MT_MPEG2_LEVEL, kLevel));
         MF_TRY(transform_->SetOutputType(0, output.Get(), 0));
         ComPtr<IMFMediaType> input;
         MF_TRY(MediaType(MFVideoFormat_NV12, input));
@@ -289,7 +300,7 @@ class MfEncoder final : public webrtc::VideoEncoder {
                 if (webrtc::H264::ParseNaluType(bytes[nalu.payload_start_offset]) == webrtc::H264::kSps &&
                     (nalu.payload_size < 4 || bytes[nalu.payload_start_offset + 1] != 66 ||
                      (bytes[nalu.payload_start_offset + 2] & 0xc0) != 0xc0 ||
-                     bytes[nalu.payload_start_offset + 3] > 13)) return E_INVALIDARG;
+                     bytes[nalu.payload_start_offset + 3] > kLevel)) return E_INVALIDARG;
             }
             webrtc::EncodedImage image;
             image.SetEncodedData(webrtc::EncodedImageBuffer::Create(bytes.data(), bytes.size()));
@@ -394,10 +405,9 @@ class MfDecoder final : public webrtc::VideoDecoder {
             MF_TRY(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &actualWidth, &actualHeight));
             if (actualWidth != kWidth || actualHeight != kHeight) return E_INVALIDARG;
             const UINT32 stride = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, kWidth);
+            if (stride < kWidth || stride > 4096 || stride % 2) return E_INVALIDARG;
             std::vector<BYTE> bytes;
-            MF_TRY(CopyBytes(output.Get(), bytes));
-            if (stride < kWidth || stride > 4096 || bytes.size() < stride * kHeight * 3 / 2)
-                return E_INVALIDARG;
+            MF_TRY(CopyBytes(output.Get(), bytes, stride * kHeight * 3 / 2));
             const std::span<const BYTE> nv12(bytes);
             auto pixels = webrtc::I420Buffer::Create(kWidth, kHeight);
             if (libyuv::NV12ToI420(nv12.data(), stride,

@@ -97,9 +97,14 @@ if ($IsMacOS) {
     Add-Content -LiteralPath $buildArgs -Value 'mac_deployment_target = "14.0"' -Encoding utf8
 }
 Copy-Item -LiteralPath $buildArgs -Destination $reports
-Invoke-Checked $gn @('gen', $out, '--fail-on-unused-args', '--root-target=//linko_probe:linko_rw04_all_probes')
+# Concurrent GN evaluations can both write libyuv's gn_logs.txt on Windows.
+# Serialize generation only. Ninja still compiles the targets in parallel.
+$generation = @('gen', $out, '--fail-on-unused-args', '--root-target=//linko_probe:linko_rw04_all_probes')
+if ($IsWindows) { $generation += '--threads=1' }
+Invoke-Checked $gn $generation
 $exe = if ($IsWindows) { 'linko_rw04_probe.exe' } else { 'linko_rw04_probe' }
-$targets = @('-C', $out, $exe)
+$live = if ($IsWindows) { 'linko_window_live.exe' } else { 'linko_window_live' }
+$targets = @('-C', $out, $exe, $live)
 if ($IsMacOS) {
     $targets += @('linko_rw04_macos_h264', 'linko_rw04_macos_window', 'linko_rw04_macos_loopback',
                   'linko_rw04_macos_window_loopback')
