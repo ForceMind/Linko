@@ -285,6 +285,7 @@ async fn establish(
     }
     let session = Session {
         connection: connection.clone(),
+        scope,
         direction,
         deadline: started + consent,
         next_send: started,
@@ -295,6 +296,7 @@ async fn establish(
 
 pub struct Session {
     connection: Connection,
+    scope: Scope,
     direction: Direction,
     deadline: Instant,
     next_send: Instant,
@@ -309,6 +311,14 @@ impl Session {
     /// A buffered frame may outlive the receive operation that admitted it.
     pub fn check_playback(&self) -> Result<()> {
         self.check(Direction::Playback)
+    }
+
+    pub fn check_microphone_playback(&self) -> Result<()> {
+        ensure!(
+            matches!(self.scope, Scope::Microphone),
+            "virtual output requires a microphone session"
+        );
+        self.check_playback()
     }
 
     /// False means the live frame was skipped to avoid buffering a burst.
@@ -412,6 +422,7 @@ mod tests {
         assert_eq!(received.samples, frame.samples);
         assert!(outgoing.check_playback().is_err());
         incoming.check_playback()?;
+        assert!(incoming.check_microphone_playback().is_err());
         incoming.stop();
         assert!(incoming.check_playback().is_err());
         assert!(incoming.receive().await.is_err());
@@ -545,6 +556,8 @@ mod tests {
         };
         assert!(capture.send(&fixture)?);
         assert_eq!(playback.receive().await?.samples, fixture.samples);
+        playback.check_microphone_playback()?;
+        assert!(capture.check_microphone_playback().is_err());
         // Both owners must notice expiry without another packet.
         let end = Instant::now() + Duration::from_millis(10);
         capture.deadline = end;
