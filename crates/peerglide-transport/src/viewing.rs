@@ -357,7 +357,9 @@ mod tests {
                 view.connection.closed().await;
                 Ok::<_, anyhow::Error>(())
             };
-            let watch = right.watch(addr, WINDOW, |_| async { panic!("invalid record admitted") });
+            let watch = right.watch(addr, WINDOW, |_| async {
+                panic!("invalid record admitted")
+            });
             let exchange = async { tokio::join!(send, watch) };
             let (sent, result) = tokio::time::timeout(WAIT, exchange).await?;
             sent?;
