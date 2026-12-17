@@ -1754,7 +1754,7 @@ impl App {
         if self.audio_panel.is_active() {
             return true;
         }
-        self.file_panel.is_active() || self.clipboard_job_active()
+        self.window_view.active() || self.file_panel.is_active() || self.clipboard_job_active()
     }
     fn stop_data_jobs(&mut self) {
         self.window_view.stop();

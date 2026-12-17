@@ -41,6 +41,10 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn active(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub(super) fn stop(&mut self) {
         *self = Self::default();
     }
@@ -240,5 +244,57 @@ impl App {
                 "仅观看 · 最多 10 分钟"
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Identity;
+
+    #[test]
+    fn terminal_paths_drop_the_texture_and_reject_late_frames() -> Result<()> {
+        let fixture = crate::tests::Fixture::new()?;
+        let mut app = App::load(fixture.path.clone());
+        Identity::create(&app.identity_dir())?;
+        let peer = Identity::generate()?;
+        std::fs::write(app.dir.join("trusted-peer.crt.der"), &peer.certificate)?;
+        app.config.fingerprint = Some(peer.fingerprint());
+        let ctx = egui::Context::default();
+        for mode in 0..5 {
+            app.page = Page::Sharing;
+            let (pin, _, _) = data_access::Pin::load(&app)?;
+            let (controls, _commands) = mpsc::channel(1);
+            let (_state, state) = watch::channel(State::Watching);
+            let (pixels, frames) = watch::channel(None);
+            let (cancel, mut cancelled) = oneshot::channel();
+            let (finish, result) = oneshot::channel();
+            app.window_view.job = Some(Job {
+                pin,
+                controls,
+                state,
+                frames,
+                _cancel: cancel,
+                result,
+                started: Instant::now(),
+                connected: false,
+            });
+            pixels.send_replace(Some((Instant::now(), vec![255; 640 * 480 * 4])));
+            app.poll_window_view(&ctx);
+            assert!(app.window_view.image.is_some());
+            match mode {
+                0 => app.window_view.stop(),
+                1 => finish.send(false).unwrap(),
+                2 => app.page = Page::Displays,
+                3 => app.window_view.job.as_mut().unwrap().started -= Duration::from_secs(601),
+                _ => app.stop(),
+            }
+            app.poll_window_view(&ctx);
+            assert!(app.window_view.image.is_none() && !app.window_view.active());
+            assert!(pixels.is_closed());
+            assert_eq!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        }
+        drop(app);
+        fixture.close()
     }
 }

@@ -140,7 +140,9 @@ impl Session {
             self.state.send_replace(State::Waiting);
             let mut media = Media::start(ip, true).await?;
             let offer = timeout(START, media.describe()).await??;
-            let (view, answer) = listener.invite(self.target, Window::fresh(), &offer).await?;
+            let (view, answer) = listener
+                .invite(self.target, Window::fresh(), &offer)
+                .await?;
             timeout(START, media.apply(&answer)).await??;
             selection.write_u8(index).await?;
             selection.flush().await?;
