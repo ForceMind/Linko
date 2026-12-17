@@ -400,8 +400,29 @@ async fn run_session(
         return Ok(());
     };
     route.activation = Some(activation);
-    source.pins.check().await?;
+    let check = source.pins.check();
+    if !verify_activation(&mut signals, route, zone_set, activation.id, check).await? {
+        return Ok(());
+    }
     acquire_and_forward(capture, &mut signals, route, source, zone_set).await
+}
+
+async fn verify_activation(
+    signals: &mut Signals<'_>,
+    route: &mut Route,
+    zone_set: u32,
+    expected: u32,
+    check: impl std::future::Future<Output = Result<()>>,
+) -> Result<bool> {
+    // The portal already owns the local pointer while the pin files are read.
+    tokio::select! {
+        biased;
+        signal = interruption(signals, zone_set, expected) => {
+            cancelled(signal?, route, zone_set, expected)?;
+            Ok(false)
+        }
+        result = check => result.map(|()| true),
+    }
 }
 
 async fn wait_activation(
@@ -816,6 +837,40 @@ mod tests {
             20
         )?);
         assert!(cancelled(Signal::Deactivated(Some(20)), &mut route, 5, 20)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wayland_revocation_interrupts_pending_pin_check() -> Result<()> {
+        let mut route = Route::default();
+        let mut signals = Signals::new();
+        signals.push(terminate(stream::once(async {
+            tokio::task::yield_now().await;
+            Signal::Closed
+        })));
+        let checked = verify_activation(&mut signals, &mut route, 5, 20, future::pending());
+        assert!(!tokio::time::timeout(GRANT_WAIT, checked).await??);
+        assert!(route.closed && !route.attempted);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wayland_current_revocation_wins_over_ready_pin_check() -> Result<()> {
+        for (event, allowed) in [
+            (Signal::Disabled, false),
+            (Signal::Deactivated(Some(20)), false),
+            (Signal::Deactivated(None), false),
+            (Signal::Deactivated(Some(19)), true),
+            (Signal::ZonesChanged(Some(4)), true),
+        ] {
+            let mut signals = Signals::new();
+            let events = stream::iter([event]).chain(stream::pending());
+            signals.push(terminate(events));
+            let mut route = Route::default();
+            let check = future::ready(Ok(()));
+            let admitted = verify_activation(&mut signals, &mut route, 5, 20, check).await?;
+            assert_eq!(admitted, allowed);
+        }
         Ok(())
     }
 
