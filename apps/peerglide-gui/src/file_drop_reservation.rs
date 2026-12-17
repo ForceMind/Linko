@@ -791,11 +791,28 @@ mod native {
             reservation: &Reservation,
             app: &mut App,
             layout: &Layout,
-            read: impl FnOnce() -> Result<Layout> + Send + 'static,
+            read: impl Fn() -> Result<Layout> + Send + Sync + 'static,
         ) -> Result<Self> {
             let primary = layout.primary();
             let displays = layout.displays().to_vec();
-            let mut read = Some(read);
+            let read = Arc::new(read);
+            // The native callback must never enumerate displays. Bound both
+            // reads so a stalled display server cannot hold the control pipe.
+            let verify_layout = move || -> Result<()> {
+                let read = read.clone();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("linko-drop-layout".into())
+                    .spawn(move || {
+                        let _ = tx.send(read());
+                    })?;
+                let actual = rx.recv_timeout(Duration::from_millis(250))??;
+                ensure!(
+                    actual.primary() == primary && actual.displays() == displays,
+                    "拖放布局已变化"
+                );
+                Ok(())
+            };
             let Phase::TargetDown(link, session, lease, fence) = &reservation.phase else {
                 anyhow::bail!("没有当前文件接棒的鼠标按下");
             };
@@ -860,6 +877,8 @@ mod native {
                                     session, lease, fence, current, &events,
                                 )?;
                                 if reservation.target_released() {
+                                    verify_layout()?;
+                                    ensure!(permit.valid(), "拖放已取消");
                                     shared
                                         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                                         .ok();
@@ -881,20 +900,9 @@ mod native {
                                     );
                                     reservation.phase =
                                         Phase::TargetDrop(link.clone(), session, lease, fence);
-                                    // Never enumerate displays in an OS drag callback. Bound
-                                    // the read so a stalled display server cannot hold stdin.
-                                    let read = read.take().context("重复的拖放请求")?;
-                                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                                    std::thread::Builder::new()
-                                        .name("linko-drop-layout".into())
-                                        .spawn(move || {
-                                            let _ = tx.send(read());
-                                        })?;
-                                    let actual = rx.recv_timeout(Duration::from_millis(250))??;
+                                    verify_layout()?;
                                     ensure!(
-                                        actual.primary() == primary
-                                            && actual.displays() == displays
-                                            && permit.valid()
+                                        permit.valid()
                                             && shared.load(Ordering::Acquire) == 0
                                             && link.drop_current(session, request, fence),
                                         "拖放布局或输入租约已变化"
@@ -1053,9 +1061,15 @@ mod native {
 
         enum DropFault {
             Scale,
+            ScaleAfterReady,
             Disconnect,
             Cancelled,
             Unavailable,
+        }
+
+        #[test]
+        fn layout_change_between_drop_ready_and_release_blocks_delivery() -> Result<()> {
+            exercise_approval(Some(DropFault::ScaleAfterReady))
         }
 
         #[test]
@@ -1069,6 +1083,31 @@ mod native {
                 exercise_approval(Some(fault))?;
             }
             Ok(())
+        }
+
+        fn wait_drop_ready(app: &mut App) -> Result<String> {
+            // The fake peer cannot issue the matching release until it
+            // observes the local drop-ready command. Keep the fixture
+            // deterministic by waiting for the actual inherited pipe.
+            let child = app.child.as_mut().unwrap();
+            let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+            let (send, received) = std::sync::mpsc::sync_channel(1);
+            let reader = std::thread::spawn(move || {
+                let mut consumed = String::new();
+                let mut line = String::new();
+                while stdout.read_line(&mut line).is_ok_and(|bytes| bytes != 0) {
+                    consumed.push_str(&line);
+                    if line.contains("fixture fd target-drop-ready 3 5 9") {
+                        let _ = send.send(consumed);
+                        break;
+                    }
+                    line.clear();
+                }
+                stdout
+            });
+            let commands = received.recv_timeout(Duration::from_secs(5))?;
+            child.stdout = Some(reader.join().unwrap().into_inner());
+            Ok(commands)
         }
 
         fn exercise_approval(fault: Option<DropFault>) -> Result<()> {
@@ -1169,11 +1208,18 @@ mod native {
                 let layout = Layout::new(screen.id, vec![screen]).unwrap();
                 let observer = worker.clone();
                 let (queried, query) = std::sync::mpsc::channel();
+                let late = matches!(fault, DropFault::ScaleAfterReady);
+                let ready = std::sync::atomic::AtomicBool::new(false);
                 let read = move || {
                     queried.send(())?;
                     let mut current = screen;
                     match fault {
                         DropFault::Scale => current.scale = 2.0,
+                        DropFault::ScaleAfterReady => {
+                            if ready.swap(true, Ordering::AcqRel) {
+                                current.scale = 2.0;
+                            }
+                        }
                         DropFault::Disconnect => {
                             let mut inbox = observer.7.lock().unwrap();
                             inbox.connection(WorkerState::Disconnected);
@@ -1200,6 +1246,14 @@ mod native {
                     .unwrap()
                     .publish(Event::new(3, 5, State::TargetDrop, Some(9)));
                 query.recv_timeout(Duration::from_secs(5))?;
+                let mut prefix = String::new();
+                if late {
+                    prefix = wait_drop_ready(&mut app)?;
+                    assert_eq!(delivery.signal.load(Ordering::Acquire), 0);
+                    let mut inbox = worker.7.lock().unwrap();
+                    inbox.publish(Event::new(3, 5, State::TargetReleased, Some(9)));
+                    inbox.input(WorkerInputState::Local);
+                }
                 let until = Instant::now() + Duration::from_secs(5);
                 while delivery.signal.load(Ordering::Acquire) == 0 && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(2));
@@ -1210,12 +1264,15 @@ mod native {
                 delivery.finish(&mut app);
                 let output = app.child.take().unwrap().wait_with_output()?;
                 assert!(output.status.success());
-                let commands = String::from_utf8(output.stdout)?;
+                let commands = prefix + &String::from_utf8(output.stdout)?;
                 assert_eq!(
                     commands.matches("fixture fd target-started 3 5 9").count(),
                     1
                 );
-                assert!(!commands.contains("fixture fd target-drop-ready"));
+                assert_eq!(
+                    commands.matches("fixture fd target-drop-ready").count(),
+                    usize::from(late)
+                );
                 assert_eq!(commands.matches("fixture fd cancel 3 5").count(), 1);
                 drop(app);
                 return fixture.close();
@@ -1246,7 +1303,7 @@ mod native {
                 assert!(!delayed_read.valid());
             }
             #[cfg(all(windows, target_env = "msvc"))]
-            let consumed = {
+            let commands = {
                 let layout = peerglide_platform::read_display_layout()?;
                 let delivery = NativeDelivery::open(&reservation, &mut app, &layout)?;
                 assert!(delivery.native_check(0));
@@ -1255,26 +1312,7 @@ mod native {
                     .lock()
                     .unwrap()
                     .publish(Event::new(3, 5, State::TargetDrop, Some(9)));
-                // The fake peer cannot issue the matching release until it
-                // observes the local drop-ready command. Keep the fixture
-                // deterministic by waiting for the actual inherited pipe.
-                let child = app.child.as_mut().unwrap();
-                let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-                let (send, received) = std::sync::mpsc::sync_channel(1);
-                let reader = std::thread::spawn(move || {
-                    let mut consumed = String::new();
-                    let mut line = String::new();
-                    while stdout.read_line(&mut line).is_ok_and(|bytes| bytes != 0) {
-                        consumed.push_str(&line);
-                        if line.contains("fixture fd target-drop-ready 3 5 9") {
-                            let _ = send.send(consumed);
-                            break;
-                        }
-                        line.clear();
-                    }
-                    stdout
-                });
-                let commands = received.recv_timeout(Duration::from_secs(5))?;
+                let commands = wait_drop_ready(&mut app)?;
                 assert_eq!(delivery.signal.load(Ordering::Acquire), 0);
                 let mut inbox = worker.7.lock().unwrap();
                 inbox.publish(Event::new(3, 5, State::TargetReleased, Some(9)));
@@ -1290,8 +1328,7 @@ mod native {
                     "old drop release survived reconnection"
                 );
                 delivery.finish(&mut app);
-                // Keep stdout open until the echo child has finished writing.
-                (commands, reader.join().unwrap())
+                commands
             };
             #[cfg(target_os = "macos")]
             reservation.cancel(&mut app);
@@ -1301,8 +1338,6 @@ mod native {
             assert!(output.status.success());
             #[cfg(target_os = "macos")]
             let commands = String::from_utf8(output.stdout)?;
-            #[cfg(all(windows, target_env = "msvc"))]
-            let (commands, _stdout) = consumed;
             assert_eq!(commands.matches("fixture fd inspect").count(), 1);
             assert_eq!(commands.matches("fixture fd arm 3 5 ").count(), 1);
             assert_eq!(
