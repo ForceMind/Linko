@@ -1,0 +1,31 @@
+name: Virtual microphone endpoints
+on:
+  pull_request:
+    paths:
+      - 'labs/virtual-microphone/**'
+      - '.github/workflows/virtual-microphone.yml'
+      - 'crates/peerglide-platform/src/virtual_microphone.rs'
+permissions:
+  contents: read
+jobs:
+  endpoint:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Derive version from commit (UTC+08:00)
+        shell: bash
+        run: python tools/build_version.py >> "$GITHUB_ENV"
+      - name: Build uninstalled AVStream capture minidriver and run PCM fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./labs/virtual-microphone/windows.ps1
+      - name: Build uninstalled AudioServerPlugIn and exercise its interface in process
+        if: runner.os == 'macOS'
+        run: bash labs/virtual-microphone/macos.sh
