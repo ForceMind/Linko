@@ -359,7 +359,11 @@ mod tests {
                 "127.0.0.1:0".parse()?,
                 &viewer,
                 PeerPin::enrolled(source.certificate.clone(), local.clone(), pin.clone()),
-                if replace { WAIT } else { Duration::from_secs(3) },
+                if replace {
+                    WAIT
+                } else {
+                    Duration::from_secs(3)
+                },
             )
             .await?;
             let addr = left.local_addr()?;
