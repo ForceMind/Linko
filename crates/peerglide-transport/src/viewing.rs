@@ -55,7 +55,10 @@ impl Listener {
         ensure!(!consent.is_zero() && consent <= Duration::from_secs(600));
         let deadline = Instant::now() + consent;
         let (peer, enrollment) = peer.bind(local);
-        ensure!(peer != local.certificate, "viewing requires a distinct peer");
+        ensure!(
+            peer != local.certificate,
+            "viewing requires a distinct peer"
+        );
         enrollment.check().await?;
         Ok(Self {
             endpoint: endpoint_alpn(addr, local, &peer, ALPN)?,
@@ -273,6 +276,19 @@ mod tests {
             tokio::time::timeout(WAIT, receiver.ended()).await?;
             ensure!(receiver.check().await.is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v5_input_cannot_negotiate_a_viewing_session() -> Result<()> {
+        let source = Identity::generate()?;
+        let viewer = Identity::generate()?;
+        let left = listener(&source, &viewer).await?;
+        let right = crate::endpoint("127.0.0.1:0".parse()?, &viewer, &source.certificate)?;
+        let connecting = right.connect(left.local_addr()?, "peerglide.local")?;
+        let exchange = async { tokio::join!(left.offer(WINDOW, b"offer"), connecting) };
+        let (offer, connection) = tokio::time::timeout(WAIT, exchange).await?;
+        ensure!(offer.is_err() && connection.is_err());
         Ok(())
     }
 
