@@ -3,6 +3,7 @@ use super::{data_access, App};
 use anyhow::{ensure, Result};
 use eframe::egui;
 use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     process::{Child, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -239,6 +240,24 @@ impl Panel {
         }
     }
 
+    fn share_address(&self, app: &App) -> Result<SocketAddr> {
+        let target = match self.source {
+            Source::System => &self.system_address,
+            Source::Microphone => &self.microphone_address,
+        };
+        let fallback = data_access::default_target(app, self.source.port());
+        data_access::send_address(target, fallback)
+    }
+
+    fn playback_bind(&self, app: &App) -> SocketAddr {
+        let port = self.source.port();
+        if data_access::default_target(app, port).is_some_and(|peer| peer.is_ipv6()) {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
+        }
+    }
+
     fn start(&mut self, app: &App, mode: Mode) -> Result<()> {
         ensure!(!self.is_active(), "请先停止当前音频会话");
         let (pin, identity, peer) = data_access::Pin::load(app)?;
@@ -252,6 +271,8 @@ impl Panel {
         command.arg(self.source.command(mode));
         let status = match mode {
             Mode::Playback => {
+                let bind = self.playback_bind(app);
+                command.arg("--bind").arg(bind.to_string());
                 command.args(["--volume", &self.volume.to_string()]);
                 if let Some(device) = self.selected_output()? {
                     command.args(["--device", device]);
@@ -262,15 +283,7 @@ impl Panel {
                 }
             }
             Mode::Share => {
-                let target = match self.source {
-                    Source::System => &self.system_address,
-                    Source::Microphone => &self.microphone_address,
-                };
-                let address = data_access::send_address(
-                    target,
-                    data_access::saved_target(&app.config.address, self.source.port()),
-                )?;
-                command.arg(address.to_string());
+                command.arg(self.share_address(app)?.to_string());
                 match self.source {
                     Source::System => "系统音频发送任务运行中",
                     Source::Microphone => "麦克风发送任务运行中",
@@ -359,11 +372,10 @@ impl Panel {
             Source::System => (&mut self.system_address, "发送本机系统音频"),
             Source::Microphone => (&mut self.microphone_address, "发送本机麦克风"),
         };
-        ui.add(
-            egui::TextEdit::singleline(target)
-                .char_limit(128)
-                .hint_text(format!("留空使用已保存的地址与端口 {port}")),
-        );
+        let hint = data_access::default_target(app, port)
+            .map_or_else(|| format!("IP:{port}"), |address| address.to_string());
+        let field = egui::TextEdit::singleline(target).char_limit(128);
+        ui.add(field.hint_text(hint));
         if self.source == Source::Microphone {
             ui.label("首次使用麦克风时，系统可能请求录音许可。");
         }
@@ -387,6 +399,53 @@ mod tests {
             "play-microphone"
         );
         assert_eq!(Source::Microphone.command(Mode::Share), "share-microphone");
+    }
+
+    #[test]
+    fn audio_uses_the_connected_peer_until_disconnect_without_granting_access() -> Result<()> {
+        use peerglide_protocol::worker::WorkerState;
+        use std::sync::Arc;
+
+        let fixture = super::super::tests::Fixture::new()?;
+        let mut app = App::load(fixture.path.clone());
+        app.config.listen = true;
+        app.config.address.clear();
+        app.connected = true;
+        let worker = Arc::new(super::super::WorkerSnapshot::default());
+        app.worker_state = Some(Arc::clone(&worker));
+        for source in [Source::System, Source::Microphone] {
+            let mut panel = Panel {
+                source,
+                ..Panel::default()
+            };
+            let port = source.port();
+            worker.set_peer_address(Some("[fe80::2%4]:53901".parse()?));
+            let peer: SocketAddr = format!("[fe80::2%4]:{port}").parse()?;
+            assert_eq!(panel.share_address(&app)?, peer);
+            let bind = SocketAddr::from(([0; 8], port));
+            assert_eq!(panel.playback_bind(&app), bind);
+            assert!(panel.start(&app, Mode::Share).is_err());
+            assert!(panel.start(&app, Mode::Playback).is_err());
+            worker.set_peer_address(Some("192.0.2.8:53901".parse()?));
+            let peer = SocketAddr::from(([192, 0, 2, 8], port));
+            assert_eq!(panel.share_address(&app)?, peer);
+            let bind = SocketAddr::from(([0; 4], port));
+            assert_eq!(panel.playback_bind(&app), bind);
+            app.routed_active = true;
+            assert!(panel.share_address(&app).is_err());
+            app.routed_active = false;
+            worker.publish(WorkerState::Disconnected);
+            assert!(panel.share_address(&app).is_err());
+        }
+        app.config.address = "192.0.2.9:24870".into();
+        let panel = Panel {
+            source: Source::System,
+            system_address: "192.0.2.7:9000".into(),
+            ..Panel::default()
+        };
+        assert_eq!(panel.share_address(&app)?, "192.0.2.7:9000".parse()?);
+        drop(app);
+        fixture.close()
     }
 
     #[test]
