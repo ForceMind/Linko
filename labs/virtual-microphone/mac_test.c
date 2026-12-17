@@ -11,7 +11,9 @@ int main(int argc, char **argv) {
     void *(*factory)(CFAllocatorRef, CFUUIDRef) = dlsym(bundle, "LinkoCreate");
     assert(factory && !factory(NULL, IUnknownUUID));
     AudioServerPlugInDriverRef d = factory(NULL, kAudioServerPlugInTypeUUID);
-    assert(d && !(*d)->Initialize(d, NULL));
+    AudioServerPlugInHostInterface host = {0};
+    AudioServerPlugInIOCycleInfo cycle = {0};
+    assert(d && !(*d)->Initialize(d, &host));
     AudioObjectPropertyAddress a = {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0};
     UInt32 size, id, stream;
     assert(!(*d)->GetPropertyData(d, kAudioObjectPlugInObject, 0, &a, 0, NULL, sizeof(id), &size, &id));
@@ -34,7 +36,7 @@ int main(int argc, char **argv) {
     short out[480];
     for (int i = 0; i < 2; ++i) {
         memset(out, 1, sizeof(out));
-        OSStatus status = (*d)->DoIOOperation(d, id, stream, 1, op, 240, NULL, out, NULL);
+        OSStatus status = (*d)->DoIOOperation(d, id, stream, 1, op, 240, &cycle, out, NULL);
         assert(status == (i ? kAudioHardwareNotRunningError : 0));
         for (int j = 0; j < 480; ++j) assert(!out[j]);
         if (!i) assert(!(*d)->StopIO(d, id, 1));

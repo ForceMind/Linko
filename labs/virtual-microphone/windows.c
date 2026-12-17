@@ -1,5 +1,7 @@
 // AVStream capture-only prototype. No installation, control device or writable IOCTL.
 #include <ntddk.h>
+#include <windef.h>
+#include <mmreg.h>
 #include <initguid.h>
 #include <ks.h>
 #include <ksmedia.h>
