@@ -39,7 +39,11 @@ fn window_art(ui: &mut egui::Ui) {
     }
     let w = span * 0.18;
     let frame = Rect::from_center_size(c - vec2(0.0, height * 0.08), vec2(w, w * 0.69));
-    p.rect_filled(frame.translate(vec2(0.0, 4.0)), 6.0, tokens::faded(ink, 0.14));
+    p.rect_filled(
+        frame.translate(vec2(0.0, 4.0)),
+        6.0,
+        tokens::faded(ink, 0.14),
+    );
     p.rect_filled(frame, 6.0, Color32::WHITE);
     if let Some(art) = visual_assets::peer_screen(ui.ctx()) {
         let mut image = frame.shrink(3.0);
@@ -162,7 +166,10 @@ impl App {
                         .selected_text("本机扬声器")
                         .show_ui(ui, |ui| {
                             if ui.button("本机扬声器").clicked() {
-                                #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+                                #[cfg(any(
+                                    all(windows, target_env = "msvc"),
+                                    target_os = "macos"
+                                ))]
                                 self.audio_panel.select_microphone();
                                 self.navigate_to(Page::Audio);
                             }
