@@ -1,0 +1,262 @@
+//! Copy-only hover on a fresh layout sidecar. This never authorizes delivery.
+//! An accepted hover and a matching local release merely allow the normal
+//! data offer, consent and integrity checks to begin.
+use crate::{
+    layout_binding::Binding,
+    layout_reservation::{require_end, require_first, verify_sidecar},
+};
+use anyhow::{ensure, Result};
+use quinn::{Connection, RecvStream, SendStream};
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
+
+const LIFETIME: Duration = Duration::from_secs(5);
+const LABEL: &[u8] = b"EXPORTER-Linko-Copy-Intent-v1";
+const HOVER: u8 = 1;
+const READY: u8 = 2;
+const RELEASE: u8 = 3;
+const CONFIRMED: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Format {
+    File = 1,
+    Text = 2,
+    Png = 3,
+}
+
+/// A local snapshot, never transmitted. The owner cancels its pending future
+/// on leaving the edge, losing focus, a changed layout or withdrawn consent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Hover {
+    pub format: Format,
+    pub drag_generation: u64,
+    pub layout_generation: u64,
+}
+
+struct Channel {
+    link: Connection,
+    input: Connection,
+    deadline: Instant,
+    key: [u8; 32],
+    hover: Hover,
+}
+
+impl Channel {
+    fn new(link: Connection, input: &Connection, pin: &[u8], hover: Hover) -> Result<Self> {
+        ensure!(hover.drag_generation != 0 && hover.layout_generation != 0);
+        verify_sidecar(&link, pin)?;
+        let proof = Binding::from_v5(input, pin)?.proof();
+        let mut key = [0; 32];
+        link.export_keying_material(&mut key, LABEL, &proof)
+            .map_err(|_| anyhow::anyhow!("copy intent binding unavailable"))?;
+        Ok(Self {
+            link,
+            input: input.clone(),
+            deadline: Instant::now() + LIFETIME,
+            key,
+            hover,
+        })
+    }
+
+    fn record(&self, step: u8) -> [u8; 39] {
+        let mut record = [0; 39];
+        record[..5].copy_from_slice(b"PGDI\x01");
+        record[5] = self.hover.format as u8;
+        record[6] = step;
+        let tag = blake3::keyed_hash(&self.key, &record[..7]);
+        record[7..].copy_from_slice(tag.as_bytes());
+        record
+    }
+
+    fn check(&self, current: Hover) -> Result<()> {
+        ensure!(self.hover == current && Instant::now() < self.deadline);
+        ensure!(self.input.close_reason().is_none());
+        ensure!(self.link.close_reason().is_none());
+        Ok(())
+    }
+
+    async fn expect(&self, rx: &mut RecvStream, step: u8) -> Result<()> {
+        let mut bytes = [0; 39];
+        rx.read_exact(&mut bytes).await?;
+        ensure!(bytes == self.record(step), "stale or invalid copy intent");
+        self.check(self.hover)
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.link.close(0u8.into(), b"copy intent ended");
+    }
+}
+
+pub struct Pending {
+    channel: Channel,
+    tx: SendStream,
+    rx: RecvStream,
+}
+
+/// Keep both sidecars alive until the ordinary copy offer takes over.
+/// The correlation value is not a verified transfer receipt.
+pub struct Released(Channel);
+
+impl Released {
+    pub fn correlation(&self, current: Hover) -> Result<[u8; 16]> {
+        self.0.check(current)?;
+        let hash = blake3::keyed_hash(&self.0.key, b"copy offer");
+        Ok(hash.as_bytes()[..16].try_into()?)
+    }
+}
+
+/// Call only for a copy-compatible format explicitly armed at the source.
+pub async fn announce(
+    link: Connection,
+    input: &Connection,
+    pin: &[u8],
+    hover: Hover,
+) -> Result<Pending> {
+    let channel = Channel::new(link, input, pin, hover)?;
+    let exchange = async {
+        let (mut tx, mut rx) = channel.link.open_bi().await?;
+        require_first(&tx, &rx)?;
+        tx.write_all(&channel.record(HOVER)).await?;
+        channel.expect(&mut rx, READY).await?;
+        Ok::<_, anyhow::Error>((tx, rx))
+    };
+    let (tx, rx) = tokio::select! {
+        biased;
+        _ = input.closed() => anyhow::bail!("input ended"),
+        result = timeout_at(channel.deadline, exchange) => result??,
+    };
+    Ok(Pending { channel, tx, rx })
+}
+
+impl Pending {
+    /// Consume once, only on an actual local copy drop. Cancellation drops
+    /// the pending object without sending a release.
+    pub async fn release(mut self, current: Hover) -> Result<Released> {
+        let channel = &self.channel;
+        channel.check(current)?;
+        let finish = async {
+            self.tx.write_all(&channel.record(RELEASE)).await?;
+            self.tx.finish()?;
+            channel.expect(&mut self.rx, CONFIRMED).await?;
+            require_end(&mut self.rx).await?;
+            channel.check(current)
+        };
+        tokio::select! {
+            biased;
+            _ = channel.input.closed() => anyhow::bail!("input ended"),
+            result = timeout_at(channel.deadline, finish) => result??,
+        }
+        Ok(Released(self.channel))
+    }
+}
+
+/// The receiver must opt into the expected format independently. Recheck
+/// the local selection after release before acknowledging it.
+pub async fn await_drop(
+    link: Connection,
+    input: &Connection,
+    pin: &[u8],
+    expected: Hover,
+    current: impl FnOnce() -> Option<Hover>,
+) -> Result<Released> {
+    let channel = Channel::new(link, input, pin, expected)?;
+    let exchange = async {
+        let (mut tx, mut rx) = channel.link.accept_bi().await?;
+        require_first(&tx, &rx)?;
+        channel.expect(&mut rx, HOVER).await?;
+        tx.write_all(&channel.record(READY)).await?;
+        channel.expect(&mut rx, RELEASE).await?;
+        require_end(&mut rx).await?;
+        ensure!(current() == Some(expected), "drop target changed");
+        channel.check(expected)?;
+        tx.write_all(&channel.record(CONFIRMED)).await?;
+        tx.finish()?;
+        channel.check(expected)
+    };
+    tokio::select! {
+        biased;
+        _ = input.closed() => anyhow::bail!("input ended"),
+        result = timeout_at(channel.deadline, exchange) => result??,
+    }
+    Ok(Released(channel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{layout_reservation, Identity};
+    use quinn::Endpoint;
+    use std::future::IntoFuture;
+
+    async fn pair(client: &Endpoint, server: &Endpoint) -> Result<(Connection, Connection)> {
+        let connecting = client.connect(server.local_addr()?, "peerglide.local")?;
+        let incoming = server.accept().await.unwrap();
+        let (a, b) = tokio::try_join!(connecting, incoming.into_future())?;
+        Ok((a, b))
+    }
+
+    #[tokio::test]
+    async fn copy_intent_requires_matching_input_release_format_and_live_layout() -> Result<()> {
+        let a = Identity::generate()?;
+        let b = Identity::generate()?;
+        let bind = "127.0.0.1:0".parse()?;
+        let left = crate::endpoint(bind, &a, &b.certificate)?;
+        let right = crate::endpoint(bind, &b, &a.certificate)?;
+        let src = layout_reservation::endpoint(bind, &a, &b.certificate)?;
+        let dst = layout_reservation::endpoint(bind, &b, &a.certificate)?;
+        let (input, peer) = pair(&left, &right).await?;
+        let (_other, stale) = pair(&left, &right).await?;
+        for format in [Format::File, Format::Text, Format::Png] {
+            let hover = Hover {
+                format,
+                drag_generation: 1,
+                layout_generation: 2,
+            };
+            let mut changed = hover;
+            changed.layout_generation += 1;
+            let (x, y) = pair(&src, &dst).await?;
+            let send = async {
+                let pending = announce(x, &input, &b.certificate, hover).await?;
+                pending.release(hover).await
+            };
+            let receive = await_drop(y, &peer, &a.certificate, hover, || Some(hover));
+            let (sent, received) = tokio::try_join!(send, receive)?;
+            ensure!(sent.correlation(hover)? == received.correlation(hover)?);
+            ensure!(received.correlation(changed).is_err());
+        }
+        let hover = Hover {
+            format: Format::File,
+            drag_generation: 1,
+            layout_generation: 2,
+        };
+        for case in ["cancel", "source", "target", "format", "reconnect"] {
+            let (x, y) = pair(&src, &dst).await?;
+            let send = async {
+                let pending = announce(x, &input, &b.certificate, hover).await?;
+                if case == "cancel" {
+                    drop(pending);
+                    return Ok(None);
+                }
+                let mut local = hover;
+                if case == "source" {
+                    local.drag_generation += 1;
+                }
+                pending.release(local).await.map(Some)
+            };
+            let mut target = hover;
+            if case == "format" {
+                target.format = Format::Png;
+            }
+            let current = if case == "reconnect" { &stale } else { &peer };
+            let receive = await_drop(y, current, &a.certificate, target, || {
+                (case != "target").then_some(target)
+            });
+            let (sent, received) = tokio::join!(send, receive);
+            ensure!(received.is_err() && !matches!(sent, Ok(Some(_))));
+        }
+        Ok(())
+    }
+}
