@@ -9,6 +9,8 @@ use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
 use zeroize::Zeroizing;
 
+mod description;
+
 pub(super) const ALPN: &[u8] = b"linko-remote-control/1";
 const EXPORTER: &[u8] = b"EXPORTER-Linko-Window-View-v1";
 const WAIT: Duration = Duration::from_secs(10);
@@ -190,6 +192,7 @@ impl View {
         sdp: &[u8],
     ) -> Result<()> {
         ensure!((1..=MAX_DESCRIPTION).contains(&sdp.len()));
+        description::validate(sdp, role, None)?;
         self.check().await?;
         for field in window.fields() {
             stream.write_all(&field.to_be_bytes()).await?;
@@ -222,6 +225,8 @@ impl View {
         let mut sdp = Zeroizing::new(vec![0; length]);
         stream.read_exact(&mut sdp).await?;
         ensure!(stream.read(&mut [0]).await?.is_none());
+        let remote = self.connection.remote_address().ip().to_canonical();
+        description::validate(&sdp, role, Some(remote))?;
         self.check().await?;
         Ok((window, sdp))
     }
@@ -230,6 +235,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use description::fixture;
 
     const WINDOW: Window = Window {
         object: 1,
@@ -257,14 +263,15 @@ mod tests {
             let left = listener(&source, &viewer).await?;
             let right = listener(&viewer, &source).await?;
             let addr = left.local_addr()?;
+            let description = fixture(OFFER);
             let ((sender, answer), (receiver, window)) = tokio::try_join!(
-                left.offer(WINDOW, b"test offer"),
+                left.offer(WINDOW, &description),
                 right.watch(addr, |offer| async move {
-                    ensure!(offer.as_slice() == b"test offer");
-                    Ok(Zeroizing::new(b"test answer".to_vec()))
+                    ensure!(offer.as_slice() == fixture(OFFER));
+                    Ok(Zeroizing::new(fixture(ANSWER)))
                 })
             )?;
-            ensure!(answer.as_slice() == b"test answer" && window == WINDOW);
+            ensure!(answer.as_slice() == fixture(ANSWER) && window == WINDOW);
             let proof = sender.proof(window, OFFER)?;
             ensure!(proof == receiver.proof(window, OFFER)?);
             ensure!(proof != receiver.proof(window, ANSWER)?);
@@ -348,7 +355,8 @@ mod tests {
             reached = true;
             std::future::pending().await
         });
-        let exchange = async { tokio::join!(left.offer(WINDOW, b"offer"), watch) };
+        let offer = fixture(OFFER);
+        let exchange = async { tokio::join!(left.offer(WINDOW, &offer), watch) };
         let result = tokio::time::timeout(Duration::from_secs(5), exchange).await;
         std::fs::remove_dir_all(path)?;
         let (sent, received) = result?;
