@@ -1,6 +1,7 @@
 // AVStream capture-only prototype. No installation, control device or writable IOCTL.
 #include <ntddk.h>
 #include <windef.h>
+#define NOBITMAP
 #include <mmreg.h>
 #include <initguid.h>
 #include <ks.h>
@@ -49,7 +50,7 @@ static KSDATARANGE_AUDIO Audio = {
       { STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX } },
     LinkoChannels, 16, 16, LinkoRate, LinkoRate
 };
-static const KSDATARANGE *Ranges[] = { &Audio.DataRange };
+static PKSDATARANGE Ranges[] = { &Audio.DataRange };
 static const KSPIN_DESCRIPTOR_EX Capture = {
     &Dispatch, NULL,
     { 0, NULL, 0, NULL, 1, Ranges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_BOTH,
