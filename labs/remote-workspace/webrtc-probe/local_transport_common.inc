@@ -407,17 +407,31 @@ bool RejectsViewingSubstitutions(webrtc::SdpType type, const std::string& sdp,
 // write a description to a terminal or to the normal probe report.
 bool paired_fixture = false;
 
-bool ExchangeDescription(std::string& sdp) {
+bool WriteDescription(const std::string& sdp) {
     if (sdp.empty() || sdp.size() > 32768) return false;
     uint32_t size = static_cast<uint32_t>(sdp.size());
-    if (std::fwrite(&size, sizeof(size), 1, stdout) != 1 ||
-        std::fwrite(sdp.data(), 1, size, stdout) != size || std::fflush(stdout) != 0 ||
-        std::fread(&size, sizeof(size), 1, stdin) != 1 || !size || size > 32768) return false;
+    return std::fwrite(&size, sizeof(size), 1, stdout) == 1 &&
+           std::fwrite(sdp.data(), 1, size, stdout) == size && std::fflush(stdout) == 0;
+}
+
+bool ReadDescription(std::string& sdp) {
+    uint32_t size = 0;
+    if (std::fread(&size, sizeof(size), 1, stdin) != 1 || !size || size > 32768) return false;
     sdp.assign(size, '\0');
     return std::fread(sdp.data(), 1, size, stdin) == size;
 }
 
-bool Describe(webrtc::Thread& signaling, Endpoint& from, Endpoint& to,
+bool ApplyDescription(Endpoint& to, webrtc::SdpType type, const std::string& sdp,
+                      const ViewingDescription& expected) {
+    auto description = ParseVerifiedDescription(type, sdp, expected);
+    if (!description) return false;
+    auto remote = webrtc::make_ref_counted<RemoteDescription>();
+    auto accepted = remote->done.get_future();
+    to.peer->SetRemoteDescription(std::move(description), remote);
+    return accepted.wait_for(8s) == std::future_status::ready && accepted.get();
+}
+
+bool Describe(webrtc::Thread& signaling, Endpoint& from, Endpoint* to,
               webrtc::SdpType type, std::string& sdp, bool check_substitutions) {
     auto pending = webrtc::make_ref_counted<NewDescription>();
     auto created = pending->result.get_future();
@@ -458,15 +472,9 @@ bool Describe(webrtc::Thread& signaling, Endpoint& from, Endpoint& to,
         std::fputs("loopback: viewing description substitution checks failed\n", stderr);
         return false;
     }
-    if (paired_fixture && !ExchangeDescription(sdp)) return false;
-    auto remote_description = ParseVerifiedDescription(type, sdp, *expected);
-    if (!remote_description) {
-        return false;
-    }
-    auto remote = webrtc::make_ref_counted<RemoteDescription>();
-    auto accepted = remote->done.get_future();
-    to.peer->SetRemoteDescription(std::move(remote_description), remote);
-    return accepted.wait_for(8s) == std::future_status::ready && accepted.get();
+    if (!to) return WriteDescription(sdp);
+    if (paired_fixture && (!WriteDescription(sdp) || !ReadDescription(sdp))) return false;
+    return ApplyDescription(*to, type, sdp, *expected);
 }
 
 bool OpenPair(webrtc::Thread& signaling, webrtc::PeerConnectionFactoryInterface& factory,
@@ -488,8 +496,8 @@ bool OpenPair(webrtc::Thread& signaling, webrtc::PeerConnectionFactoryInterface&
         return false;
     }
     std::string answer;
-    if (!Describe(signaling, sending, receiving, webrtc::SdpType::kOffer, offer, check_substitutions) ||
-        !Describe(signaling, receiving, sending, webrtc::SdpType::kAnswer, answer, check_substitutions)) {
+    if (!Describe(signaling, sending, &receiving, webrtc::SdpType::kOffer, offer, check_substitutions) ||
+        !Describe(signaling, receiving, &sending, webrtc::SdpType::kAnswer, answer, check_substitutions)) {
         std::fprintf(stderr, "loopback: negotiate failed (host candidates %u/%u)\n",
                      sending.observer.candidates.load(), receiving.observer.candidates.load());
         return false;
@@ -557,6 +565,16 @@ class Runtime {
     }
 
     std::unique_ptr<webrtc::Thread> signaling = webrtc::Thread::Create();
+
+    bool OpenSingle(Endpoint& endpoint, const webrtc::scoped_refptr<FixtureTrack>& source) {
+        if (!endpoint.Open(*factory, env, loopback, *sockets)) return false;
+        if (!source) return true;
+        auto track = factory->CreateVideoTrack(source, "linko-fixture");
+        webrtc::RtpTransceiverInit init;
+        init.direction = webrtc::RtpTransceiverDirection::kSendOnly;
+        init.stream_ids = {"linko-local"};
+        return track && endpoint.peer->AddTransceiver(track, init).ok();
+    }
 
  private:
     bool ssl_ = false;
@@ -649,6 +667,59 @@ std::string IceUser(const std::string& sdp) {
     return sdp.substr(start, sdp.find_first_of("\r\n", start) - start);
 }
 
+// Each child owns one ICE agent. The descriptor comes exclusively from the
+// supervisor's authenticated, size-limited stream. Never exchange pixels here.
+int SinglePeer(bool sending) {
+    Runtime runtime;
+    if (!runtime.Start()) return 20;
+    Endpoint endpoint(*runtime.signaling, 0, !sending);
+    webrtc::scoped_refptr<FixtureTrack> track;
+    if (sending) {
+        track = runtime.signaling->BlockingCall([] { return webrtc::make_ref_counted<FixtureTrack>(); });
+    }
+    if (!runtime.OpenSingle(endpoint, track)) return 21;
+    std::string local;
+    if (sending && !Describe(*runtime.signaling, endpoint, nullptr,
+                             webrtc::SdpType::kOffer, local, true)) return 22;
+    std::string remote;
+    if (!ReadDescription(remote)) return 23;
+    auto type = sending ? webrtc::SdpType::kAnswer : webrtc::SdpType::kOffer;
+    auto parsed = webrtc::CreateSessionDescription(type, remote);
+    if (!parsed) return 24;
+    auto expected = ReadViewingDescription(*parsed);
+    auto direction = sending ? webrtc::RtpTransceiverDirection::kRecvOnly
+                             : webrtc::RtpTransceiverDirection::kSendOnly;
+    if (!expected || expected->direction != direction ||
+        !ApplyDescription(endpoint, type, remote, *expected)) return 25;
+    if (!sending && !Describe(*runtime.signaling, endpoint, nullptr,
+                              webrtc::SdpType::kAnswer, local, true)) return 26;
+    if (!Until([&] { return endpoint.peer->peer_connection_state() ==
+                            Peer::PeerConnectionState::kConnected; }, 8s)) return 27;
+    auto& sink = endpoint.observer.sink;
+    if (sending) {
+        for (int i = 0; i < 60; ++i) {
+            if (endpoint.observer.invalid()) return 28;
+            track->Send(i < 30 ? 55 : 185);
+            std::this_thread::sleep_for(40ms);
+        }
+    } else {
+        for (int color : {55, 185}) {
+            if (!Until([&] {
+                    Clock::time_point time;
+                    auto frame = sink.Take(time);
+                    if (!frame) return false;
+                    auto pixels = frame->ToI420ForInspection();
+                    if (!pixels || !pixels->DataY()) return false;
+                    int delta = static_cast<int>(*pixels->DataY()) - color;
+                    return delta >= -16 && delta <= 16;
+                }, 6s)) return 29;
+        }
+    }
+    if (endpoint.observer.invalid() || std::putchar('D') == EOF ||
+        std::fflush(stdout) || std::getchar() != 'Q') return 30;
+    return endpoint.Close() && !sink.HasPendingFrame() ? 0 : 31;
+}
+
 [[maybe_unused]] int RunPaired() {
 #ifdef _WIN32
     if (_isatty(_fileno(stdout)) || _setmode(_fileno(stdout), _O_BINARY) == -1 ||
@@ -657,7 +728,9 @@ std::string IceUser(const std::string& sdp) {
     if (isatty(fileno(stdout))) return 11;
 #endif
     uint32_t magic = 0;
-    if (std::fread(&magic, sizeof(magic), 1, stdin) != 1 || magic != 0x5157504c) return 12;
+    if (std::fread(&magic, sizeof(magic), 1, stdin) != 1) return 12;
+    if (magic == 0x51575053 || magic == 0x51575056) return SinglePeer(magic == 0x51575053);
+    if (magic != 0x5157504c) return 12;
     paired_fixture = true;
     Runtime runtime;
     std::string offer;

@@ -96,7 +96,12 @@ impl Listener {
     }
 
     /// The media adapter validates the offer and creates a receive-only answer.
-    pub async fn watch<F, Fut>(self, source: SocketAddr, answer: F) -> Result<(View, Window)>
+    pub async fn watch<F, Fut>(
+        self,
+        source: SocketAddr,
+        approved: Window,
+        answer: F,
+    ) -> Result<(View, Window)>
     where
         F: FnOnce(Zeroizing<Vec<u8>>) -> Fut,
         Fut: std::future::Future<Output = Result<Zeroizing<Vec<u8>>>>,
@@ -107,6 +112,7 @@ impl Listener {
             let view = self.authenticate(connecting.await?).await?;
             let (mut tx, mut rx) = view.connection.accept_bi().await?;
             let (window, offer) = view.receive(&mut rx, OFFER).await?;
+            ensure!(window == approved, "window no longer authorized");
             let sdp = tokio::select! {
                 biased;
                 _ = view.connection.closed() => anyhow::bail!("viewing disconnected"),
@@ -279,7 +285,7 @@ mod tests {
             let description = fixture(OFFER);
             let ((sender, answer), (receiver, window)) = tokio::try_join!(
                 left.offer(WINDOW, &description),
-                right.watch(addr, |offer| async move {
+                right.watch(addr, WINDOW, |offer| async move {
                     ensure!(offer.as_slice() == fixture(OFFER));
                     Ok(Zeroizing::new(fixture(ANSWER)))
                 })
@@ -314,6 +320,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_window_is_rejected_before_starting_the_decoder() -> Result<()> {
+        let source = Identity::generate()?;
+        let viewer = Identity::generate()?;
+        let left = listener(&source, &viewer).await?;
+        let right = listener(&viewer, &source).await?;
+        let addr = left.local_addr()?;
+        let mut changed = WINDOW;
+        changed.generation += 1;
+        let offer = fixture(OFFER);
+        let watch = right.watch(addr, WINDOW, |_| async { panic!("unapproved decoder") });
+        let (sent, received) = tokio::join!(left.offer(changed, &offer), watch);
+        ensure!(sent.is_err() && received.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn malformed_record_never_reaches_the_viewer() -> Result<()> {
         let source = Identity::generate()?;
         let viewer = Identity::generate()?;
@@ -335,7 +357,7 @@ mod tests {
                 view.connection.closed().await;
                 Ok::<_, anyhow::Error>(())
             };
-            let watch = right.watch(addr, |_| async { panic!("invalid record admitted") });
+            let watch = right.watch(addr, WINDOW, |_| async { panic!("invalid record admitted") });
             let exchange = async { tokio::join!(send, watch) };
             let (sent, result) = tokio::time::timeout(WAIT, exchange).await?;
             sent?;
@@ -370,7 +392,9 @@ mod tests {
             let offer = fixture(OFFER);
             let ((sender, _), (receiver, _)) = tokio::try_join!(
                 left.offer(WINDOW, &offer),
-                right.watch(addr, |_| async { Ok(Zeroizing::new(fixture(ANSWER))) })
+                right.watch(addr, WINDOW, |_| async {
+                    Ok(Zeroizing::new(fixture(ANSWER)))
+                })
             )?;
             if replace {
                 std::fs::write(&pin, Identity::generate()?.certificate)?;
@@ -407,7 +431,7 @@ mod tests {
         .await?;
         let addr = left.local_addr()?;
         let mut reached = false;
-        let watch = right.watch(addr, |_| async {
+        let watch = right.watch(addr, WINDOW, |_| async {
             std::fs::write(&pin, Identity::generate()?.certificate)?;
             reached = true;
             std::future::pending().await
