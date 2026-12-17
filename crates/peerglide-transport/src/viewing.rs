@@ -10,6 +10,8 @@ use tokio::time::{timeout_at, Instant};
 use zeroize::Zeroizing;
 
 mod description;
+mod invitation;
+pub use invitation::Invitation;
 
 pub(super) const ALPN: &[u8] = b"linko-remote-control/1";
 const EXPORTER: &[u8] = b"EXPORTER-Linko-Window-View-v1";
