@@ -13,8 +13,14 @@ constexpr std::array<COLORREF, 4> colors{
 struct Screen {
     bool source{};
     bool showing{};
+    Clock::time_point expires{};
     int pattern{};
     std::array<unsigned char, width * height * 4> pixels{};
+
+    void clear() {
+        showing = false;
+        pixels.fill(0);
+    }
 };
 
 LRESULT CALLBACK paintWindow(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
@@ -23,6 +29,11 @@ LRESULT CALLBACK paintWindow(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
     auto* screen = reinterpret_cast<Screen*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (screen && screen->showing && (message == WM_TIMER || message == WM_PAINT) &&
+        Clock::now() >= screen->expires) {
+        screen->clear();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     if (message != WM_PAINT || !screen) {
         return DefWindowProcW(hwnd, message, w, l);
     }
@@ -81,8 +92,8 @@ bool matchesPixels(const unsigned char* bgra, int cx, int cy, int pattern) {
     return true;
 }
 
-bool readback(HWND target, int pattern) {
-    if (!RedrawWindow(target, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW)) return false;
+bool readback(HWND target, int pattern, bool repaint = true) {
+    if (repaint && !RedrawWindow(target, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW)) return false;
     auto dc = GetDC(target);
     if (!dc) return false;
     bool matches = true;
@@ -118,6 +129,7 @@ int exercise(void* context, Exchange exchange) {
     Window source{create(input, 10, 320, 240)};
     Window target{create(output, 480, width, height)};
     if (!source.handle || !target.handle || !readback(target.handle, -1)) return 12;
+    if (!SetTimer(target.handle, 1, 20, nullptr)) return 22;
     UpdateWindow(source.handle);
     DWORD pid{};
     auto tid = GetWindowThreadProcessId(source.handle, &pid);
@@ -146,14 +158,23 @@ int exercise(void* context, Exchange exchange) {
                               frame->width, frame->height, stage)) {
                 ++supplied;
                 const auto* bgra = reinterpret_cast<const unsigned char*>(frame->pixels.data());
-                int result = exchange(context, bgra, frame->width, frame->height, output.pixels.data());
+                // Charge the entire call against the returned budget so crossing
+                // the ABI can never extend the original decode deadline.
+                std::array<unsigned char, width * height * 4> pending{};
+                const auto before = Clock::now();
+                int result = exchange(context, bgra, frame->width, frame->height, pending.data());
                 if (result < 0) return 15;
-                if (result > 0) {
+                const auto expires = before + std::chrono::milliseconds(result);
+                if (result > 0 && Clock::now() < expires) {
                     ++decoded;
-                    if (matchesPixels(output.pixels.data(), width, height, stage)) ++matched;
-                    output.showing = true;
-                    seen = readback(target.handle, stage);
-                    if (seen) firstWidth = frame->width;
+                    if (matchesPixels(pending.data(), width, height, stage)) {
+                        ++matched;
+                        output.pixels = pending;
+                        output.expires = expires;
+                        output.showing = true;
+                        seen = readback(target.handle, stage);
+                        if (seen) firstWidth = frame->width;
+                    }
                 }
             }
             std::this_thread::sleep_for(40ms);
@@ -161,9 +182,23 @@ int exercise(void* context, Exchange exchange) {
         std::printf("WGC stage %d: sampled=%d supplied=%d decoded=%d matched=%d displayed=%d\n",
                     stage, sampled, supplied, decoded, matched, seen ? 1 : 0);
         if (!seen || !matched) return 16 + stage;
+        if (stage == 0) {
+            // Stop submitting frames but keep the HWND alive. A repaint must
+            // not refresh the budget, and expiry must not require a repaint request.
+            const auto limit = output.expires;
+            if (!readback(target.handle, stage) || output.expires != limit) return 23;
+            while (output.showing && Clock::now() < limit + 1s) {
+                pump();
+                std::this_thread::sleep_for(10ms);
+            }
+            pump();
+            if (Clock::now() < limit || output.showing ||
+                std::any_of(output.pixels.begin(), output.pixels.end(),
+                            [](unsigned char pixel) { return pixel != 0; }) ||
+                !readback(target.handle, -1, false) || !readback(target.handle, -1)) return 24;
+        }
     }
-    output.showing = false;
-    output.pixels.fill(0);
+    output.clear();
     if (!readback(target.handle, -1)) return 18;
     if (exchange(context, nullptr, 0, 0, nullptr) != 1) return 19;
     capture.stop();

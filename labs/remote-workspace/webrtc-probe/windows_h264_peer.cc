@@ -62,7 +62,11 @@ int ExchangeFrame(void* context, const unsigned char* bgra, int width, int heigh
                                      pixels->DataU(), pixels->StrideU(),
                                      pixels->DataV(), pixels->StrideV(),
                                      display, kWidth * 4, kWidth, kHeight)) return -1;
-    return Clock::now() - receipt < 2s ? 1 : -1;
+    // Return the remaining lifetime, rounded down. The DLL and this peer
+    // use different C++ runtimes, so never exchange steady_clock epochs.
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        receipt + 2s - Clock::now()).count();
+    return remaining > 0 ? static_cast<int>(remaining) : 0;
 }
 
 bool WindowLoopback() {
@@ -80,7 +84,7 @@ bool WindowLoopback() {
         std::fprintf(stderr, "WGC encrypted window fixture failed at stage %d\n", result);
         return false;
     }
-    std::puts("WGC -> MF H264 UDP/DTLS -> HWND: two layouts, resize, revoke and blank passed.");
+    std::puts("WGC -> MF H264 UDP/DTLS -> HWND: expiry, resume, resize, revoke and blank passed.");
     return true;
 }
 }  // namespace
