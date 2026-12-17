@@ -1430,7 +1430,10 @@ mod tests {
                 driver.stop_pointer(epoch).await.context("first receipt")?;
                 ensure!(tap.observed(receipt));
                 ensure!(driver.is_current(epoch));
-                let ack = driver.release(epoch, None).await.context("renewal release")?;
+                let ack = driver
+                    .release(epoch, None)
+                    .await
+                    .context("renewal release")?;
                 ensure!(ack != ReceiveAck::RecoveryRequired);
                 tokio::time::timeout(std::time::Duration::from_millis(500), async {
                     while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
