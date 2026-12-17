@@ -5,6 +5,8 @@ on:
       - 'labs/virtual-microphone/**'
       - '.github/workflows/virtual-microphone.yml'
       - 'crates/peerglide-platform/src/virtual_microphone.rs'
+      - 'apps/peerglide-desktop/src/microphone_pipe.rs'
+      - 'apps/peerglide-desktop/examples/microphone_pipe.rs'
 permissions:
   contents: read
 jobs:
@@ -29,3 +31,5 @@ jobs:
       - name: Build uninstalled AudioServerPlugIn and exercise its interface in process
         if: runner.os == 'macOS'
         run: bash labs/virtual-microphone/macos.sh
+      - name: Verify private pipes, malformed records and authenticated microphone playout
+        run: python labs/virtual-microphone/verify_pipe.py

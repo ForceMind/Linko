@@ -1,4 +1,6 @@
 //! Audio workers shared by the desktop process and local device adapters.
+pub mod microphone_pipe;
+
 use anyhow::{Context, Result};
 use peerglide_core::audio_playout::{Buffer, Playout, SAMPLES};
 use peerglide_platform::virtual_microphone::{Producer, Submission};

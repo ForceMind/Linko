@@ -191,7 +191,11 @@ static OSStatus readInput(Driver d, ID id, ID stream, UInt32 clientID, UInt32 op
                           const AudioServerPlugInIOCycleInfo *cycle, void *out, void *secondary) {
     if (id != Device || stream != Stream || op != kAudioServerPlugInIOOperationReadInput ||
         !out || frames > LinkoLimit) return kAudioHardwareIllegalOperationError;
+#ifdef LINKO_PIPE_HOST
+    consume(out, frames);
+#else
     LinkoRead(out, frames, NULL, 0, 0, 0);
+#endif
     return users ? 0 : kAudioHardwareNotRunningError;
 }
 static AudioServerPlugInDriverInterface methods = {
