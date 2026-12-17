@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Stop'
+$paired = Join-Path $env:GITHUB_WORKSPACE 'target/debug/examples/paired_media'
+if ($IsWindows) { $paired += '.exe' }
 
 $webrtcOrigin = 'https://webrtc.googlesource.com/src.git'
 $webrtcRevision = '692e07f2cb2f3602af5a8083b695f4f3bc2c9a6f'
@@ -116,6 +118,7 @@ if ($IsWindows) {
     Invoke-Checked $h264Rtp @() | Tee-Object -FilePath (Join-Path $reports 'windows-h264-rtp.txt')
     $h264Peer = Join-Path (Join-Path $source $out) 'linko_rw04_windows_h264_peer.exe'
     Invoke-Checked $h264Peer @() | Tee-Object -FilePath (Join-Path $reports 'windows-h264-peer.txt')
+    Invoke-Checked $paired @($h264Peer)
 }
 
 if ($IsMacOS) {
@@ -124,6 +127,7 @@ if ($IsMacOS) {
     Invoke-Checked (Join-Path (Join-Path $source $out) 'linko_rw04_macos_window') @()
     Add-Content -LiteralPath $report -Value 'Single-window ScreenCaptureKit H.264 encode/decode and rendered AppKit fixture passed.' -Encoding utf8
     Invoke-Checked (Join-Path (Join-Path $source $out) 'linko_rw04_macos_loopback') @()
+    Invoke-Checked $paired @((Join-Path (Join-Path $source $out) 'linko_rw04_macos_loopback'))
     Add-Content -LiteralPath $report -Value 'Loopback UDP/DTLS H.264 video, close, and a fresh ICE connection passed.' -Encoding utf8
     $windowPreview = Join-Path (Join-Path $source $out) 'linko_rw04_macos_window_loopback'
     Invoke-Checked $windowPreview @() |

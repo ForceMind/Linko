@@ -89,12 +89,13 @@ bool WindowLoopback() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     webrtc::WinsockInitializer winsock;
     if (FAILED(MFStartup(MF_VERSION))) return 8;
-    const int result = Run();
-    const bool passed = MfCodecCallbacksPassed() && result == 0 && WindowLoopback();
+    const bool paired = argc == 2 && std::string_view(argv[1]) == "--paired";
+    const int result = paired ? RunPaired() : Run();
+    const bool passed = result == 0 && (paired || (MfCodecCallbacksPassed() && WindowLoopback()));
     const HRESULT stopped = MFShutdown();
     return result == 0 && passed && SUCCEEDED(stopped) ? 0 : 9;
 }
