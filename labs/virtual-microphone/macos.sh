@@ -5,6 +5,7 @@ bundle=LinkoMic.driver/Contents
 mkdir -p "$bundle/MacOS"
 clang -std=c11 -Wall -Werror "$src/pcm_test.c" -o pcm_test
 ./pcm_test
+clang -std=c11 -Wall -Werror -DLINKO_SYNTHETIC_CHECK "$src/pipe_host.c" -framework CoreFoundation -framework CoreAudio -o linko-mic-host
 clang -std=c11 -Wall -Werror -bundle "$src/macos.c" -framework CoreFoundation -framework CoreAudio -o "$bundle/MacOS/LinkoMic"
 clang -std=c11 -Wall -Werror "$src/mac_test.c" -framework CoreFoundation -framework CoreAudio -o mac_test
 type="$(./mac_test "$bundle/MacOS/LinkoMic")"
