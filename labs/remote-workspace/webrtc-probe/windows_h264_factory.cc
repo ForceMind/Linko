@@ -114,14 +114,16 @@ HRESULT Read(IMFTransform* transform, ComPtr<IMFSample>& sample) {
     return status;
 }
 
-HRESULT CopyBytes(IMFSample* sample, std::vector<BYTE>& bytes) {
+HRESULT CopyBytes(IMFSample* sample, std::vector<BYTE>& bytes, DWORD decodedSize = 0) {
     ComPtr<IMFMediaBuffer> buffer;
     MF_TRY(sample->ConvertToContiguousBuffer(&buffer));
     BYTE* data{};
     DWORD size{};
     MF_TRY(buffer->Lock(&data, nullptr, &size));
-    if (size > 0 && size <= 128 * 1024) {
-        const std::span<const BYTE> source(data, size);
+    // Only compressed access units have a 128 KiB limit. The decoder may
+    // allocate trailing padding; copy just the validated NV12 planes.
+    if (decodedSize ? size >= decodedSize : (size > 0 && size <= 128 * 1024)) {
+        const std::span<const BYTE> source(data, decodedSize ? decodedSize : size);
         bytes.assign(source.begin(), source.end());
     }
     MF_TRY(buffer->Unlock());
@@ -403,10 +405,9 @@ class MfDecoder final : public webrtc::VideoDecoder {
             MF_TRY(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &actualWidth, &actualHeight));
             if (actualWidth != kWidth || actualHeight != kHeight) return E_INVALIDARG;
             const UINT32 stride = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, kWidth);
+            if (stride < kWidth || stride > 4096 || stride % 2) return E_INVALIDARG;
             std::vector<BYTE> bytes;
-            MF_TRY(CopyBytes(output.Get(), bytes));
-            if (stride < kWidth || stride > 4096 || bytes.size() < stride * kHeight * 3 / 2)
-                return E_INVALIDARG;
+            MF_TRY(CopyBytes(output.Get(), bytes, stride * kHeight * 3 / 2));
             const std::span<const BYTE> nv12(bytes);
             auto pixels = webrtc::I420Buffer::Create(kWidth, kHeight);
             if (libyuv::NV12ToI420(nv12.data(), stride,
