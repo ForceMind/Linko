@@ -1,0 +1,196 @@
+use super::{Control, State};
+use anyhow::{ensure, Context, Result};
+use peerglide_transport::{data::PeerPin, viewing::Listener, viewing::Window, Identity};
+use sha2::{Digest, Sha256};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+
+const FRAME: usize = 640 * 480 * 4;
+const START: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(600);
+const PICKER: Option<&str> = option_env!("LINKO_WINDOW_PICKER_SHA256");
+const MEDIA: Option<&str> = option_env!("LINKO_WINDOW_LIVE_SHA256");
+const DLL: Option<&str> = option_env!("LINKO_WGC_SHA256");
+
+pub(super) fn available() -> bool {
+    PICKER.is_some() && MEDIA.is_some() && (!cfg!(windows) || DLL.is_some())
+}
+
+fn verified(name: &str, hash: Option<&str>) -> Result<std::path::PathBuf> {
+    use std::fmt::Write as _;
+    let expected = hash.context("window component unavailable")?;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let path = exe.parent().context("missing directory")?.join(name);
+    ensure!(path.is_file() && !path.is_symlink() && path.canonicalize()? == path);
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(std::fs::read(&path)?) {
+        write!(hex, "{byte:02x}")?;
+    }
+    ensure!(hex == expected, "window component mismatch");
+    Ok(path)
+}
+
+fn spawn(name: &str, hash: Option<&str>, media: bool) -> Result<Child> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let mut command = Command::new(verified(&name, hash)?);
+    if media {
+        if cfg!(windows) {
+            verified("linko_wgc.dll", DLL)?;
+        }
+        command.arg("--paired");
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    Ok(command
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
+struct Media {
+    child: Child,
+    input: tokio::process::ChildStdin,
+    output: tokio::process::ChildStdout,
+}
+
+impl Media {
+    async fn start(ip: Ipv4Addr, sending: bool) -> Result<Self> {
+        let mut child = spawn("linko-window-live", MEDIA, true)?;
+        let mut input = child.stdin.take().context("missing control")?;
+        let output = child.stdout.take().context("missing output")?;
+        let role = if sending { 0x51575053 } else { 0x51575056 };
+        input.write_u32_le(role).await?;
+        input.write_u32_le(ip.into()).await?;
+        input.flush().await?;
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    async fn describe(&mut self) -> Result<Vec<u8>> {
+        let length = self.output.read_u32_le().await? as usize;
+        ensure!((1..=32768).contains(&length));
+        let mut data = vec![0; length];
+        self.output.read_exact(&mut data).await?;
+        Ok(data)
+    }
+
+    async fn apply(&mut self, data: &[u8]) -> Result<()> {
+        ensure!((1..=32768).contains(&data.len()));
+        self.input.write_u32_le(data.len() as u32).await?;
+        self.input.write_all(data).await?;
+        self.input.flush().await?;
+        Ok(())
+    }
+}
+
+pub(super) struct Session {
+    pub identity: Identity,
+    pub peer: PeerPin,
+    pub target: SocketAddr,
+    pub controls: mpsc::Receiver<Control>,
+    pub state: watch::Sender<State>,
+    pub frames: watch::Sender<Option<(Instant, Vec<u8>)>>,
+}
+
+impl Session {
+    pub async fn run(mut self, sending: bool) -> Result<()> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.connect(self.target)?;
+        let SocketAddr::V4(local) = socket.local_addr()? else {
+            anyhow::bail!("IPv4 required");
+        };
+        let ip = *local.ip();
+        drop(socket);
+        let port = if sending { 0 } else { self.target.port() };
+        let listener = Listener::bind((ip, port).into(), &self.identity, self.peer, LIMIT).await?;
+        if sending {
+            let mut picker = spawn("linko-window-picker", PICKER, false)?;
+            let mut selection = picker.stdin.take().context("missing picker")?;
+            let mut capture = picker.stdout.take().context("missing capture")?;
+            let names = timeout(Duration::from_secs(60), async {
+                let count = capture.read_u8().await?;
+                ensure!((1..=128).contains(&count));
+                let mut items = Vec::new();
+                for _ in 0..count {
+                    let length = capture.read_u16_le().await? as usize;
+                    ensure!((1..=1024).contains(&length));
+                    let mut name = vec![0; length];
+                    capture.read_exact(&mut name).await?;
+                    items.push(String::from_utf8(name)?);
+                }
+                Ok::<_, anyhow::Error>(items)
+            })
+            .await??;
+            let count = names.len();
+            self.state.send_replace(State::Pick(names));
+            let Some(Control::Select(index)) = self.controls.recv().await else {
+                anyhow::bail!("selection cancelled");
+            };
+            ensure!((index as usize) < count);
+            self.state.send_replace(State::Waiting);
+            let mut media = Media::start(ip, true).await?;
+            let offer = timeout(START, media.describe()).await??;
+            let (view, answer) = listener.invite(self.target, Window::fresh(), &offer).await?;
+            timeout(START, media.apply(&answer)).await??;
+            selection.write_u8(index).await?;
+            selection.flush().await?;
+            self.state.send_replace(State::Sharing);
+            tokio::select! {
+                biased;
+                _ = view.ended() => Ok(()),
+                _ = picker.wait() => anyhow::bail!("window closed"),
+                _ = media.child.wait() => anyhow::bail!("media ended"),
+                _ = tokio::io::copy(&mut capture, &mut media.input) => anyhow::bail!("capture ended"),
+            }
+        } else {
+            self.state.send_replace(State::Listening);
+            let request = listener.incoming().await?;
+            self.state.send_replace(State::Invited);
+            tokio::select! {
+                biased;
+                _ = request.ended() => anyhow::bail!("invitation ended"),
+                reply = self.controls.recv() => ensure!(matches!(reply, Some(Control::Accept))),
+            }
+            self.state.send_replace(State::Starting);
+            let mut media = Media::start(ip, false).await?;
+            let decoder = &mut media;
+            let view = request
+                .accept(|offer| async move {
+                    decoder.apply(&offer).await?;
+                    Ok(decoder.describe().await?.into())
+                })
+                .await?;
+            let mut wait = START;
+            loop {
+                let mut frame = vec![0; FRAME];
+                tokio::select! {
+                    biased;
+                    _ = view.ended() => return Ok(()),
+                    _ = media.child.wait() => anyhow::bail!("media ended"),
+                    result = timeout(wait, media.output.read_exact(&mut frame)) => {
+                        result??;
+                        for pixel in frame.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                            pixel[3] = 255;
+                        }
+                        self.frames.send_replace(Some((Instant::now(), frame)));
+                        if wait == START {
+                            self.state.send_replace(State::Watching);
+                        }
+                        wait = Duration::from_secs(2);
+                    }
+                }
+            }
+        }
+    }
+}

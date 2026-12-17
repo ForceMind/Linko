@@ -20,6 +20,8 @@ serde.workspace = true
 serde_json.workspace = true
 if-addrs = "=0.15.0"
 blake3.workspace = true
+sha2 = "0.11"
+tokio = { workspace = true, features = ["process"] }
 peerglide-actions.workspace = true
 peerglide-discovery.workspace = true
 peerglide-transport.workspace = true
