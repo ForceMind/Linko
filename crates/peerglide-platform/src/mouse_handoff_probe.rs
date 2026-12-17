@@ -13,6 +13,8 @@ const HANDOFF_IDLE_MS: u64 = 500;
 /// driver deadlines, permission checks and recovery remain on their own clock.
 #[derive(Default)]
 pub(super) struct Probe {
+    #[cfg(target_os = "macos")]
+    pub(super) pointer_max_us: [AtomicU64; 5],
     now_ms: AtomicU64,
     last_motion_ms: AtomicU64,
     dragging: AtomicBool,
