@@ -1,6 +1,10 @@
 use super::{Control, State};
 use anyhow::{ensure, Context, Result};
-use peerglide_transport::{data::PeerPin, viewing::Listener, viewing::Window, Identity};
+use peerglide_transport::{
+    data::PeerPin,
+    viewing::{Listener, Retirement, Window},
+    Identity,
+};
 use sha2::{Digest, Sha256};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::process::Stdio;
@@ -103,7 +107,7 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub async fn run(mut self, sending: bool) -> Result<()> {
+    pub async fn run(mut self, sending: bool, retirement: &mut Option<Retirement>) -> Result<()> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.connect(self.target)?;
         let SocketAddr::V4(local) = socket.local_addr()? else {
@@ -113,6 +117,7 @@ impl Session {
         drop(socket);
         let port = if sending { 0 } else { self.target.port() };
         let listener = Listener::bind((ip, port).into(), &self.identity, self.peer, LIMIT).await?;
+        *retirement = Some(listener.retirement());
         if sending {
             let mut picker = spawn("linko-window-picker", PICKER, false)?;
             let mut selection = picker.stdin.take().context("missing picker")?;
@@ -228,7 +233,7 @@ mod tests {
             state,
             frames,
         };
-        let watching = tokio::spawn(viewer.run(false));
+        let watching = tokio::spawn(async move { viewer.run(false, &mut None).await });
         status.wait_for(|s| matches!(s, State::Listening)).await?;
         let (select, controls) = mpsc::channel(1);
         let (state, mut picker) = watch::channel(State::Starting);
@@ -240,7 +245,7 @@ mod tests {
             state,
             frames: watch::channel(None).0,
         };
-        let sharing = tokio::spawn(source.run(true));
+        let sharing = tokio::spawn(async move { source.run(true, &mut None).await });
         let index = {
             let list = picker.wait_for(|s| matches!(s, State::Pick(_))).await?;
             let State::Pick(names) = &*list else {

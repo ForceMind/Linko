@@ -49,6 +49,17 @@ pub struct Listener {
     deadline: Instant,
 }
 
+/// Keeps only the endpoint driver alive while a private runtime is shutting
+/// down. No media session, approval or stream can be acquired from this handle.
+pub struct Retirement(Endpoint);
+
+impl Retirement {
+    pub async fn finish(self) {
+        self.0.close(0u8.into(), b"view ended");
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.0.wait_idle()).await;
+    }
+}
+
 impl Listener {
     pub async fn bind(
         addr: SocketAddr,
@@ -74,6 +85,10 @@ impl Listener {
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.endpoint.local_addr()?)
+    }
+
+    pub fn retirement(&self) -> Retirement {
+        Retirement(self.endpoint.clone())
     }
 
     /// Called by the source after the user explicitly selects one window.

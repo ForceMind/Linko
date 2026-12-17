@@ -109,11 +109,14 @@ def native_check(folder):
     child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]])
     try:
         time.sleep(2)
-        result = subprocess.run([test, "native_window_round_trip", "--nocapture"],
+        result = subprocess.run([test, "native_window_round_trip", "--nocapture", "--test-threads=1"],
                                 cwd=helpers, env=env, stdout=subprocess.PIPE,
-                                check=True, timeout=75)
+                                check=True, timeout=125)
         if b"both colors and remote stop passed" not in result.stdout:
             raise RuntimeError("native capture check did not exercise both colors")
+        if b"App receiver cleared live texture and source retired" not in result.stdout:
+            raise RuntimeError("missing application receiver stop evidence")
+        print("App receiver cleared live texture and source retired.")
         print("Native selection, paired video, both colors and remote stop passed.")
     finally:
         child.terminate()

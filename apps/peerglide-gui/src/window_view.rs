@@ -66,14 +66,18 @@ impl Panel {
 
 impl App {
     fn begin_view(&mut self, sending: bool) -> Result<()> {
-        anyhow::ensure!(session::available() && self.window_view.job.is_none());
-        let (pin, identity, cert) = data_access::Pin::load(self)?;
         let target = data_access::default_target(self, 24879)
             .filter(|addr| match addr.ip() {
                 std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
                 _ => false,
             })
             .context("请先连接局域网设备")?;
+        self.start_window_job(sending, target)
+    }
+
+    fn start_window_job(&mut self, sending: bool, target: std::net::SocketAddr) -> Result<()> {
+        anyhow::ensure!(session::available() && self.window_view.job.is_none());
+        let (pin, identity, cert) = data_access::Pin::load(self)?;
         let (controls, commands) = mpsc::channel(1);
         let (state, status) = watch::channel(State::Starting);
         let (frames, pixels) = watch::channel(None);
@@ -96,15 +100,19 @@ impl App {
                 else {
                     return;
                 };
+                let mut retirement = None;
                 let ok = runtime.block_on(async {
                     tokio::select! {
                         biased;
                         _ = cancelled => true,
                         _ = tokio::time::sleep(Duration::from_secs(600)) => true,
-                        result = session.run(sending) => result.is_ok(),
+                        result = session.run(sending, &mut retirement) => result.is_ok(),
                     }
                 });
                 let _ = finish.send(ok);
+                if let Some(endpoint) = retirement {
+                    runtime.block_on(endpoint.finish());
+                }
             })?;
         self.window_view.failed = false;
         self.window_view.job = Some(Job {
@@ -251,6 +259,90 @@ impl App {
 mod tests {
     use super::*;
     use crate::Identity;
+
+    fn wait_for_panel(
+        app: &mut App,
+        ctx: &egui::Context,
+        ready: impl Fn(&Panel) -> bool,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll_window_view(ctx);
+            if ready(&app.window_view) {
+                return Ok(());
+            }
+            anyhow::ensure!(app.window_view.active(), "window job ended early");
+            anyhow::ensure!(Instant::now() < deadline, "window panel timeout");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn native_window_round_trip_receiver_stop() -> Result<()> {
+        if !session::available() {
+            return Ok(());
+        }
+        let title = std::env::var("LINKO_OWNED_TEST_WINDOW")?;
+        let left = crate::tests::Fixture::new()?;
+        let right = crate::tests::Fixture::new()?;
+        let mut source = App::load(left.path.clone());
+        let mut viewer = App::load(right.path.clone());
+        let a = Identity::create(&source.identity_dir())?;
+        let b = Identity::create(&viewer.identity_dir())?;
+        for (app, peer) in [(&mut source, &b), (&mut viewer, &a)] {
+            std::fs::write(app.dir.join("trusted-peer.crt.der"), &peer.certificate)?;
+            app.config.fingerprint = Some(peer.fingerprint());
+            app.page = Page::Sharing;
+        }
+        let ctx = egui::Context::default();
+        let target = "127.0.0.1:24880".parse()?;
+        viewer.start_window_job(false, target)?;
+        wait_for_panel(&mut viewer, &ctx, |panel| {
+            panel
+                .job
+                .as_ref()
+                .is_some_and(|job| matches!(*job.state.borrow(), State::Listening))
+        })?;
+        source.start_window_job(true, target)?;
+        wait_for_panel(&mut source, &ctx, |panel| {
+            panel
+                .job
+                .as_ref()
+                .is_some_and(|job| matches!(*job.state.borrow(), State::Pick(_)))
+        })?;
+        {
+            let job = source.window_view.job.as_ref().context("missing picker")?;
+            let state = job.state.borrow();
+            let State::Pick(names) = &*state else {
+                anyhow::bail!("picker disappeared");
+            };
+            let index = names.iter().position(|n| n == &title).context("fixture")?;
+            anyhow::ensure!(job.controls.try_send(Control::Select(index as u8)).is_ok());
+        }
+        wait_for_panel(&mut viewer, &ctx, |panel| {
+            panel
+                .job
+                .as_ref()
+                .is_some_and(|job| matches!(*job.state.borrow(), State::Invited))
+        })?;
+        assert!(viewer.window_view.image.is_none());
+        let job = viewer.window_view.job.as_ref().context("missing invite")?;
+        anyhow::ensure!(job.controls.try_send(Control::Accept).is_ok());
+        wait_for_panel(&mut viewer, &ctx, |panel| panel.image.is_some())?;
+        assert!(source.window_view.active());
+        let stopped = Instant::now();
+        viewer.window_view.stop();
+        assert!(!viewer.window_view.active() && viewer.window_view.image.is_none());
+        wait_for_panel(&mut source, &ctx, |panel| !panel.active())?;
+        assert!(stopped.elapsed() < Duration::from_secs(2));
+        assert!(!source.window_view.failed);
+        drop(viewer);
+        drop(source);
+        left.close()?;
+        right.close()?;
+        println!("App receiver cleared live texture and source retired.");
+        Ok(())
+    }
 
     #[test]
     fn terminal_paths_drop_the_texture_and_reject_late_frames() -> Result<()> {
