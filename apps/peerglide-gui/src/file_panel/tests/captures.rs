@@ -25,6 +25,8 @@ const SHOTS: &[&str] = &[
     "peerglide-clipboard-consent-preview-compact.png",
     "peerglide-workspace-permissions-paired-compact.png",
     "peerglide-workspace-permissions-handoff-compact.png",
+    "peerglide-sharing-files.png",
+    "peerglide-sharing-overview-compact.png",
 ];
 
 struct Peer {
@@ -198,6 +200,8 @@ fn capture_file_settings_and_recovery_review() -> Result<()> {
                     anyhow::ensure!(!sender.app.config.shared_keyboard);
                     anyhow::ensure!(sender.app.child.is_none());
                 }
+                11 => sender.app.navigate_to(Page::Transfers),
+                12 => sender.app.navigate_to(Page::Sharing),
                 _ => {}
             }
             last = Some(index);

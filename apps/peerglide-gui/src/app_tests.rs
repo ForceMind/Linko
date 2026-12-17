@@ -557,6 +557,7 @@ fn full_desktop_and_dialogs_render_without_starting_workers_or_exporting_samples
         Page::Home,
         Page::Devices,
         Page::GestureLab,
+        Page::Sharing,
         Page::Transfers,
         Page::Clipboard,
         Page::Shortcuts,

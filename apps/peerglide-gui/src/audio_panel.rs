@@ -320,6 +320,12 @@ impl Panel {
         Ok(())
     }
 
+    pub(super) fn select_microphone(&mut self) {
+        if !self.is_active() {
+            self.source = Source::Microphone;
+        }
+    }
+
     pub(super) fn ui(&mut self, app: &mut App, ui: &mut egui::Ui) {
         let running = self.is_active();
         let paired = data_access::ready(app);

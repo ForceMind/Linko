@@ -46,6 +46,7 @@ mod resource_check;
 mod route_plan;
 #[cfg(any(windows, target_os = "macos"))]
 mod route_projection;
+mod sharing_ui;
 mod shell_ui;
 mod visual_assets;
 #[cfg(all(test, target_os = "linux"))]
@@ -304,6 +305,7 @@ enum SetupStep {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Home,
+    Sharing,
     Devices,
     Displays,
     Transfers,
