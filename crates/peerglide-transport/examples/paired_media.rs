@@ -4,6 +4,7 @@ use peerglide_transport::{
     viewing::{Listener, Window},
     Identity,
 };
+use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -130,9 +131,36 @@ async fn exchange(mut source: Pipes, viewer_pipes: Option<Pipes>) -> Result<()> 
     Ok(())
 }
 
+fn verified(name: &str, expected: &str) -> Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let path = exe.parent().context("missing media directory")?.join(name);
+    ensure!(path.is_file() && !path.is_symlink() && path.canonicalize()? == path);
+    let digest = Sha256::digest(std::fs::read(&path)?);
+    ensure!(format!("{digest:x}") == expected, "media digest mismatch");
+    Ok(path)
+}
+
+fn program() -> Result<std::ffi::OsString> {
+    let mut args = std::env::args_os().skip(1);
+    let arg = args.next().context("missing probe or --self-check")?;
+    ensure!(args.next().is_none());
+    let Some(hash) = option_env!("LINKO_MEDIA_SHA256") else {
+        return Ok(arg);
+    };
+    ensure!(arg == "--self-check");
+    let name = if cfg!(windows) {
+        let dll = option_env!("LINKO_WGC_SHA256").context("missing capture digest")?;
+        verified("linko_wgc.dll", dll)?;
+        "linko-media-worker.exe"
+    } else {
+        "linko-media-worker"
+    };
+    Ok(verified(name, hash)?.into_os_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let probe = std::env::args_os().nth(1).context("missing probe")?;
+    let probe = program()?;
     for split in [false, true] {
         let mut encoder = Worker::start(&probe)?;
         let mut decoder = split.then(|| Worker::start(&probe)).transpose()?;
