@@ -1,17 +1,16 @@
 //! One explicitly authorized audio receiver with local output ownership.
 use anyhow::{Context, Result};
-use peerglide_core::audio_playout::{Buffer, Playout, SAMPLES};
+use peerglide_desktop::drive;
 #[cfg(any(windows, target_os = "macos", test))]
 use peerglide_transport as transport;
 use peerglide_transport::audio;
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 
 #[cfg(any(windows, target_os = "macos"))]
 use std::{net::SocketAddr, path::Path};
 
 #[cfg(any(windows, target_os = "macos"))]
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
-const PERIOD: Duration = Duration::from_millis(5);
 
 #[cfg(target_os = "macos")]
 use peerglide_platform::macos_audio as native;
@@ -180,52 +179,10 @@ pub(super) fn open_player(device: Option<&str>) -> Result<native::Player> {
     native::Player::open_after_explicit_consent(device)
 }
 
-async fn drive<F>(
-    session: &audio::Session,
-    stop: F,
-    mut submit: impl FnMut(&[i16; SAMPLES]) -> Result<bool>,
-) -> Result<()>
-where
-    F: Future<Output = std::io::Result<()>>,
-{
-    let mut buffer = Buffer::default();
-    let epoch = buffer
-        .start()
-        .context("audio output generation exhausted")?;
-    let mut output = [0; SAMPLES];
-    let mut started = false;
-    let mut tick = tokio::time::interval(PERIOD);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let incoming = session.receive();
-    tokio::pin!(stop);
-    tokio::pin!(incoming);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut stop => {
-                buffer.stop();
-                return result.map_err(Into::into);
-            }
-            _ = tick.tick() => {
-                let playout = buffer.render(epoch, &mut output);
-                started |= playout == Playout::Audio;
-                if started {
-                    session.check_playback()?;
-                    submit(&output)?;
-                }
-            }
-            frame = &mut incoming => {
-                let frame = frame?;
-                buffer.push(epoch, frame);
-                incoming.set(session.receive());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peerglide_core::audio_playout::SAMPLES;
     use peerglide_protocol::audio::Frame;
     use tokio::sync::oneshot;
 
