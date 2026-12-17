@@ -28,6 +28,7 @@ pub mod layout_binding;
 pub mod layout_reservation;
 pub mod pairing;
 pub mod trusted_listener;
+pub mod viewing;
 
 pub struct Identity {
     pub certificate: Vec<u8>,
@@ -253,7 +254,7 @@ fn transport(alpn: &[u8]) -> Arc<quinn::TransportConfig> {
         let frame = peerglide_protocol::audio::FRAME_BYTES;
         t.datagram_receive_buffer_size(Some(16 * frame));
         t.datagram_send_buffer_size(4 * frame);
-    } else if alpn == data::ALPN || alpn == layout_reservation::ALPN {
+    } else if alpn == data::ALPN || alpn == layout_reservation::ALPN || alpn == viewing::ALPN {
         t.datagram_receive_buffer_size(None);
         t.datagram_send_buffer_size(0);
     } else {
