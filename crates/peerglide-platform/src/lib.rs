@@ -775,6 +775,10 @@ impl CaptureGate {
     #[cfg(any(windows, target_os = "macos"))]
     fn leave_receiving(&self, epoch: CaptureEpoch, force: bool) -> bool {
         let old = self.0.control.load(Ordering::Acquire);
+        self.leave_receiving_from(epoch, force, old)
+    }
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn leave_receiving_from(&self, epoch: CaptureEpoch, force: bool, old: u64) -> bool {
         if old & (RECEIVING | STOPPED | IN_CALLBACK) != RECEIVING || self.epoch_from(old) != epoch {
             return false;
         }
@@ -2301,6 +2305,25 @@ mod tests {
             "checking a completed SDK call never advances the original observation"
         );
     }
+    #[test]
+    fn stopping_between_retirement_read_and_publish_preserves_local_recovery() {
+        for force in [false, true] {
+            let gate = CaptureGate::default();
+            let pair = receive_driver::channel(1, Arc::new(|| {}), Some(&gate));
+            let (driver, _engine) = pair.unwrap();
+            let epoch = gate.publish_mode(RECEIVING).unwrap();
+            let word = gate.0.control.load(Ordering::Acquire);
+            driver.control().request_stop();
+            assert!(gate.leave_receiving_from(epoch, force, word));
+            assert!(matches!(gate.route(), Some(CaptureRoute::Local(_))));
+            let current = gate.0.control.load(Ordering::Acquire);
+            assert_ne!(current & ADMISSIONS_CLOSED, 0);
+            assert!(gate.publish_mode(RECEIVING).is_none());
+            assert!(!gate.try_activate());
+            assert!(!gate.leave_receiving_from(epoch, force, word));
+        }
+    }
+
     #[test]
     fn receiving_is_a_distinct_atomic_mode_and_disable_cannot_remove_protection() {
         let gate = CaptureGate::default();
