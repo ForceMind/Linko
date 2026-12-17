@@ -964,9 +964,10 @@ fn receive_global_pointer(
                 let Some(probe) = gate.and_then(|g| g.0.mouse_handoff_probe.get()) else {
                     return;
                 };
-                for (max, pair) in probe.pointer_max_us.iter().zip(times.windows(2)) {
+                for (index, pair) in times.windows(2).enumerate() {
                     let elapsed = pair[1].duration_since(pair[0]).as_micros() as u64;
-                    max.fetch_max(elapsed, Ordering::Relaxed);
+                    probe.pointer_max_us[index].fetch_max(elapsed, Ordering::Relaxed);
+                    probe.pointer_last_us[index].store(elapsed, Ordering::Relaxed);
                 }
             });
         }
@@ -1411,6 +1412,45 @@ mod tests {
         Ok(())
     }
 
+    async fn check_renewals(driver: &mut ReceiveDriver, observer: &CaptureGate) -> Result<()> {
+        let tap = observer.0.pointer_receipt.get().context("missing tap")?;
+        let mut previous = None;
+        for round in 1..=16 {
+            let result: Result<()> = async {
+                let epoch = driver.begin().await.context("renewal begin")?;
+                ensure!(tap.latest(epoch).is_none());
+                let x = if round % 2 == 0 { 0.55 } else { 0.45 };
+                let point = ReceivePoint { x, y: 0.5 };
+                let ack = driver.pointer(epoch, point).await.context("first move")?;
+                ensure!(ack == ReceiveAck::Submitted);
+                if let Some(old) = previous {
+                    ensure!(driver.pointer(old, point).await == Err(ReceiveError::Stale));
+                }
+                let receipt = tap.latest(epoch).context("missing first ordinal")?;
+                driver.stop_pointer(epoch).await.context("first receipt")?;
+                ensure!(tap.observed(receipt));
+                ensure!(driver.is_current(epoch));
+                let ack = driver
+                    .release(epoch, None)
+                    .await
+                    .context("renewal release")?;
+                ensure!(ack != ReceiveAck::RecoveryRequired);
+                tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                    while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
+                        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                    }
+                })
+                .await
+                .context("renewal retirement")?;
+                previous = Some(epoch);
+                Ok(())
+            }
+            .await;
+            result.with_context(|| format!("renewal round {round}"))?;
+        }
+        Ok(())
+    }
+
     async fn hosted_pointer_probes(mapped: bool) -> Result<()> {
         let gate = CaptureGate::default();
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
@@ -1487,6 +1527,11 @@ mod tests {
                 &mut std::io::stdout().lock(),
                 format!("macOS pointer tap receipt: mapped={mapped} last_observed=true old_epoch_rejected=true stopped=true\n").as_bytes(),
             )?;
+            check_renewals(&mut driver, &observer).await?;
+            std::io::Write::write_all(
+                &mut std::io::stdout().lock(),
+                format!("macOS first move receipts: mapped={mapped} rounds=16\n").as_bytes(),
+            )?;
             if mapped {
                 return Ok(());
             }
@@ -1511,6 +1556,11 @@ mod tests {
         }
         .await;
         let shutdown = session.shutdown();
+        if result.is_err() {
+            let stages = probe.pointer_last_us.each_ref();
+            let last = stages.map(|v| v.load(Ordering::Relaxed));
+            eprintln!("macOS last completed pointer stages_us: {last:?}");
+        }
         let peaks = probe.pointer_max_us.each_ref();
         let [display, create, prepare, post, release] = peaks.map(|v| v.load(Ordering::Relaxed));
         std::io::Write::write_all(
