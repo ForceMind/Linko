@@ -136,7 +136,12 @@ fn verified(name: &str, expected: &str) -> Result<std::path::PathBuf> {
     let path = exe.parent().context("missing media directory")?.join(name);
     ensure!(path.is_file() && !path.is_symlink() && path.canonicalize()? == path);
     let digest = Sha256::digest(std::fs::read(&path)?);
-    ensure!(format!("{digest:x}") == expected, "media digest mismatch");
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(hex, "{byte:02x}")?;
+    }
+    ensure!(hex == expected, "media digest mismatch");
     Ok(path)
 }
 
