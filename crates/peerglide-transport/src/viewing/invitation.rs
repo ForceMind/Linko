@@ -119,9 +119,8 @@ mod tests {
             let viewer = Listener::bind(addr, &b, a.certificate.clone().into(), WAIT).await?;
             let target = viewer.local_addr()?;
             let offer = fixture(OFFER);
-            let sender = tokio::spawn(async move {
-                source.invite(target, Window::fresh(), &offer).await
-            });
+            let sender =
+                tokio::spawn(async move { source.invite(target, Window::fresh(), &offer).await });
             let request = viewer.incoming().await?;
             ensure!(!sender.is_finished());
             match mode {
