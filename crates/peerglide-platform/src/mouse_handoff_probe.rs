@@ -15,6 +15,8 @@ const HANDOFF_IDLE_MS: u64 = 500;
 pub(super) struct Probe {
     #[cfg(target_os = "macos")]
     pub(super) pointer_max_us: [AtomicU64; 5],
+    #[cfg(target_os = "macos")]
+    pub(super) pointer_last_us: [AtomicU64; 5],
     now_ms: AtomicU64,
     last_motion_ms: AtomicU64,
     dragging: AtomicBool,
