@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use quinn::{Connection, RecvStream, SendStream};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::{timeout_at, Instant};
 
 const LIFETIME: Duration = Duration::from_secs(5);
@@ -125,6 +126,10 @@ pub async fn announce(
     hover: Hover,
 ) -> Result<Pending> {
     let channel = Channel::new(link, input, pin, hover)?;
+    negotiate(channel).await
+}
+
+async fn negotiate(channel: Channel) -> Result<Pending> {
     let exchange = async {
         let (mut tx, mut rx) = channel.link.open_bi().await?;
         require_first(&tx, &rx)?;
@@ -134,10 +139,39 @@ pub async fn announce(
     };
     let (tx, rx) = tokio::select! {
         biased;
-        _ = input.closed() => anyhow::bail!("input ended"),
+        _ = channel.input.closed() => anyhow::bail!("input ended"),
         result = timeout_at(channel.deadline, exchange) => result??,
     };
     Ok(Pending { channel, tx, rx })
+}
+
+/// The local owner drops the receiver on early button-up or leaving the edge.
+/// Only a peer READY produces a one-shot release handle. Never queue a release
+/// while negotiating or carry it across a reconnect.
+pub async fn track_hover(
+    link: Connection,
+    input: &Connection,
+    pin: &[u8],
+    hover: Hover,
+    mut ready: oneshot::Sender<oneshot::Sender<Hover>>,
+) -> Result<Released> {
+    let channel = Channel::new(link, input, pin, hover)?;
+    let pending = tokio::select! {
+        biased;
+        _ = ready.closed() => anyhow::bail!("hover cancelled before readiness"),
+        result = negotiate(channel) => result?,
+    };
+    let (release, dropped) = oneshot::channel();
+    ready
+        .send(release)
+        .map_err(|_| anyhow::anyhow!("hover ended"))?;
+    let current = tokio::select! {
+        biased;
+        _ = pending.channel.input.closed() => anyhow::bail!("input ended"),
+        _ = pending.channel.link.closed() => anyhow::bail!("target ended"),
+        result = timeout_at(pending.channel.deadline, dropped) => result??,
+    };
+    pending.release(current).await
 }
 
 impl Pending {
@@ -211,6 +245,57 @@ mod tests {
         let incoming = server.accept().await.unwrap();
         let (a, b) = tokio::try_join!(connecting, incoming.into_future())?;
         Ok((a, b))
+    }
+
+    #[tokio::test]
+    async fn live_hover_requires_ready_and_cancels_on_either_side() -> Result<()> {
+        let a = Identity::generate()?;
+        let b = Identity::generate()?;
+        let bind = "127.0.0.1:0".parse()?;
+        let left = crate::endpoint(bind, &a, &b.certificate)?;
+        let right = crate::endpoint(bind, &b, &a.certificate)?;
+        let src = layout_reservation::endpoint(bind, &a, &b.certificate)?;
+        let dst = layout_reservation::endpoint(bind, &b, &a.certificate)?;
+        let hover = Hover {
+            format: Format::File,
+            drag_generation: 1,
+            layout_generation: 2,
+        };
+        for case in ["early", "leave", "target", "input", "layout"] {
+            let (input, peer) = pair(&left, &right).await?;
+            let (x, y) = pair(&src, &dst).await?;
+            let (notify, ready) = oneshot::channel();
+            let source = track_hover(x, &input, &b.certificate, hover, notify);
+            let target = await_drop(y.clone(), &peer, &a.certificate, hover, || Some(hover));
+            let owner = async {
+                if case == "early" {
+                    drop(ready);
+                    return Ok::<_, anyhow::Error>(());
+                }
+                let mut release = ready.await?;
+                match case {
+                    "leave" => drop(release),
+                    "target" => {
+                        y.close(0u8.into(), b"cancel");
+                        tokio::time::timeout(LIFETIME, release.closed()).await?;
+                    }
+                    "input" => {
+                        input.close(0u8.into(), b"stop");
+                        tokio::time::timeout(LIFETIME, release.closed()).await?;
+                    }
+                    _ => {
+                        let mut changed = hover;
+                        changed.layout_generation += 1;
+                        ensure!(release.send(changed).is_ok());
+                    }
+                }
+                Ok(())
+            };
+            let (sent, received, local) = tokio::join!(source, target, owner);
+            local?;
+            ensure!(sent.is_err() && received.is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test]

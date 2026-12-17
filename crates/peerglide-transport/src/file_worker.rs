@@ -744,12 +744,14 @@ mod tests {
                 drag_generation: 1,
                 layout_generation: 2,
             };
-            let send = async {
-                let pending = drag_intent::announce(x, &input, &b.certificate, hover).await?;
-                pending.release(hover).await
+            let (notify, ready) = oneshot::channel();
+            let send = drag_intent::track_hover(x, &input, &b.certificate, hover, notify);
+            let release = async {
+                ensure!(ready.await?.send(hover).is_ok());
+                Ok::<_, anyhow::Error>(())
             };
             let receive = drag_intent::await_drop(y, &peer, &a.certificate, hover, || Some(hover));
-            let (sent, received) = tokio::try_join!(send, receive)?;
+            let (sent, received, ()) = tokio::try_join!(send, receive, release)?;
             let pin = b.certificate.clone();
             let mut receiver = start_drop(
                 Request::Receive {
