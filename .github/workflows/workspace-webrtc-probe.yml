@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'labs/remote-workspace/webrtc-probe/**'
+      - 'crates/peerglide-transport/examples/paired_media.rs'
       - '.github/workflows/workspace-webrtc-probe.yml'
 permissions:
   contents: read
@@ -71,6 +72,8 @@ jobs:
             }
             Write-Host "Verified Windows SDK file: $path"
           }
+      - name: Build the authenticated signaling fixture
+        run: cargo build --locked -p peerglide-transport --example paired_media
       - name: Build and run a pinned WebRTC VideoFrame probe
         shell: pwsh
         run: ./labs/remote-workspace/webrtc-probe/build.ps1

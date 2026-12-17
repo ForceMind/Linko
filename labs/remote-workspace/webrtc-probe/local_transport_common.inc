@@ -11,6 +11,12 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #ifdef LINKO_RW04_MF_H264
 #include "api/video_codecs/h264_profile_level_id.h"
@@ -397,6 +403,20 @@ bool RejectsViewingSubstitutions(webrtc::SdpType type, const std::string& sdp,
            !ParseVerifiedDescription(type, extra_media, expected);
 }
 
+// Only the isolated child launched by paired_media enables this path. Never
+// write a description to a terminal or to the normal probe report.
+bool paired_fixture = false;
+
+bool ExchangeDescription(std::string& sdp) {
+    if (sdp.empty() || sdp.size() > 32768) return false;
+    uint32_t size = static_cast<uint32_t>(sdp.size());
+    if (std::fwrite(&size, sizeof(size), 1, stdout) != 1 ||
+        std::fwrite(sdp.data(), 1, size, stdout) != size || std::fflush(stdout) != 0 ||
+        std::fread(&size, sizeof(size), 1, stdin) != 1 || !size || size > 32768) return false;
+    sdp.assign(size, '\0');
+    return std::fread(sdp.data(), 1, size, stdin) == size;
+}
+
 bool Describe(webrtc::Thread& signaling, Endpoint& from, Endpoint& to,
               webrtc::SdpType type, std::string& sdp, bool check_substitutions) {
     auto pending = webrtc::make_ref_counted<NewDescription>();
@@ -438,6 +458,7 @@ bool Describe(webrtc::Thread& signaling, Endpoint& from, Endpoint& to,
         std::fputs("loopback: viewing description substitution checks failed\n", stderr);
         return false;
     }
+    if (paired_fixture && !ExchangeDescription(sdp)) return false;
     auto remote_description = ParseVerifiedDescription(type, sdp, *expected);
     if (!remote_description) {
         return false;
@@ -626,6 +647,21 @@ std::string IceUser(const std::string& sdp) {
     }
     const auto start = at + sizeof(leader) - 1;
     return sdp.substr(start, sdp.find_first_of("\r\n", start) - start);
+}
+
+[[maybe_unused]] int RunPaired() {
+#ifdef _WIN32
+    if (_isatty(_fileno(stdout)) || _setmode(_fileno(stdout), _O_BINARY) == -1 ||
+        _setmode(_fileno(stdin), _O_BINARY) == -1) return 11;
+#else
+    if (isatty(fileno(stdout))) return 11;
+#endif
+    uint32_t magic = 0;
+    if (std::fread(&magic, sizeof(magic), 1, stdin) != 1 || magic != 0x5157504c) return 12;
+    paired_fixture = true;
+    Runtime runtime;
+    std::string offer;
+    return runtime.Start() && Exercise(runtime, 55, offer, true) ? 0 : 13;
 }
 
 int Run() {
