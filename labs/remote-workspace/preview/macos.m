@@ -502,7 +502,7 @@ static int checkNativeCapture(void) {
         return 9;
     }
     NSWindow *fixture = [[NSWindow alloc] initWithContentRect:NSMakeRect(50, 50, 220, 140)
-                                                   styleMask:NSWindowStyleMaskTitled
+                                                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable
                                                      backing:NSBackingStoreBuffered defer:NO];
     fixture.releasedWhenClosed = NO;
     fixture.title = @"Linko RW03 fixture";
@@ -563,6 +563,35 @@ static int checkNativeCapture(void) {
         fputs("macOS preview did not render the explicitly selected window again.\n", stderr);
         return 11;
     }
+    [fixture miniaturize:nil];
+    if (!waitFor(^BOOL { return fixture.isMiniaturized; })) {
+        fputs("macOS hosted fixture could not be minimized.\n", stderr);
+        return 12;
+    }
+    if (!waitFor(^BOOL {
+        return !preview.displayedFrame && !preview.hasStream && !preview.hasFrameTimer;
+    })) {
+        fputs("macOS preview did not clear and release the minimized source.\n", stderr);
+        return 13;
+    }
+    [preview beginCapture:source];
+    if (preview.hasStream || preview.hasFrameTimer) {
+        fputs("macOS preview accepted a stale selection while minimized.\n", stderr);
+        return 14;
+    }
+    [fixture deminiaturize:nil];
+    [fixture orderFrontRegardless];
+    if (!waitFor(^BOOL { return !fixture.isMiniaturized && fixture.isVisible; }) ||
+        preview.hasStream || preview.displayedFrame || preview.hasFrameTimer) {
+        fputs("macOS fixture restoration did not leave the preview idle.\n", stderr);
+        return 15;
+    }
+    [preview beginCapture:source];
+    if (!waitFor(^BOOL { return preview.displayedFrame != nil; })) {
+        fputs("macOS preview did not render after explicit reselection.\n", stderr);
+        return 16;
+    }
+    puts("macOS minimize: cleared, stale selection rejected, explicit reselection passed.");
     [fixture close];
     fixture = nil;
     if (!waitFor(^BOOL {
