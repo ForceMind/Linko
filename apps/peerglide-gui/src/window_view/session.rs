@@ -181,7 +181,7 @@ impl Session {
                     _ = media.child.wait() => anyhow::bail!("media ended"),
                     result = timeout(wait, media.output.read_exact(&mut frame)) => {
                         result??;
-                        for pixel in frame.chunks_exact_mut(4) {
+                        for pixel in frame.as_chunks_mut::<4>().0 {
                             pixel.swap(0, 2);
                             pixel[3] = 255;
                         }
