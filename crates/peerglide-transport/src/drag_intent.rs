@@ -98,13 +98,22 @@ pub struct Pending {
 
 /// Keep both sidecars alive until the ordinary copy offer takes over.
 /// The correlation value is not a verified transfer receipt.
-pub struct Released(Channel);
+pub struct Released {
+    channel: Channel,
+    source: bool,
+}
 
 impl Released {
     pub fn correlation(&self, current: Hover) -> Result<[u8; 16]> {
-        self.0.check(current)?;
-        let hash = blake3::keyed_hash(&self.0.key, b"copy offer");
+        self.channel.check(current)?;
+        let hash = blake3::keyed_hash(&self.channel.key, b"copy offer");
         Ok(hash.as_bytes()[..16].try_into()?)
+    }
+
+    pub(crate) fn file_id(&self, current: Hover, pin: &[u8], source: bool) -> Result<[u8; 16]> {
+        ensure!(current.format == Format::File && self.source == source);
+        crate::verify_peer(&self.channel.input, pin)?;
+        self.correlation(current)
     }
 }
 
@@ -149,7 +158,10 @@ impl Pending {
             _ = channel.input.closed() => anyhow::bail!("input ended"),
             result = timeout_at(channel.deadline, finish) => result??,
         }
-        Ok(Released(self.channel))
+        Ok(Released {
+            channel: self.channel,
+            source: true,
+        })
     }
 }
 
@@ -181,7 +193,10 @@ pub async fn await_drop(
         _ = input.closed() => anyhow::bail!("input ended"),
         result = timeout_at(channel.deadline, exchange) => result??,
     }
-    Ok(Released(channel))
+    Ok(Released {
+        channel,
+        source: false,
+    })
 }
 
 #[cfg(test)]
@@ -226,6 +241,9 @@ mod tests {
             let (sent, received) = tokio::try_join!(send, receive)?;
             ensure!(sent.correlation(hover)? == received.correlation(hover)?);
             ensure!(received.correlation(changed).is_err());
+            ensure!(sent.file_id(hover, &a.certificate, true).is_err());
+            ensure!(sent.file_id(hover, &b.certificate, false).is_err());
+            ensure!(sent.file_id(hover, &b.certificate, true).is_ok() == (format == Format::File));
         }
         let hover = Hover {
             format: Format::File,
