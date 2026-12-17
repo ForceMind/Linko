@@ -174,7 +174,10 @@ mod tests {
             ("ice-pwd:", "ice-pwd:short\r\na=ice-pwd:"),
             ("a=sendonly", "a=sendonly\r\na=recvonly"),
             ("a=sendonly", "a=sendonly\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0"),
-            ("a=sendonly", "a=sendonly\r\nm=application 9 UDP/DTLS/SCTP data"),
+            (
+                "a=sendonly",
+                "a=sendonly\r\nm=application 9 UDP/DTLS/SCTP data",
+            ),
         ] {
             let invalid = offer.replace(from, to);
             assert!(validate(invalid.as_bytes(), OFFER, peer).is_err());
