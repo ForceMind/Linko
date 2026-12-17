@@ -1201,20 +1201,31 @@ mod tests {
 
     #[test]
     fn paused_send_rechecks_pairing_and_requires_new_approval() -> Result<()> {
-        retry_send(true, false)
+        retry_send(Interruption::Pause, false)
     }
 
     #[test]
     fn interrupted_first_send_retains_the_request_for_explicit_retry() -> Result<()> {
-        retry_send(false, false)
+        retry_send(Interruption::Disconnect, false)
+    }
+
+    #[test]
+    fn failed_receiver_storage_retains_the_first_send_for_explicit_retry() -> Result<()> {
+        retry_send(Interruption::Storage, false)
     }
 
     #[test]
     fn retry_refuses_replaced_source_before_offering_it() -> Result<()> {
-        retry_send(false, true)
+        retry_send(Interruption::Disconnect, true)
     }
 
-    fn retry_send(pause: bool, replace: bool) -> Result<()> {
+    enum Interruption {
+        Pause,
+        Disconnect,
+        Storage,
+    }
+
+    fn retry_send(interruption: Interruption, replace: bool) -> Result<()> {
         let fixture = super::super::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
         let sender = transport::Identity::create(&app.identity_dir())?;
@@ -1260,12 +1271,29 @@ mod tests {
         panel.tick(&mut app, &ctx);
         let prepared_id = Some(first_offer.id);
         assert_eq!(panel.prepared_id, prepared_id);
-        if pause {
+        if matches!(interruption, Interruption::Pause) {
             panel.pause(&mut app);
             assert!(panel.paused.is_some());
             finish_sender(&mut panel, &mut app, &ctx)?;
             assert_pause_feedback(&mut panel, &mut app, &ctx, true);
             assert!(matches!(next_event(&mut first_receiver)?, Event::Failed));
+        } else if matches!(interruption, Interruption::Storage) {
+            let blocked = fixture.path.join("not-a-directory");
+            std::fs::write(&blocked, b"keep")?;
+            first_receiver.decide(Decision::Accept {
+                directory: blocked.clone(),
+                resume: false,
+            })?;
+            assert!(matches!(
+                next_event(&mut first_receiver)?,
+                Event::Received { result, .. }
+                    if result.outcome == FileOutcome::Failed && result.report_queued
+            ));
+            finish_sender(&mut panel, &mut app, &ctx)?;
+            assert_eq!(std::fs::read(blocked)?, b"keep");
+            assert_eq!(panel.notice, outcome_label(FileOutcome::Failed, false));
+            assert!(panel.paused.is_some(), "storage failure lost retry");
+            assert_pause_feedback(&mut panel, &mut app, &ctx, false);
         } else {
             first_receiver.stop();
             assert!(matches!(next_event(&mut first_receiver)?, Event::Stopped));
