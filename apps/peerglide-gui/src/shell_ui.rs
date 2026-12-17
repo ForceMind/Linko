@@ -198,7 +198,7 @@ impl App {
             self.open_setup();
         }
         for (page, icon, label, key) in [
-            (Page::Transfers, Icon::Folder, "共享", "nav_sharing"),
+            (Page::Sharing, Icon::Folder, "共享", "nav_sharing"),
             (Page::GestureLab, Icon::Gesture, "手势", "nav_gestures"),
         ] {
             let selected = view_key(self.page) == view_key(page);
@@ -379,7 +379,7 @@ pub(super) fn view_key(page: Page) -> u8 {
     match page {
         Page::Devices | Page::Displays => 0,
         Page::Home => 1,
-        Page::Transfers | Page::Clipboard | Page::Audio => 2,
+        Page::Sharing | Page::Transfers | Page::Clipboard | Page::Audio => 2,
         Page::Shortcuts => 3,
         Page::Settings => 4,
         Page::GestureLab | Page::GestureRules => 5,

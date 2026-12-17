@@ -176,7 +176,7 @@ def main():
                         click_control("workspace_details")
                         click_control("nav_sharing")
                         time.sleep(0.4)
-                        capture_workspace(gui, dest / "peerglide-sharing-files.png")
+                        capture_workspace(gui, dest / "peerglide-sharing-overview.png")
                         click_control("nav_gestures")
                         time.sleep(0.4)
                         capture_workspace(gui, dest / "peerglide-gesture-practice.png")

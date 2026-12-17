@@ -427,6 +427,13 @@ impl Panel {
     }
 
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+    pub(super) fn begin_from_sharing(&mut self, app: &App, ctx: &egui::Context) {
+        if let Err(error) = self.arm_edge(app, ctx) {
+            self.notice = error.to_string();
+        }
+    }
+
+    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     fn arm_edge(&mut self, app: &App, ctx: &egui::Context) -> Result<()> {
         anyhow::ensure!(
             self.active.is_none() && self.edge.is_none() && !self.export.active(),

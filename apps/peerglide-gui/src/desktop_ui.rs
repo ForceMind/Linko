@@ -1676,6 +1676,7 @@ impl App {
                     .id_salt(shell_ui::view_key(self.page))
                     .show(ui, |ui| match self.page {
                         Page::Home => self.home(ui),
+                        Page::Sharing => self.sharing_overview(ui),
                         Page::Devices => self.devices(ui),
                         Page::Displays => self.devices(ui),
                         Page::Settings => self.settings(ui, &ctx),
