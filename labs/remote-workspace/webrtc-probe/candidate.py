@@ -6,6 +6,9 @@ import platform
 import plistlib
 import shutil
 import subprocess
+import sys
+import time
+import uuid
 
 root = Path(os.environ["GITHUB_WORKSPACE"])
 tmp = Path(os.environ["RUNNER_TEMP"])
@@ -22,6 +25,10 @@ dest = tmp / "media-installers"
 dest.mkdir()
 worker = "linko-media-worker" + suffix
 entry = "linko-media-check" + suffix
+gui = "peerglide-gui" + suffix
+cli = "peerglide" + suffix
+picker = "linko-window-picker" + suffix
+live = "linko-window-live" + suffix
 native = "windows_h264_peer.exe" if win else "macos_loopback"
 shutil.copy2(out / ("linko_rw04_" + native), payload / worker)
 
@@ -35,21 +42,39 @@ def digest(path):
 
 
 env = os.environ.copy()
+shutil.copy2(out / ("linko_window_live" + suffix), payload / live)
 if win:
+    shutil.copy2(out / picker, payload / picker)
     dll = "linko_wgc.dll"
     shutil.copy2(out / dll, payload / dll)
     env["LINKO_WGC_SHA256"] = digest(payload / dll)
 else:
-    run("codesign", "--force", "--sign", "-", payload / worker)
+    run("xcrun", "clang", "-mmacosx-version-min=14.0", "-fobjc-arc", "-fblocks", "-O2",
+        Path(__file__).with_name("picker.m"), "-framework", "AppKit", "-framework", "CoreGraphics",
+        "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
+        "-framework", "QuartzCore", "-framework", "ScreenCaptureKit", "-o", payload / picker)
+    for name in (worker, live, picker):
+        run("codesign", "--force", "--sign", "-", payload / name)
+env["LINKO_WINDOW_LIVE_SHA256"] = digest(payload / live)
+env["LINKO_WINDOW_PICKER_SHA256"] = digest(payload / picker)
 env["LINKO_MEDIA_SHA256"] = digest(payload / worker)
 run("cargo", "build", "--locked", "-p", "peerglide-transport",
     "--example", "paired_media", cwd=root, env=env)
 shutil.copy2(root / "target/debug/examples" / ("paired_media" + suffix), payload / entry)
+env["CARGO_PROFILE_DEV_DEBUG"] = "0"
+subprocess.run(["cargo", "build", "--locked", "-p", "peerglide-gui", "-p", "peerglide-desktop"],
+               cwd=root, env=env, check=True, timeout=1200)
+for name in (gui, cli):
+    shutil.copy2(root / "target/debug" / name, payload / name)
+if not win:
+    for name in (entry, cli):
+        run("codesign", "--force", "--sign", "-", payload / name)
 resources = payload if win else app / "Contents/Resources"
 resources.mkdir(exist_ok=True)
+run(sys.executable, root / "tools/third_party.py", "--notices", resources / "third-party", cwd=root)
 shutil.copy2(root / "LICENSE", resources / "LICENSE-Linko")
 with (resources / "NOTICE.txt").open("wb") as notes:
-    notes.write(f"Internal loopback only. Linko {version} {platform.machine()}\n".encode())
+    notes.write(f"Internal window candidate. Linko {version} {platform.machine()}\n".encode())
     notes.write((tmp / "rw04-report/revisions.txt").read_bytes())
     for path in [src / "LICENSE", src / "PATENTS", *sorted((src / "third_party").rglob("LICENSE*"))]:
         if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(src):
@@ -57,11 +82,39 @@ with (resources / "NOTICE.txt").open("wb") as notes:
             notes.write(path.read_bytes())
 
 
+def native_check(folder):
+    fixture = out / ("window-fixture" + suffix)
+    if not win:
+        run(folder / picker, "--preflight")
+        run("xcrun", "clang", "-fobjc-arc", "-fblocks", Path(__file__).with_name("fixture.m"),
+            "-framework", "AppKit", "-o", fixture)
+    helpers = root / "target/debug/deps"
+    for name in [picker, live] + (["linko_wgc.dll"] if win else []):
+        shutil.copy2(folder / name, helpers / name)
+    env["LINKO_OWNED_TEST_WINDOW"] = "Linko-" + uuid.uuid4().hex
+    child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]])
+    try:
+        time.sleep(2)
+        result = subprocess.run(["cargo", "test", "--locked", "-p", "peerglide-gui",
+                                 "--bin", "peerglide-gui", "native_window_round_trip",
+                                 "--", "--nocapture"], cwd=root, env=env, stdout=subprocess.PIPE,
+                                check=True, timeout=480)
+        if b"both colors and remote stop passed" not in result.stdout:
+            raise RuntimeError("native capture check did not exercise both colors")
+        print("Native selection, paired video, both colors and remote stop passed.")
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
 def verify(folder):
-    for name in [worker, entry] + (["linko_wgc.dll"] if win else []):
+    for name in [gui, cli, picker, live, worker, entry] + (["linko_wgc.dll"] if win else []):
         if digest(folder / name) != digest(payload / name):
             raise RuntimeError("installed media changed")
+    run(folder / gui, "--version", cwd=tmp)
+    run(folder / cli, "--version", cwd=tmp)
     run(folder / entry, "--self-check", cwd=tmp)
+    native_check(folder)
     bad = subprocess.run([folder / entry, str(folder / worker)], cwd=tmp, timeout=15)
     if bad.returncode == 0:
         raise RuntimeError("external executable argument accepted")
@@ -82,7 +135,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Uninstallable=yes
 UsePreviousAppDir=no
 [Files]
-Source: "{payload}\*"; DestDir: "{{app}}"; Flags: ignoreversion
+Source: "{payload}\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
+[Icons]
+Name: "{{userprograms}}\Linko Media Candidate"; Filename: "{{app}}\peerglide-gui.exe"
 """, encoding="utf-8-sig")
     run(compiler, "/O" + str(dest), "/F" + setup.stem, script)
     installed = tmp / "media-installed"
@@ -96,7 +151,7 @@ Source: "{payload}\*"; DestDir: "{{app}}"; Flags: ignoreversion
     finally:
         run(installed / "unins000.exe", "/VERYSILENT", "/NORESTART")
 else:
-    info = dict(CFBundleExecutable=entry, CFBundleIdentifier="app.linko.media-candidate",
+    info = dict(CFBundleExecutable=gui, CFBundleIdentifier="app.linko.media-candidate",
                 CFBundleName="Linko Media Candidate", CFBundlePackageType="APPL",
                 CFBundleVersion=os.environ["GITHUB_RUN_NUMBER"], CFBundleShortVersionString=version,
                 LSMinimumSystemVersion="14.0")

@@ -196,3 +196,79 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_window_round_trip() -> Result<()> {
+        if !available() {
+            ensure!(verified("linko-window-picker", PICKER).is_err());
+            return Ok(());
+        }
+        timeout(Duration::from_secs(45), exercise()).await?
+    }
+
+    async fn exercise() -> Result<()> {
+        let title = std::env::var("LINKO_OWNED_TEST_WINDOW")?;
+        let sender = Identity::generate()?;
+        let receiver = Identity::generate()?;
+        let source_pin = sender.certificate.clone().into();
+        let target_pin = receiver.certificate.clone().into();
+        let target = "127.0.0.1:24879".parse()?;
+        let (reply, controls) = mpsc::channel(1);
+        let (state, mut status) = watch::channel(State::Starting);
+        let (frames, mut pixels) = watch::channel(None);
+        let viewer = Session {
+            identity: receiver,
+            peer: source_pin,
+            target,
+            controls,
+            state,
+            frames,
+        };
+        let watching = tokio::spawn(viewer.run(false));
+        status.wait_for(|s| matches!(s, State::Listening)).await?;
+        let (select, controls) = mpsc::channel(1);
+        let (state, mut picker) = watch::channel(State::Starting);
+        let source = Session {
+            identity: sender,
+            peer: target_pin,
+            target,
+            controls,
+            state,
+            frames: watch::channel(None).0,
+        };
+        let sharing = tokio::spawn(source.run(true));
+        let index = {
+            let list = picker.wait_for(|s| matches!(s, State::Pick(_))).await?;
+            let State::Pick(names) = &*list else {
+                anyhow::bail!("no selection");
+            };
+            names.iter().position(|n| n == &title).context("fixture")?
+        };
+        select.send(Control::Select(index as u8)).await?;
+        status.wait_for(|s| matches!(s, State::Invited)).await?;
+        ensure!(pixels.borrow().is_none());
+        reply.send(Control::Accept).await?;
+        let mut colors = 0;
+        while colors != 3 {
+            pixels.changed().await?;
+            let latest = pixels.borrow_and_update();
+            let (_, frame) = latest.as_ref().context("no pixels")?;
+            let at = (240 * 640 + 320) * 4;
+            if frame[at] > 150 && frame[at + 2] < 100 {
+                colors |= 1;
+            }
+            if frame[at + 2] > 150 && frame[at] < 100 {
+                colors |= 2;
+            }
+        }
+        sharing.abort();
+        timeout(Duration::from_secs(6), watching).await???;
+        ensure!(pixels.has_changed().is_err());
+        println!("Selected native window, approved video, both colors and remote stop passed.");
+        Ok(())
+    }
+}
