@@ -26,7 +26,7 @@ const SHOTS: &[&str] = &[
     "peerglide-workspace-permissions-paired-compact.png",
     "peerglide-workspace-permissions-handoff-compact.png",
     "peerglide-sharing-files.png",
-    "peerglide-sharing-overview-compact.png",
+    "peerglide-sharing-overview-paired-compact.png",
 ];
 
 struct Peer {

@@ -17,11 +17,12 @@ fn title(ui: &mut egui::Ui, icon: Icon, text: &str) {
 
 fn window_art(ui: &mut egui::Ui) {
     let width = ui.available_width();
-    let height = (width * 0.26).clamp(86.0, 196.0);
+    let budget = (ui.ctx().viewport_rect().height() - 592.0).clamp(90.0, 192.0);
+    let height = (width * 0.26).min(budget);
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let p = ui.painter_at(area);
     let c = area.center();
-    let span = width.min(910.0);
+    let span = width.min(910.0).min(height * 5.5);
     let ink = tokens::accent_color(ui.visuals().dark_mode);
     for i in -6..6 {
         let pos = c + vec2(i as f32 * span * 0.022, 0.0);
@@ -48,7 +49,12 @@ fn window_art(ui: &mut egui::Ui) {
     if let Some(art) = visual_assets::peer_screen(ui.ctx()) {
         let mut image = frame.shrink(3.0);
         image.min.y += 7.0;
-        p.image(art.texture.id(), image, art.uv, Color32::WHITE);
+        let inset = art.uv.size();
+        let uv = Rect::from_min_max(
+            art.uv.min + inset * vec2(0.04, 0.06),
+            art.uv.min + inset * vec2(0.96, 0.74),
+        );
+        p.image(art.texture.id(), image, uv, Color32::WHITE);
     }
     for i in 0..3 {
         p.circle_filled(frame.min + vec2(6.0 + i as f32 * 5.0, 5.0), 1.3, ink);
@@ -65,9 +71,12 @@ fn secondary_art(ui: &mut egui::Ui, files: bool) {
         let x = (width * 0.29).min(64.0);
         let blue = Color32::from_rgb(73, 152, 249);
         let left = Rect::from_center_size(c - vec2(x, 0.0), vec2(50.0, 34.0));
-        p.rect_filled(left.translate(vec2(0.0, -4.0)), 5.0, blue);
+        let tab = Rect::from_min_size(left.min - vec2(0.0, 7.0), vec2(24.0, 12.0));
+        p.rect_filled(tab, 4.0, blue);
+        p.rect_filled(left.translate(vec2(0.0, -2.0)), 5.0, blue);
         p.rect_filled(left.shrink(3.0), 3.0, Color32::WHITE);
-        p.rect_filled(left.translate(vec2(0.0, 4.0)), 5.0, Color32::LIGHT_BLUE);
+        let face = left.translate(vec2(0.0, 5.0));
+        p.rect_filled(face, 5.0, Color32::from_rgb(111, 181, 255));
         let target = Rect::from_center_size(c + vec2(x, 0.0), vec2(54.0, 54.0));
         Icon::Folder.paint(&p, target, ink);
         let arrow = Rect::from_center_size(c, vec2(22.0, 22.0));
@@ -98,17 +107,19 @@ impl App {
     pub(super) fn sharing_overview(&mut self, ui: &mut egui::Ui) {
         self.subpage_header(ui, "共享", Page::Displays);
         desktop_style::card(ui)
+            .inner_margin(12.0)
             .fill(desktop_style::selection_colors(ui).0)
             .show(ui, |ui| {
                 title(ui, Icon::Device, "窗口");
                 window_art(ui);
-                ui.vertical_centered(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(((ui.available_width() - 248.0) * 0.5).max(0.0));
                     ui.add_enabled(false, desktop_style::primary("选择窗口"))
                         .on_disabled_hover_text("单窗口观看尚未接入当前应用");
                     ui.small("仅观看 · 暂不可用");
                 });
             });
-        ui.add_space(12.0);
+        ui.add_space(4.0);
         if ui.available_width() >= 438.0 {
             ui.columns(2, |columns| {
                 self.sharing_card(&mut columns[0], true);
@@ -119,8 +130,9 @@ impl App {
             ui.add_space(8.0);
             self.sharing_card(ui, false);
         }
-        ui.add_space(12.0);
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            ui.add_space(((ui.available_width() - 244.0) * 0.5).max(0.0));
             for (label, page) in [
                 ("文件记录", Page::Transfers),
                 ("剪贴板", Page::Clipboard),
@@ -134,7 +146,8 @@ impl App {
     }
 
     fn sharing_card(&mut self, ui: &mut egui::Ui, files: bool) {
-        desktop_style::card(ui).show(ui, |ui| {
+        let card = desktop_style::card(ui).inner_margin(12.0);
+        card.show(ui, |ui| {
             if files {
                 title(ui, Icon::Folder, "文件");
             } else {
