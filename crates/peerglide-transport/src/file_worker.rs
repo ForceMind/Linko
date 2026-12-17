@@ -2,6 +2,7 @@
 pub use crate::file_transfer::{Decision, Offer, PreparedDropPath, ReceiveResult, ReceivedFile};
 use crate::{
     data,
+    drag_intent::{Hover, Released},
     file_transfer::{self, Cancellation, ReceiveFinalization, ReceiveOptions, Source},
     Identity,
 };
@@ -117,6 +118,7 @@ impl Drop for Job {
 }
 
 struct Status {
+    drop_intent: Option<(Released, Hover)>,
     expected: Option<SourceStamp>,
     events: mpsc::SyncSender<Event>,
     progress: Arc<Mutex<Option<Progress>>>,
@@ -124,6 +126,13 @@ struct Status {
 }
 
 impl Status {
+    fn check_offer(&self, id: [u8; 16]) -> Result<()> {
+        if let Some((release, hover)) = &self.drop_intent {
+            ensure!(release.correlation(*hover)? == id, "unrelated file offer");
+        }
+        Ok(())
+    }
+
     fn post(&self, event: Event) -> Result<()> {
         self.events
             .try_send(event)
@@ -149,11 +158,42 @@ pub fn start(
 }
 
 pub fn start_checked(
-    mut request: Request,
+    request: Request,
     identity: Identity,
     pinned_peer: impl Into<data::PeerPin>,
     wake: Arc<dyn Fn() + Send + Sync>,
     expected: Option<SourceStamp>,
+) -> Result<Job> {
+    launch(request, identity, pinned_peer.into(), wake, expected, None)
+}
+
+/// Only after a local copy release and independent file permission. The
+/// receiver still has to decide on the exact offer before any file is written.
+pub fn start_drop(
+    request: Request,
+    identity: Identity,
+    pinned_peer: data::PeerPin,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    release: Released,
+    current: Hover,
+) -> Result<Job> {
+    launch(
+        request,
+        identity,
+        pinned_peer,
+        wake,
+        None,
+        Some((release, current)),
+    )
+}
+
+fn launch(
+    mut request: Request,
+    identity: Identity,
+    pinned_peer: data::PeerPin,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    expected: Option<SourceStamp>,
+    drop_intent: Option<(Released, Hover)>,
 ) -> Result<Job> {
     if let Request::Send { target, .. } = &mut request {
         *target = peer_destination(*target).context("invalid file transfer destination")?;
@@ -162,10 +202,18 @@ pub fn start_checked(
     let (approve, decision) = oneshot::channel();
     let receive = matches!(request, Request::Receive { .. });
     let (stop, mut stopped) = watch::channel(false);
-    let (pinned_peer, enrollment) = pinned_peer.into().bind(&identity);
+    let (pinned_peer, enrollment) = pinned_peer.bind(&identity);
+    if let Some((release, current)) = &drop_intent {
+        let id = release.file_id(*current, &pinned_peer, !receive)?;
+        if let Request::Send { resume_id, .. } = &mut request {
+            ensure!(resume_id.is_none(), "a drag must start a new copy");
+            *resume_id = Some(id);
+        }
+    }
     let cancellation = Cancellation::bound(enrollment.clone());
     let progress = Arc::new(Mutex::new(None));
     let status = Status {
+        drop_intent,
         expected,
         events: tx,
         progress: progress.clone(),
@@ -279,6 +327,7 @@ async fn run(
             let endpoint = data::endpoint(bind, &identity, &pinned_peer)?;
             let connecting = endpoint.connect(target, "peerglide.local")?;
             let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting).await??;
+            status.check_offer(source.id())?;
             let progress = |p: file_transfer::SentProgress| {
                 status.progress(Progress {
                     bytes: p.queued_bytes,
@@ -310,6 +359,7 @@ async fn run(
                 &pinned_peer,
                 ReceiveOptions { budget, stop },
                 |offer| async {
+                    status.check_offer(offer.id)?;
                     status.post(Event::Offer(offer))?;
                     decision.await.context("file approval ended")
                 },
@@ -658,6 +708,105 @@ mod tests {
                 }
             ));
             assert_eq!(fs::read(destination.join("shared.bin"))?, bytes);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn released_file_drag_requires_matching_offer_and_explicit_approval() -> Result<()> {
+        use crate::{drag_intent, layout_reservation};
+        use quinn::{Connection, Endpoint};
+        use std::future::IntoFuture;
+
+        async fn pair(a: &Endpoint, b: &Endpoint) -> Result<(Connection, Connection)> {
+            let dial = a.connect(b.local_addr()?, "peerglide.local")?;
+            let incoming = b.accept().await.context("closed")?;
+            Ok(tokio::try_join!(dial, incoming.into_future())?)
+        }
+
+        for case in ["unrelated", "decline", "copy"] {
+            let fixture = Fixture::new()?;
+            let source = fixture.0.join("item.bin");
+            let directory = fixture.0.join("out");
+            fs::write(&source, b"fixture")?;
+            fs::create_dir(&directory)?;
+            let a = Identity::generate()?;
+            let b = Identity::generate()?;
+            let bind = "127.0.0.1:0".parse()?;
+            let left = crate::endpoint(bind, &a, &b.certificate)?;
+            let right = crate::endpoint(bind, &b, &a.certificate)?;
+            let src = layout_reservation::endpoint(bind, &a, &b.certificate)?;
+            let dst = layout_reservation::endpoint(bind, &b, &a.certificate)?;
+            let (input, peer) = pair(&left, &right).await?;
+            let (x, y) = pair(&src, &dst).await?;
+            let hover = Hover {
+                format: drag_intent::Format::File,
+                drag_generation: 1,
+                layout_generation: 2,
+            };
+            let send = async {
+                let pending = drag_intent::announce(x, &input, &b.certificate, hover).await?;
+                pending.release(hover).await
+            };
+            let receive = drag_intent::await_drop(y, &peer, &a.certificate, hover, || Some(hover));
+            let (sent, received) = tokio::try_join!(send, receive)?;
+            let pin = b.certificate.clone();
+            let mut receiver = start_drop(
+                Request::Receive {
+                    bind: data::ReceiveBind::Explicit(bind),
+                    budget: 1024,
+                },
+                b,
+                a.certificate.clone().into(),
+                Arc::new(|| {}),
+                received,
+                hover,
+            )?;
+            let Event::Listening(target) = next_async(&mut receiver).await? else {
+                anyhow::bail!("missing listener");
+            };
+            let request = Request::Send {
+                target,
+                source,
+                resume_id: None,
+                prepare_handoff: false,
+            };
+            if case == "unrelated" {
+                let _other = start(request, a, pin, Arc::new(|| {}))?;
+                assert!(matches!(next_async(&mut receiver).await?, Event::Failed));
+                assert!(fs::read_dir(directory)?.next().is_none());
+                continue;
+            }
+            let mut sender = start_drop(request, a, pin.into(), Arc::new(|| {}), sent, hover)?;
+            let Event::Prepared(id, _) = next_async(&mut sender).await? else {
+                anyhow::bail!("missing prepared transfer");
+            };
+            let Event::Offer(offer) = next_async(&mut receiver).await? else {
+                anyhow::bail!("missing offer");
+            };
+            assert_eq!(offer.id, id);
+            assert!(fs::read_dir(&directory)?.next().is_none());
+            let (decision, expected) = if case == "copy" {
+                (
+                    Decision::Accept {
+                        directory: directory.clone(),
+                        resume: false,
+                    },
+                    FileOutcome::Committed,
+                )
+            } else {
+                (Decision::Decline, FileOutcome::Declined)
+            };
+            receiver.decide(decision)?;
+            let Event::Sent { outcome, .. } = next_async(&mut sender).await? else {
+                anyhow::bail!("missing outcome");
+            };
+            assert_eq!(outcome, expected);
+            if case == "copy" {
+                assert_eq!(fs::read(directory.join("item.bin"))?, b"fixture");
+            } else {
+                assert!(fs::read_dir(directory)?.next().is_none());
+            }
         }
         Ok(())
     }
