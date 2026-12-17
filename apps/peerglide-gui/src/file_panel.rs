@@ -240,6 +240,22 @@ impl Panel {
         let finished = active.job.is_finished();
         self.progress = active.job.progress();
         while let Some(event) = active.job.poll() {
+            let retryable = matches!(
+                event,
+                Event::Failed
+                    | Event::Sent {
+                        outcome: FileOutcome::Failed,
+                        ..
+                    }
+            );
+            if retryable
+                && !active.stopping
+                && self.paused.is_none()
+                && active.pin.matches(app)
+                && matches!(active.request, Request::Send { .. })
+            {
+                self.paused = active.retry(self.prepared_id);
+            }
             self.notice = match event {
                 Event::Sent {
                     outcome,
@@ -300,13 +316,6 @@ impl Panel {
                 }
                 Event::Failed => {
                     active.offer = None;
-                    if !active.stopping
-                        && self.paused.is_none()
-                        && active.pin.matches(app)
-                        && matches!(active.request, Request::Send { .. })
-                    {
-                        self.paused = active.retry(self.prepared_id);
-                    }
                     "传输结束，未收到成功确认。再次发送前请检查接收目录。".into()
                 }
                 _ if active.stopping => continue,
@@ -1201,20 +1210,39 @@ mod tests {
 
     #[test]
     fn paused_send_rechecks_pairing_and_requires_new_approval() -> Result<()> {
-        retry_send(true, false)
+        retry_send(Interruption::Pause, false)
     }
 
     #[test]
     fn interrupted_first_send_retains_the_request_for_explicit_retry() -> Result<()> {
-        retry_send(false, false)
+        retry_send(Interruption::Disconnect, false)
+    }
+
+    #[test]
+    fn failed_receiver_storage_retains_the_first_send_for_explicit_retry() -> Result<()> {
+        retry_send(Interruption::Storage, false)
+    }
+
+    #[test]
+    fn stopped_or_declined_first_send_does_not_offer_retry() -> Result<()> {
+        retry_send(Interruption::Decline, false)?;
+        retry_send(Interruption::StopAfterFailure, false)
     }
 
     #[test]
     fn retry_refuses_replaced_source_before_offering_it() -> Result<()> {
-        retry_send(false, true)
+        retry_send(Interruption::Disconnect, true)
     }
 
-    fn retry_send(pause: bool, replace: bool) -> Result<()> {
+    enum Interruption {
+        Pause,
+        Disconnect,
+        Storage,
+        Decline,
+        StopAfterFailure,
+    }
+
+    fn retry_send(interruption: Interruption, replace: bool) -> Result<()> {
         let fixture = super::super::tests::Fixture::new()?;
         let mut app = App::load(fixture.path.clone());
         let sender = transport::Identity::create(&app.identity_dir())?;
@@ -1260,12 +1288,61 @@ mod tests {
         panel.tick(&mut app, &ctx);
         let prepared_id = Some(first_offer.id);
         assert_eq!(panel.prepared_id, prepared_id);
-        if pause {
+        if matches!(interruption, Interruption::Pause) {
             panel.pause(&mut app);
             assert!(panel.paused.is_some());
             finish_sender(&mut panel, &mut app, &ctx)?;
             assert_pause_feedback(&mut panel, &mut app, &ctx, true);
             assert!(matches!(next_event(&mut first_receiver)?, Event::Failed));
+        } else if matches!(interruption, Interruption::Decline) {
+            first_receiver.decide(Decision::Decline)?;
+            assert!(matches!(
+                next_event(&mut first_receiver)?,
+                Event::Received { result, .. } if result.outcome == FileOutcome::Declined
+            ));
+            finish_sender(&mut panel, &mut app, &ctx)?;
+            assert_eq!(panel.notice, outcome_label(FileOutcome::Declined, false));
+            assert!(panel.paused.is_none());
+            drop(first_receiver);
+            drop(panel);
+            drop(app);
+            return fixture.close();
+        } else if matches!(
+            interruption,
+            Interruption::Storage | Interruption::StopAfterFailure
+        ) {
+            let blocked = fixture.path.join("not-a-directory");
+            std::fs::write(&blocked, b"keep")?;
+            first_receiver.decide(Decision::Accept {
+                directory: blocked.clone(),
+                resume: false,
+            })?;
+            assert!(matches!(
+                next_event(&mut first_receiver)?,
+                Event::Received { result, .. }
+                    if result.outcome == FileOutcome::Failed && result.report_queued
+            ));
+            if matches!(interruption, Interruption::StopAfterFailure) {
+                let job = &panel.active.as_ref().context("missing sender")?.job;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !job.is_finished() {
+                    anyhow::ensure!(Instant::now() < deadline, "file sender did not finish");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                panel.stop(&mut app);
+            }
+            finish_sender(&mut panel, &mut app, &ctx)?;
+            assert_eq!(std::fs::read(blocked)?, b"keep");
+            assert_eq!(panel.notice, outcome_label(FileOutcome::Failed, false));
+            if matches!(interruption, Interruption::StopAfterFailure) {
+                assert!(panel.paused.is_none());
+                drop(first_receiver);
+                drop(panel);
+                drop(app);
+                return fixture.close();
+            }
+            assert!(panel.paused.is_some(), "storage failure lost retry");
+            assert_pause_feedback(&mut panel, &mut app, &ctx, false);
         } else {
             first_receiver.stop();
             assert!(matches!(next_event(&mut first_receiver)?, Event::Stopped));
