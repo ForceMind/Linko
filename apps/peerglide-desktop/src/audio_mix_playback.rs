@@ -210,6 +210,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_source_cannot_contribute_queued_audio_before_worker_join() -> Result<()> {
+        let sink = Identity::generate()?;
+        let left = Identity::generate()?;
+        let right = Identity::generate()?;
+        let bind = "127.0.0.1:0".parse()?;
+        let listener = PlaybackListener::bind(
+            bind,
+            &sink,
+            vec![left.certificate.clone(), right.certificate.clone()],
+        )?;
+        let duration = Duration::from_secs(10);
+        let mut mix = Mix::default();
+        let mut sources = Vec::new();
+        for (identity, sample) in [(left, 7), (right, 5)] {
+            let endpoint = audio::endpoint(bind, &identity, &sink.certificate)?;
+            let connect = async {
+                let connection = endpoint
+                    .connect(listener.local_addr()?, "peerglide.local")?
+                    .await?;
+                audio::open(
+                    &connection,
+                    &sink.certificate,
+                    audio::Direction::Send,
+                    duration,
+                )
+                .await
+            };
+            let ((slot, incoming), mut outgoing) =
+                tokio::try_join!(listener.accept(duration), connect)?;
+            let (send, frames) = mpsc::channel(SOURCE_QUEUE);
+            let mut buffered = BufferedSource {
+                source: mix.start(slot).unwrap(),
+                frames,
+            };
+            for sequence in 1..=4 {
+                assert!(outgoing.send(&Frame {
+                    sequence,
+                    samples: [sample; SAMPLES]
+                })?);
+                assert!(send.try_send(incoming.receive().await?).is_ok());
+                if sequence == 3 {
+                    buffered.drain(&mut mix);
+                }
+                tokio::time::sleep(PERIOD).await;
+            }
+            sources.push((endpoint, outgoing, incoming, send, buffered));
+        }
+        let mut output = [0; SAMPLES];
+        assert!(mix.render(&mut output));
+        assert!(output == [12; SAMPLES]);
+        sources[0].1.stop();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sources[0].2.check_playback().is_ok() {
+                tokio::time::sleep(PERIOD).await;
+            }
+        })
+        .await?;
+        // Keep both queues alive to model a receive task that has not exited yet.
+        for (_, _, _, _, buffered) in &mut sources {
+            buffered.drain(&mut mix);
+        }
+        for _ in 2..=4 {
+            assert!(mix.render(&mut output));
+            assert!(output == [5; SAMPLES], "closed source survived in the mix");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replacing_another_enrolled_source_stops_active_mix() -> Result<()> {
         let source = Identity::generate()?;
         let other = Identity::generate()?;
