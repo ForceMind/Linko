@@ -171,7 +171,8 @@ impl View {
 
     fn proof(&self, window: Window, role: u8) -> Result<[u8; 32]> {
         let mut context = [role; 33];
-        for (chunk, field) in context[1..].chunks_exact_mut(8).zip(window.fields()) {
+        let (chunks, _) = context[1..].as_chunks_mut::<8>();
+        for (chunk, field) in chunks.iter_mut().zip(window.fields()) {
             chunk.copy_from_slice(&field.to_be_bytes());
         }
         let mut proof = [0; 32];
