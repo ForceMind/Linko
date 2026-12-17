@@ -423,7 +423,8 @@ impl Export {
                 source.pin.recheck(app)?;
                 handoff.reservation.target_drop_ready(app)?;
             }
-            if handoff.reservation.target_released() && handoff.delivery.load(Ordering::Acquire) == 0
+            if handoff.reservation.target_released()
+                && handoff.delivery.load(Ordering::Acquire) == 0
             {
                 handoff.attempt.scope.verify_layout()?;
                 source.pin.recheck(app)?;
