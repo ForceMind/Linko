@@ -3540,6 +3540,7 @@ GitHub Actions 的回环会话覆盖轻微回程方向越界后仍能转发，�
 
 - #429 由 GUI 测试核对保存后的双方角色参数。macOS 托管桌面另起真实工作器，使用合成事件验证空闲换手、回程坐标和断开后的按键清理。两层分别取证。
 - #430 [Ubuntu 首次中断](https://github.com/ForceMind/Linko/actions/runs/49569175476/job/152629669965)复现重试入口丢失。[Windows 修复回归](https://github.com/ForceMind/Linko/actions/runs/49570439018/job/152634194963)通过首次中断、手动暂停后重新授权和同长度源替换拒绝。只在本次任务内保留源摘要，不自动重发。
+- #466 [首次发送收到存储失败回执](https://github.com/ForceMind/Linko/actions/runs/49981852024/job/154064544561)复现发送端丢失重试入口。配对工作器用现有普通文件模拟不可用目录，检查不覆盖文件、保留原请求且继续时重新批准。明确拒绝、主动停止后处理迟到的失败回执均不得重建重试任务。保存结果未知时仍提示先检查接收目录。
 - #431 [Windows 初测](https://github.com/ForceMind/Linko/actions/runs/49571084448/job/152636507433)报告 missing clipboard revision。新探针在托管桌面检查文本与 PNG 的断开、拒绝、写入和旧请求竞争。必须看到 native clipboard 的 PASS 行才计入系统后端证据。
 - #432 副屏在启动和拖放前重新确认，覆盖原点相同但屏幕标识、缩放、旋转或范围变化。#433 在合成麦克风会话检查空闲时到期和缓冲播放权限。#434 在 Wayland 模型上先送移动再送较早的按键，检查位置恢复和拖动保护。
 
