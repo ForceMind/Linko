@@ -103,6 +103,13 @@ Mac 和 Windows 沿用同一可选字段 `first_rx_to`。十位仍为命令类�
 不代表该阶段耗尽了整个 250 毫秒。换手等待停止回执的总时限也计入光标类。
 不包含坐标或按键内容。
 
+[托管 Mac 双键盘断开](https://github.com/ForceMind/Linko/actions/runs/49990901878/job/154094054536)
+在两次归属切换确认后进入恢复未确认。固定接收退役读写之间的停止请求，
+[Windows](https://github.com/ForceMind/Linko/actions/runs/49992462553/job/154099179675)
+和 [Ubuntu](https://github.com/ForceMind/Linko/actions/runs/49992462553/job/154099179678)
+复现归还失败。仅在新准入关闭位单独置位时保留该位并重试一次。其他冲突仍拒绝。
+该竞争与原生超时的因果关系未证实。
+
 托管 Mac 换手测试退出后打印 `macOS pointer max_us`。按默认屏和指定屏分别记录
 显示器查询、鼠标事件创建、修饰键锁与回执准备、标记及系统提交、解锁及事件释放的
 最大微秒数。仅统计走完提交路径的调用。各段峰值可能来自不同请求，不能相加推算单次

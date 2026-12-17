@@ -790,10 +790,22 @@ impl CaptureGate {
         let new = (old & !(RECEIVING | GENERATION | COMMIT_ARMED))
             | ((generation + 1) << COUNT_BITS)
             | if force { ADMISSIONS_CLOSED } else { 0 };
-        self.0
-            .control
-            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        let control = &self.0.control;
+        match control.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            // Managed stop can fence new admissions from another thread
+            // while the native owner is returning this exact receive epoch.
+            // Preserve the fence. Any other change still invalidates cleanup.
+            Err(actual) if actual == (old | ADMISSIONS_CLOSED) => control
+                .compare_exchange(
+                    actual,
+                    new | ADMISSIONS_CLOSED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            Err(_) => false,
+        }
     }
     pub fn active(&self) -> bool {
         let word = self.0.control.load(Ordering::Acquire);
@@ -2321,6 +2333,21 @@ mod tests {
             assert!(gate.publish_mode(RECEIVING).is_none());
             assert!(!gate.try_activate());
             assert!(!gate.leave_receiving_from(epoch, force, word));
+        }
+    }
+
+    #[test]
+    fn stop_race_does_not_override_other_retirement_conflicts() {
+        for conflict in [STOPPED, IN_CALLBACK, 1, 1 << (COUNT_BITS + 1)] {
+            let gate = CaptureGate::default();
+            let epoch = gate.publish_mode(RECEIVING).unwrap();
+            let word = gate.0.control.load(Ordering::Acquire);
+            let actual = (word ^ conflict) | ADMISSIONS_CLOSED;
+            gate.0.control.store(actual, Ordering::Release);
+            for force in [false, true] {
+                assert!(!gate.leave_receiving_from(epoch, force, word));
+                assert_eq!(gate.0.control.load(Ordering::Acquire), actual);
+            }
         }
     }
 
