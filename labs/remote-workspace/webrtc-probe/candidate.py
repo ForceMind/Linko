@@ -1,5 +1,6 @@
 """Internal RW04 media self-check. No registration with the installed Linko app."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -88,17 +89,29 @@ def native_check(folder):
         run(folder / picker, "--preflight")
         run("xcrun", "clang", "-fobjc-arc", "-fblocks", Path(__file__).with_name("fixture.m"),
             "-framework", "AppKit", "-o", fixture)
-    helpers = root / "target/debug/deps"
+    # Cargo owns its intermediate directories. Use its reported test binary
+    # and an isolated runtime directory for the exact installed companions.
+    build = subprocess.run(["cargo", "test", "--locked", "-p", "peerglide-gui",
+                            "--bin", "peerglide-gui", "--no-run",
+                            "--message-format=json-render-diagnostics"], cwd=root, env=env,
+                           stdout=subprocess.PIPE, check=True, timeout=480)
+    binaries = [item["executable"] for item in map(json.loads, build.stdout.splitlines())
+                if item.get("executable") and item["target"]["name"] == "peerglide-gui"]
+    if len(binaries) != 1:
+        raise RuntimeError("missing GUI test executable")
+    helpers = tmp / "window-check"
+    helpers.mkdir()
+    test = helpers / ("window-check" + suffix)
+    shutil.copy2(binaries[0], test)
     for name in [picker, live] + (["linko_wgc.dll"] if win else []):
         shutil.copy2(folder / name, helpers / name)
     env["LINKO_OWNED_TEST_WINDOW"] = "Linko-" + uuid.uuid4().hex
     child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]])
     try:
         time.sleep(2)
-        result = subprocess.run(["cargo", "test", "--locked", "-p", "peerglide-gui",
-                                 "--bin", "peerglide-gui", "native_window_round_trip",
-                                 "--", "--nocapture"], cwd=root, env=env, stdout=subprocess.PIPE,
-                                check=True, timeout=480)
+        result = subprocess.run([test, "native_window_round_trip", "--nocapture"],
+                                cwd=helpers, env=env, stdout=subprocess.PIPE,
+                                check=True, timeout=75)
         if b"both colors and remote stop passed" not in result.stdout:
             raise RuntimeError("native capture check did not exercise both colors")
         print("Native selection, paired video, both colors and remote stop passed.")
