@@ -51,6 +51,7 @@ mod shell_ui;
 mod visual_assets;
 #[cfg(all(test, target_os = "linux"))]
 mod visual_capture;
+mod window_view;
 mod worker_output;
 mod worker_permissions;
 mod workspace_ui;
@@ -620,6 +621,7 @@ struct App {
     #[cfg(any(windows, target_os = "macos"))]
     clipboard_panel: clipboard_panel::Panel,
     file_panel: file_panel::Panel,
+    window_view: window_view::Panel,
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     file_drop_sequence: u32,
     wizard: Option<SetupStep>,
@@ -774,6 +776,7 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             clipboard_panel: clipboard_panel::Panel::default(),
             file_panel: file_panel::Panel::default(),
+            window_view: window_view::Panel::default(),
             #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
             file_drop_sequence: 0,
             wizard: None,
@@ -1318,6 +1321,7 @@ impl App {
         Ok(())
     }
     fn stop(&mut self) {
+        self.window_view.stop();
         self.cancel_drop_handoffs();
         self.layout_request = None;
         self.pairing_panel.cancel();
@@ -1750,9 +1754,10 @@ impl App {
         if self.audio_panel.is_active() {
             return true;
         }
-        self.file_panel.is_active() || self.clipboard_job_active()
+        self.window_view.active() || self.file_panel.is_active() || self.clipboard_job_active()
     }
     fn stop_data_jobs(&mut self) {
+        self.window_view.stop();
         let mut files = std::mem::take(&mut self.file_panel);
         files.stop(self);
         self.file_panel = files;
@@ -2018,6 +2023,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.logic_tick(ctx);
+        self.poll_window_view(ctx);
         #[cfg(any(windows, target_os = "macos"))]
         if !route_plan::projection_allowed(self) {
             self.route_plan.close_projection(ctx);

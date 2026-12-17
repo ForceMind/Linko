@@ -1,0 +1,303 @@
+//! One visible, explicitly approved window. Dropping a job invalidates all its channels.
+mod session;
+
+use super::{data_access, desktop_style, App, Page};
+use anyhow::{Context, Result};
+use eframe::egui;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+
+enum Control {
+    Select(u8),
+    Accept,
+}
+
+enum State {
+    Starting,
+    Pick(Vec<String>),
+    Waiting,
+    Listening,
+    Invited,
+    Sharing,
+    Watching,
+}
+
+struct Job {
+    pin: data_access::Pin,
+    controls: mpsc::Sender<Control>,
+    state: watch::Receiver<State>,
+    frames: watch::Receiver<Option<(Instant, Vec<u8>)>>,
+    _cancel: oneshot::Sender<()>,
+    result: oneshot::Receiver<bool>,
+    started: Instant,
+    connected: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    job: Option<Job>,
+    image: Option<(Instant, egui::TextureHandle)>,
+    failed: bool,
+}
+
+impl Panel {
+    pub(super) fn active(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub(super) fn stop(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn preview(&self, ui: &mut egui::Ui) -> bool {
+        let Some((at, texture)) = &self.image else {
+            return false;
+        };
+        if at.elapsed() >= Duration::from_secs(2) {
+            return false;
+        }
+        let width = ui.available_width().min(640.0);
+        ui.vertical_centered(|ui| {
+            ui.image((texture.id(), egui::vec2(width, width * 0.75)));
+        });
+        true
+    }
+}
+
+impl App {
+    fn begin_view(&mut self, sending: bool) -> Result<()> {
+        anyhow::ensure!(session::available() && self.window_view.job.is_none());
+        let (pin, identity, cert) = data_access::Pin::load(self)?;
+        let target = data_access::default_target(self, 24879)
+            .filter(|addr| match addr.ip() {
+                std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+                _ => false,
+            })
+            .context("请先连接局域网设备")?;
+        let (controls, commands) = mpsc::channel(1);
+        let (state, status) = watch::channel(State::Starting);
+        let (frames, pixels) = watch::channel(None);
+        let (cancel, cancelled) = oneshot::channel();
+        let (finish, result) = oneshot::channel();
+        let session = session::Session {
+            identity,
+            peer: data_access::job_peer(self, cert),
+            target,
+            controls: commands,
+            state,
+            frames,
+        };
+        std::thread::Builder::new()
+            .name("window-view".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let ok = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => true,
+                        _ = tokio::time::sleep(Duration::from_secs(600)) => true,
+                        result = session.run(sending) => result.is_ok(),
+                    }
+                });
+                let _ = finish.send(ok);
+            })?;
+        self.window_view.failed = false;
+        self.window_view.job = Some(Job {
+            pin,
+            controls,
+            state: status,
+            frames: pixels,
+            _cancel: cancel,
+            result,
+            started: Instant::now(),
+            connected: self.connected,
+        });
+        Ok(())
+    }
+
+    pub(super) fn poll_window_view(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.window_view.job else {
+            return;
+        };
+        if !job.pin.matches(self)
+            || self.page != Page::Sharing
+            || self.window_hidden
+            || self.stopping.is_some()
+            || (job.connected && !self.connected)
+            || job.started.elapsed() >= Duration::from_secs(600)
+        {
+            self.window_view.stop();
+            return;
+        }
+        let panel = &mut self.window_view;
+        let Some(job) = &mut panel.job else {
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_millis(40));
+        match job.result.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            outcome => {
+                panel.stop();
+                panel.failed = !matches!(outcome, Ok(true));
+                return;
+            }
+        }
+        if job.frames.has_changed().unwrap_or(false) {
+            if let Some((stamp, data)) = job.frames.borrow_and_update().as_ref() {
+                let image = egui::ColorImage::from_rgba_unmultiplied([640, 480], data);
+                let texture = ctx.load_texture("window-view", image, egui::TextureOptions::LINEAR);
+                panel.image = Some((*stamp, texture));
+            }
+        }
+        if panel
+            .image
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(2))
+        {
+            panel.stop();
+            panel.failed = true;
+        }
+    }
+
+    pub(super) fn window_controls(&mut self, ui: &mut egui::Ui) {
+        let enabled = session::available() && data_access::ready(self);
+        if let Some(job) = &self.window_view.job {
+            let mut cancel = false;
+            ui.horizontal_wrapped(|ui| {
+                let state = job.state.borrow();
+                match &*state {
+                    State::Starting => {
+                        ui.spinner();
+                    }
+                    State::Pick(names) => {
+                        egui::ComboBox::from_id_salt("local-window")
+                            .selected_text("选择窗口")
+                            .show_ui(ui, |ui| {
+                                for (i, name) in names.iter().enumerate() {
+                                    if ui.button(name).clicked() {
+                                        let _ = job.controls.try_send(Control::Select(i as u8));
+                                    }
+                                }
+                            });
+                    }
+                    State::Invited => {
+                        ui.label("另一台邀请你观看一个窗口 · 最多 10 分钟");
+                        if ui.add(desktop_style::primary("接受")).clicked() {
+                            let _ = job.controls.try_send(Control::Accept);
+                        }
+                    }
+                    State::Listening => {
+                        ui.label("等待另一台选择窗口");
+                    }
+                    State::Waiting => {
+                        ui.label("等待另一台接受");
+                    }
+                    State::Watching | State::Sharing => {
+                        let left = 600u64.saturating_sub(job.started.elapsed().as_secs());
+                        let label = if matches!(*state, State::Sharing) {
+                            "正在共享"
+                        } else {
+                            "仅观看"
+                        };
+                        ui.label(format!("{label} · {}:{:02}", left / 60, left % 60));
+                    }
+                }
+                let action = match *state {
+                    State::Sharing | State::Watching => "停止",
+                    State::Invited => "拒绝",
+                    _ => "取消",
+                };
+                cancel = ui.button(action).clicked();
+            });
+            if cancel {
+                self.window_view.stop();
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(((ui.available_width() - 310.0) * 0.5).max(0.0));
+            let select = ui
+                .add_enabled(enabled, desktop_style::primary("选择窗口"))
+                .clicked();
+            let receive = ui
+                .add_enabled(enabled, egui::Button::new("接收邀请"))
+                .clicked();
+            if select || receive {
+                if self.begin_view(select).is_err() {
+                    self.window_view.failed = true;
+                }
+                ui.ctx().request_repaint();
+            }
+            ui.small(if self.window_view.failed {
+                "未能继续，请重试"
+            } else if !session::available() {
+                "未安装窗口组件"
+            } else if !enabled {
+                "请先配对"
+            } else {
+                "仅观看 · 最多 10 分钟"
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Identity;
+
+    #[test]
+    fn terminal_paths_drop_the_texture_and_reject_late_frames() -> Result<()> {
+        let fixture = crate::tests::Fixture::new()?;
+        let mut app = App::load(fixture.path.clone());
+        Identity::create(&app.identity_dir())?;
+        let peer = Identity::generate()?;
+        std::fs::write(app.dir.join("trusted-peer.crt.der"), &peer.certificate)?;
+        app.config.fingerprint = Some(peer.fingerprint());
+        let ctx = egui::Context::default();
+        for mode in 0..5 {
+            app.page = Page::Sharing;
+            let (pin, _, _) = data_access::Pin::load(&app)?;
+            let (controls, _commands) = mpsc::channel(1);
+            let (_state, state) = watch::channel(State::Watching);
+            let (pixels, frames) = watch::channel(None);
+            let (cancel, mut cancelled) = oneshot::channel();
+            let (finish, result) = oneshot::channel();
+            app.window_view.job = Some(Job {
+                pin,
+                controls,
+                state,
+                frames,
+                _cancel: cancel,
+                result,
+                started: Instant::now(),
+                connected: false,
+            });
+            pixels.send_replace(Some((Instant::now(), vec![255; 640 * 480 * 4])));
+            app.poll_window_view(&ctx);
+            assert!(app.window_view.image.is_some());
+            match mode {
+                0 => app.window_view.stop(),
+                1 => finish.send(false).unwrap(),
+                2 => app.page = Page::Displays,
+                3 => app.window_view.job.as_mut().unwrap().started -= Duration::from_secs(601),
+                _ => app.stop(),
+            }
+            app.poll_window_view(&ctx);
+            assert!(app.window_view.image.is_none() && !app.window_view.active());
+            assert!(pixels.is_closed());
+            assert_eq!(
+                cancelled.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+        }
+        drop(app);
+        fixture.close()
+    }
+}

@@ -111,13 +111,10 @@ impl App {
             .fill(desktop_style::selection_colors(ui).0)
             .show(ui, |ui| {
                 title(ui, Icon::Device, "窗口");
-                window_art(ui);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(((ui.available_width() - 248.0) * 0.5).max(0.0));
-                    ui.add_enabled(false, desktop_style::primary("选择窗口"))
-                        .on_disabled_hover_text("单窗口观看尚未接入当前应用");
-                    ui.small("仅观看 · 暂不可用");
-                });
+                if !self.window_view.preview(ui) {
+                    window_art(ui);
+                }
+                self.window_controls(ui);
             });
         ui.add_space(4.0);
         if ui.available_width() >= 438.0 {
