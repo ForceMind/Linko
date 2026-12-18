@@ -3,6 +3,13 @@
 这是既有 Rust 工程的延续，不是重建项目。仓库 ForceMind/Linko（原名PeerGlide），main，MIT。
 先重新读取 GitHub 当前 main/PR/Issues/CI，不把本文件中的历史 SHA 当作最新状态。
 
+### 窗口观看与同源候选
+
+从 #500 接续。窗口观看可独立启动，若观看中键鼠后来连上又断开，也应清屏并拒绝迟到帧。
+回归入口为 `terminal_paths_drop_the_texture_and_reject_late_frames`。Mac 媒体包复用常规包
+的日期版本和用途说明，保留独立标识及 macOS 14 最低要求。核验时区分媒体包的挂载与
+真实窗口回环、常规包的升级回滚和 #3/C06 的双机验收。
+
 ### 2026-12-18 虚拟麦克风和跨应用拖放
 
 候选 #488–492 的[验证记录](VALIDATION.md#虚拟麦克风和跨应用拖放候选)区分了

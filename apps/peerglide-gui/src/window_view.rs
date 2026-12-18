@@ -30,7 +30,7 @@ struct Job {
     _cancel: oneshot::Sender<()>,
     result: oneshot::Receiver<bool>,
     started: Instant,
-    connected: bool,
+    observed_connection: bool,
 }
 
 #[derive(Default)]
@@ -123,7 +123,7 @@ impl App {
             _cancel: cancel,
             result,
             started: Instant::now(),
-            connected: self.connected,
+            observed_connection: self.connected,
         });
         Ok(())
     }
@@ -136,7 +136,7 @@ impl App {
             || self.page != Page::Sharing
             || self.window_hidden
             || self.stopping.is_some()
-            || (job.connected && !self.connected)
+            || (job.observed_connection && !self.connected)
             || job.started.elapsed() >= Duration::from_secs(600)
         {
             self.window_view.stop();
@@ -146,6 +146,8 @@ impl App {
         let Some(job) = &mut panel.job else {
             return;
         };
+        // Viewing can start independently while the input worker is still connecting.
+        job.observed_connection |= self.connected;
         ctx.request_repaint_after(Duration::from_millis(40));
         match job.result.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
@@ -353,8 +355,9 @@ mod tests {
         std::fs::write(app.dir.join("trusted-peer.crt.der"), &peer.certificate)?;
         app.config.fingerprint = Some(peer.fingerprint());
         let ctx = egui::Context::default();
-        for mode in 0..5 {
+        for mode in 0..7 {
             app.page = Page::Sharing;
+            app.connected = mode == 4;
             let (pin, _, _) = data_access::Pin::load(&app)?;
             let (controls, _commands) = mpsc::channel(1);
             let (_state, state) = watch::channel(State::Watching);
@@ -369,7 +372,7 @@ mod tests {
                 _cancel: cancel,
                 result,
                 started: Instant::now(),
-                connected: false,
+                observed_connection: app.connected,
             });
             pixels.send_replace(Some((Instant::now(), vec![255; 640 * 480 * 4])));
             app.poll_window_view(&ctx);
@@ -379,6 +382,14 @@ mod tests {
                 1 => finish.send(false).unwrap(),
                 2 => app.page = Page::Displays,
                 3 => app.window_view.job.as_mut().unwrap().started -= Duration::from_secs(601),
+                4 => app.connected = false,
+                5 => {
+                    app.connected = true;
+                    app.poll_window_view(&ctx);
+                    assert!(app.window_view.image.is_some());
+                    app.connected = false;
+                    pixels.send_replace(Some((Instant::now(), vec![0; 640 * 480 * 4])));
+                }
                 _ => app.stop(),
             }
             app.poll_window_view(&ctx);
