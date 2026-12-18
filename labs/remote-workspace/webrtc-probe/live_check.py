@@ -15,7 +15,9 @@ size = (1920 * 1080 if hd else 640 * 480) * 4
 
 
 def start(role):
-    child = subprocess.Popen([worker, "--paired"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    env = dict(os.environ, LINKO_SYNTHETIC_FRAME_COUNTS="1")
+    child = subprocess.Popen([worker, "--paired"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             env=env)
     child.stdin.write(struct.pack("<II", role, 0x7f000001))
     child.stdin.flush()
     return child
