@@ -283,7 +283,14 @@ mod tests {
             drag_generation: 1,
             layout_generation: 2,
         };
-        for case in ["copy", "legacy", "old-target", "denied", "cancel", "disconnect"] {
+        for case in [
+            "copy",
+            "legacy",
+            "old-target",
+            "denied",
+            "cancel",
+            "disconnect",
+        ] {
             let (input, peer) = pair(&left, &right).await?;
             let (x, y) = pair(&src, &dst).await?;
             let send = async {
@@ -330,8 +337,8 @@ mod tests {
                         })
                     },
                     |copy, promised| {
-                        let matches = promised == (case != "legacy")
-                            && id.get() == promised.then_some(copy);
+                        let matches =
+                            promised == (case != "legacy") && id.get() == promised.then_some(copy);
                         async move {
                             ensure!(matches && case != "cancel");
                             Ok(())
