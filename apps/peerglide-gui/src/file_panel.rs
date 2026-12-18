@@ -1072,6 +1072,10 @@ impl Panel {
         }
         if let Some(offer) = &active.offer {
             ui.separator();
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            if self.deferred_delivery.is_some() {
+                ui.weak("接收并校验后，目标应用将获得 Linko.file 副本。恢复暂存文件会取消拖放。");
+            }
             ui.label(format!("{} 字节", offer.size));
             ui.label(format!("续传编号 {}", encode_id(offer.id)));
             ui.weak("每个接收目录累计配额 8 GiB。已存在的文件会保留。");

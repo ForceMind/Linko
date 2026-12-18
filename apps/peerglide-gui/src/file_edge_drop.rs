@@ -186,12 +186,12 @@ impl Offer {
             ticket.drop_file(app)?;
             self.pending = Some(path);
         }
-        if self.native && self.pending.is_none() {
-            if self.hovering.load(Ordering::Acquire) {
-                if self.ticket.is_none() {
-                    self.ticket = Some(EdgeCopy::begin(app, true)?);
-                }
-            }
+        if self.native
+            && self.pending.is_none()
+            && self.hovering.load(Ordering::Acquire)
+            && self.ticket.is_none()
+        {
+            self.ticket = Some(EdgeCopy::begin(app, true)?);
         }
         if let Some(ticket) = &mut self.ticket {
             if let Some(id) = ticket.poll(app)? {
