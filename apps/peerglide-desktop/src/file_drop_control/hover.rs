@@ -42,13 +42,14 @@ impl Task {
         };
         let mut peer = input.remote_address();
         peer.set_port(PORT);
-        let port = if sending { 0 } else { PORT };
+        let port = if sending || cfg!(test) { 0 } else { PORT };
         let bind = if peer.is_ipv4() {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))
         };
         let endpoint = layout_reservation::endpoint(bind, config.identity, config.pin)?;
+        let bound = endpoint.local_addr()?.port();
         let input = input.clone();
         let pin = config.pin.to_vec();
         let arm = arm.clone();
@@ -81,7 +82,7 @@ impl Task {
                     ensure!(gate.released_primary(hold));
                     release
                 } else {
-                    tx.send(Event::armed(session, request, PORT)).await?;
+                    tx.send(Event::armed(session, request, bound)).await?;
                     let link = endpoint.accept().await.context("listener ended")?.await?;
                     ensure!(link.remote_address().ip() == peer.ip());
                     let registration = &arm.release;
@@ -135,5 +136,75 @@ impl Task {
 
     pub fn poll(&mut self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::IntoFuture;
+
+    #[tokio::test]
+    async fn real_input_binding_waits_for_the_receiving_gui_before_file_offer() -> Result<()> {
+        let a = Identity::generate()?;
+        let b = Identity::generate()?;
+        let bind = "127.0.0.1:0".parse()?;
+        let client = peerglide_transport::endpoint(bind, &a, &b.certificate)?;
+        let server = peerglide_transport::endpoint(bind, &b, &a.certificate)?;
+        let connect = client.connect(server.local_addr()?, "peerglide.local")?;
+        let accept = server.accept().await.context("missing input")?;
+        let (input, remote) = tokio::try_join!(connect, accept.into_future())?;
+        let controller = Controller::default();
+        let (scope, mut mailbox) = controller.open()?;
+        let session = scope.session;
+        controller.submit(Command::Hover {
+            session,
+            request: 1,
+            sending: false,
+        });
+        let config = Config {
+            controller: &controller,
+            identity: &b,
+            pin: &a.certificate,
+        };
+        let gate = CaptureGate::default();
+        let (route, _) = Route::update(&scope, &mut mailbox, config, &remote, Some(&gate), true);
+        let Some(Route::Hover(mut task)) = route else {
+            anyhow::bail!("receiver did not arm");
+        };
+        let ready = task.events.recv().await.context("no ready event")?;
+        let mut target = server.local_addr()?;
+        target.set_port(ready.port.context("no listener")?);
+        let sidecar = layout_reservation::endpoint(bind, &a, &b.certificate)?;
+        let link = sidecar.connect(target, "peerglide.local")?.await?;
+        let hover = Hover {
+            format: Format::File,
+            drag_generation: 1,
+            layout_generation: 1,
+        };
+        let pending = drag_intent::announce(link, &input, &b.certificate, hover).await?;
+        let release = pending.release(hover);
+        tokio::pin!(release);
+        let event = tokio::select! {
+            _ = &mut release => anyhow::bail!("release before registration"),
+            result = task.events.recv() => result.context("missing registration")?,
+        };
+        assert_eq!(event.state, State::CopyPending);
+        controller.submit(Command::ExpectCopy {
+            session,
+            request: 2,
+        });
+        let early = tokio::time::timeout(Duration::from_millis(20), &mut release).await;
+        assert!(early.is_err());
+        controller.submit(Command::ExpectCopy {
+            session,
+            request: 1,
+        });
+        let received = release.await?;
+        assert_eq!(Some(received.correlation(hover)?), event.copy_id);
+        let done = task.events.recv().await.context("no final receipt")?;
+        assert_eq!(done.state, State::CopyReleased);
+        assert_eq!(done.copy_id, event.copy_id);
+        Ok(())
     }
 }

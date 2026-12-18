@@ -553,26 +553,11 @@ mod tests {
         let now = Instant::now();
         let primary = display(1, [0.0, 0.0, 1200.0, 900.0]);
         let layout = Layout::new(primary.id, vec![primary]).unwrap();
-        let (sender, events) = mpsc::sync_channel(1);
         let ctx = egui::Context::default();
-        let offer = Offer {
-            pin,
-            target: "127.0.0.1:24873".parse()?,
-            edge: Edge::Right,
-            placement: placement(&layout, Edge::Right, ctx.zoom_factor())?,
-            layout,
-            zoom: ctx.zoom_factor(),
-            expires: now + LIFETIME,
-            next_layout_check: now + LAYOUT_POLL,
-            id: egui::ViewportId::from_hash_of("edge-lifetime-test"),
-            parent: ctx,
-            live: Arc::new(AtomicBool::new(true)),
-            attempts: Arc::new(AtomicUsize::new(0)),
-            sender,
-            events,
-        };
+        let target = "127.0.0.1:24873".parse()?;
+        let offer = Offer::with_layout(&ctx, pin, target, Edge::Right, layout)?;
         assert!(offer.current(&app, now));
-        assert!(!offer.current(&app, now + LIFETIME));
+        assert!(!offer.current(&app, offer.expires));
         app.page = Page::Home;
         assert!(!offer.current(&app, now));
         app.page = Page::Transfers;
