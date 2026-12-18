@@ -88,14 +88,27 @@ with (resources / "NOTICE.txt").open("wb") as notes:
             notes.write(path.read_bytes())
 
 
-def motion_rates(log):
+def motion_rates(result):
     # Never forward arbitrary child stderr, titles, frame data or session descriptions.
     samples = {stage: [] for stage in ("capture", "tx", "rx", "display")}
+    log = result.stderr
+    if result.returncode:
+        print(f"Native motion test exited {result.returncode}", flush=True)
+        for line in log.splitlines():
+            for path in re.findall(rb"window_view(?:/session)?\.rs:[0-9]+:[0-9]+", line):
+                print("Native test failure at " + path.decode(), flush=True)
+            for reason in (b"lost preview", b"window job ended early", b"window panel timeout",
+                           b"moving stripe not observed", b"fixture", b"deadline has elapsed"):
+                if reason in line:
+                    print("Native fixture: " + reason.decode(), flush=True)
     for line in log.rsplit(b"Motion begin", 1)[-1].splitlines():
         if not re.fullmatch(rb"Motion (capture|tx|rx|display)( [a-z]+=[0-9]+)+", line):
             continue
         parts = line.decode("ascii").split()
         samples[parts[1]].append({k: int(v) for k, v in (p.split("=") for p in parts[2:])})
+    for stage, rows in samples.items():
+        print(f"Motion {stage} cumulative: {rows}", flush=True)
+    result.check_returncode()
     for stage, rows in samples.items():
         if len(rows) < 4:
             raise RuntimeError(f"missing motion samples for {stage}")
@@ -104,7 +117,6 @@ def motion_rates(log):
         seconds = (last["ms"] - first["ms"]) / 1000
         rates = {k: round((last[k] - first[k]) / seconds, 2) for k in first if k != "ms"}
         print(f"Motion {stage} fps over {seconds:.2f}s: {rates}", flush=True)
-        print(f"Motion {stage} cumulative: {rows}", flush=True)
         if any(rate <= 0 for key, rate in rates.items() if key != "dropped"):
             raise RuntimeError(f"inactive motion stage {stage}")
 
@@ -148,7 +160,7 @@ def native_check(folder):
                                 cwd=helpers, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=125)
         if not win:
-            motion_rates(result.stderr)
+            motion_rates(result)
         result.check_returncode()
         if b"both colors and remote stop passed" not in result.stdout:
             raise RuntimeError("native capture check did not exercise both colors")

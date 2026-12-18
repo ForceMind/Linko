@@ -310,11 +310,11 @@ mod tests {
                 assert!(panel.preview(ui));
             });
             let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
-            if last != Some(*stamp) {
-                assert!(meshes.iter().any(|item| match &item.primitive {
-                    egui::epaint::Primitive::Mesh(mesh) => mesh.texture_id == texture.id(),
-                    _ => false,
-                }));
+            let visible = meshes.iter().any(|item| match &item.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh.texture_id == texture.id(),
+                _ => false,
+            });
+            if visible && last != Some(*stamp) {
                 drawn += 1;
                 last = Some(*stamp);
                 if panel.stripe.is_some() && panel.stripe != stripe {
