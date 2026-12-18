@@ -150,6 +150,108 @@ mod native {
     const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
     const LAYOUT_POLL: Duration = Duration::from_millis(500);
 
+    pub(crate) struct EdgeCopy {
+        link: Link,
+        session: Option<u32>,
+        request: u32,
+        sending: bool,
+        ready: bool,
+        dropped: bool,
+        expires: Instant,
+    }
+
+    impl EdgeCopy {
+        pub(crate) fn begin(app: &mut App, sending: bool) -> Result<Self> {
+            let request = next_request(app)?;
+            let worker = app.worker_state.clone().context("键鼠会话已结束")?;
+            ensure!(same_worker(app, &worker) && app.connected);
+            let epoch = worker
+                .7
+                .lock()
+                .ok()
+                .and_then(|mut inbox| inbox.begin())
+                .context("未连接")?;
+            let link = Link { worker, epoch };
+            link.send(app, Command::Inspect)?;
+            Ok(Self {
+                link,
+                session: None,
+                request,
+                sending,
+                ready: false,
+                dropped: false,
+                expires: Instant::now() + REPLY_TIMEOUT,
+            })
+        }
+
+        pub(crate) fn ready(&self) -> bool {
+            self.ready && !self.dropped
+        }
+
+        pub(crate) fn drop_file(&mut self, app: &mut App) -> Result<()> {
+            ensure!(self.ready() && self.sending && Instant::now() < self.expires);
+            self.dropped = true;
+            self.link.send(
+                app,
+                Command::Dropped {
+                    session: self.session.context("未就绪")?,
+                    request: self.request,
+                },
+            )
+        }
+
+        pub(crate) fn poll(&mut self, app: &mut App) -> Result<Option<[u8; 16]>> {
+            ensure!(self.link.current(app) && Instant::now() < self.expires);
+            let (_, events) = self
+                .link
+                .worker
+                .7
+                .lock()
+                .ok()
+                .and_then(|mut inbox| inbox.take(self.link.epoch))
+                .context("拖放会话已变化")?;
+            for Reply { event, .. } in events {
+                if self.session.is_none() && event.state == State::Session {
+                    self.session = Some(event.session);
+                    self.link.send(
+                        app,
+                        Command::Hover {
+                            session: event.session,
+                            request: self.request,
+                            sending: self.sending,
+                        },
+                    )?;
+                } else if Some(event.session) == self.session && event.request == self.request {
+                    match (self.sending, event.state) {
+                        (true, State::HoverReady) | (false, State::Armed) if !self.ready => {
+                            self.ready = true;
+                            let secs = if self.sending { 5 } else { 60 };
+                            self.expires = Instant::now() + Duration::from_secs(secs);
+                        }
+                        (_, State::CopyReleased) if self.ready && self.dropped == self.sending => {
+                            self.ready = false;
+                            return Ok(event.copy_id);
+                        }
+                        _ => anyhow::bail!("拖放已取消"),
+                    }
+                }
+            }
+            Ok(None)
+        }
+
+        pub(crate) fn cancel(self, app: &mut App) {
+            if let Some(session) = self.session {
+                let _ = self.link.send(
+                    app,
+                    Command::Cancel {
+                        session,
+                        request: self.request,
+                    },
+                );
+            }
+        }
+    }
+
     pub(crate) struct LayoutPoll(Instant);
 
     impl LayoutPoll {
@@ -1473,7 +1575,7 @@ mod native {
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 pub(super) use native::NativeDelivery;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-pub(super) use native::{next_request, LayoutPoll, Reservation, Status};
+pub(super) use native::{next_request, EdgeCopy, LayoutPoll, Reservation, Status};
 
 #[cfg(test)]
 mod tests {
