@@ -10,6 +10,33 @@
 
 #ifdef LINKO_HD
 #import "sdk/objc/base/RTCVideoCodecInfo.h"
+#include "api/video/video_frame_buffer.h"
+#include "third_party/libyuv/include/libyuv/convert_argb.h"
+
+// Avoid copying the full decoded surface into a temporary I420 image.
+static bool LinkoCopyNativeFrame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                 uint8_t* rgba) {
+    @autoreleasepool {
+        id image = webrtc::NativeToObjCVideoFrameBuffer(frame);
+        if (![image isKindOfClass:[RTC_OBJC_TYPE(RTCCVPixelBuffer) class]]) return false;
+        CVPixelBufferRef surface = ((RTC_OBJC_TYPE(RTCCVPixelBuffer)*)image).pixelBuffer;
+        if (!surface || CVPixelBufferGetWidth(surface) != 1920 ||
+            CVPixelBufferGetHeight(surface) != 1080 || CVPixelBufferGetPlaneCount(surface) != 2)
+            return false;
+        const auto format = CVPixelBufferGetPixelFormatType(surface);
+        const bool full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        if (!full && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) return false;
+        if (CVPixelBufferLockBaseAddress(surface, kCVPixelBufferLock_ReadOnly)) return false;
+        const auto* y = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(surface, 0));
+        const auto* uv = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(surface, 1));
+        const int ys = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(surface, 0));
+        const int uvs = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(surface, 1));
+        const bool ok = y && uv && ys >= 1920 && uvs >= 1920 &&
+            libyuv::NV12ToABGR(y, ys, uv, uvs, rgba, 1920 * 4, 1920, 1080) == 0;
+        CVPixelBufferUnlockBaseAddress(surface, kCVPixelBufferLock_ReadOnly);
+        return ok;
+    }
+}
 
 // Both factories must advertise the same format as the fixed Windows worker.
 static NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *LinkoHDFormats(void) {

@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,10 @@
 #include "api/environment/environment_factory.h"
 #include "api/jsep.h"
 #include "api/make_ref_counted.h"
+#ifdef LINKO_HD
+#include "api/stats/rtc_stats_report.h"
+#include "api/stats/rtcstats_objects.h"
+#endif
 #include "api/media_stream_interface.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtp_receiver_interface.h"
@@ -703,6 +708,26 @@ std::string IceUser(const std::string& sdp) {
     return sdp.substr(start, sdp.find_first_of("\r\n", start) - start);
 }
 
+#ifdef LINKO_HD
+class FrameCounts : public webrtc::RTCStatsCollectorCallback {
+ public:
+    void OnStatsDelivered(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& report) override {
+        for (const auto* stats : report->GetStatsOfType<webrtc::RTCOutboundRtpStreamStats>()) {
+            std::fprintf(stderr, "HD counts encoded=%u sent=%u encode_ms=%.1f\n",
+                         stats->frames_encoded.value_or(0), stats->frames_sent.value_or(0),
+                         stats->total_encode_time.value_or(0) * 1000);
+        }
+        for (const auto* stats : report->GetStatsOfType<webrtc::RTCInboundRtpStreamStats>()) {
+            std::fprintf(stderr, "HD counts received=%u decoded=%u dropped=%u decode_ms=%.1f\n",
+                         stats->frames_received.value_or(0), stats->frames_decoded.value_or(0),
+                         stats->frames_dropped.value_or(0), stats->total_decode_time.value_or(0) * 1000);
+        }
+        done.set_value();
+    }
+    std::promise<void> done;
+};
+#endif
+
 #ifdef LINKO_LIVE_VIEW
 int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
     std::vector<uint8_t> frame(kWidth * kHeight * 4);
@@ -725,16 +750,29 @@ int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
             }
             if (decoded->width() != kWidth || decoded->height() != kHeight ||
                 Clock::now() >= receipt + 2s) return 42;
-            auto pixels = decoded->ToI420ForInspection();
-            // Little-endian ABGR is opaque RGBA in the pinned App pipe.
-            if (!pixels || libyuv::I420ToABGR(pixels->DataY(), pixels->StrideY(),
-                    pixels->DataU(), pixels->StrideU(), pixels->DataV(), pixels->StrideV(),
-                    frame.data(), kWidth * 4, kWidth, kHeight)) return 43;
+#if defined(__APPLE__) && defined(LINKO_HD)
+            if (!LinkoCopyNativeFrame(decoded, frame.data()))
+#endif
+            {
+                auto pixels = decoded->ToI420ForInspection();
+                // Little-endian ABGR is opaque RGBA in the pinned App pipe.
+                if (!pixels || libyuv::I420ToABGR(pixels->DataY(), pixels->StrideY(),
+                        pixels->DataU(), pixels->StrideU(), pixels->DataV(), pixels->StrideV(),
+                        frame.data(), kWidth * 4, kWidth, kHeight)) return 43;
+            }
             if (std::fwrite(frame.data(), 1, frame.size(), stdout) != frame.size() ||
                 std::fflush(stdout)) break;
         }
         deadline = Clock::now() + 2s;
     }
+#ifdef LINKO_HD
+    if (std::getenv("LINKO_SYNTHETIC_FRAME_COUNTS")) {
+        auto stats = webrtc::make_ref_counted<FrameCounts>();
+        auto ready = stats->done.get_future();
+        endpoint.peer->GetStats(stats.get());
+        if (ready.wait_for(1s) != std::future_status::ready) return 45;
+    }
+#endif
     return endpoint.Close() ? 0 : 44;
 }
 #endif
