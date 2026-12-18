@@ -255,7 +255,11 @@ fn transport(alpn: &[u8]) -> Arc<quinn::TransportConfig> {
         let frame = peerglide_protocol::audio::FRAME_BYTES;
         t.datagram_receive_buffer_size(Some(16 * frame));
         t.datagram_send_buffer_size(4 * frame);
-    } else if alpn == data::ALPN || alpn == layout_reservation::ALPN || alpn == viewing::ALPN {
+    } else if alpn == data::ALPN
+        || alpn == layout_reservation::ALPN
+        || alpn == viewing::ALPN
+        || alpn == viewing::HD_ALPN
+    {
         t.datagram_receive_buffer_size(None);
         t.datagram_send_buffer_size(0);
     } else {
@@ -318,6 +322,14 @@ fn endpoint_alpn(
     })
 }
 
+fn protocols(alpn: &[u8]) -> Vec<Vec<u8>> {
+    if alpn == viewing::HD_ALPN {
+        vec![alpn.to_vec(), viewing::ALPN.to_vec()]
+    } else {
+        vec![alpn.to_vec()]
+    }
+}
+
 fn endpoint_with(
     identity: &Identity,
     peer: &[u8],
@@ -330,7 +342,7 @@ fn endpoint_with(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots(peer)?)
         .with_client_auth_cert(vec![identity.cert()], identity.key())?;
-    client.alpn_protocols = vec![alpn.to_vec()];
+    client.alpn_protocols = protocols(alpn);
     let mut c = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client)?));
     c.transport_config(transport(alpn));
     let mut e = bind(server)?;
@@ -352,7 +364,7 @@ fn server_config(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.cert()], identity.key())?;
-    server.alpn_protocols = vec![alpn.to_vec()];
+    server.alpn_protocols = protocols(alpn);
     let mut config =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server)?));
     config.transport_config(transport(alpn));

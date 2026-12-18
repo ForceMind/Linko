@@ -11,9 +11,10 @@ use zeroize::Zeroizing;
 
 mod description;
 mod invitation;
-pub use invitation::Invitation;
+pub use invitation::{Invitation, Prepared};
 
 pub(super) const ALPN: &[u8] = b"linko-remote-control/1";
+pub(super) const HD_ALPN: &[u8] = b"linko-window-1080p30/1";
 const EXPORTER: &[u8] = b"EXPORTER-Linko-Window-View-v1";
 const WAIT: Duration = Duration::from_secs(10);
 const MAX_DESCRIPTION: usize = 32 * 1024;
@@ -67,6 +68,16 @@ impl Listener {
         peer: PeerPin,
         consent: Duration,
     ) -> Result<Self> {
+        Self::bind_profiles(addr, local, peer, consent, false).await
+    }
+
+    pub async fn bind_profiles(
+        addr: SocketAddr,
+        local: &Identity,
+        peer: PeerPin,
+        consent: Duration,
+        hd: bool,
+    ) -> Result<Self> {
         ensure!(!consent.is_zero() && consent <= Duration::from_secs(600));
         let deadline = Instant::now() + consent;
         let (peer, enrollment) = peer.bind(local);
@@ -76,7 +87,7 @@ impl Listener {
         );
         enrollment.check().await?;
         Ok(Self {
-            endpoint: endpoint_alpn(addr, local, &peer, ALPN)?,
+            endpoint: endpoint_alpn(addr, local, &peer, if hd { HD_ALPN } else { ALPN })?,
             peer,
             enrollment,
             deadline,
@@ -152,9 +163,11 @@ impl Listener {
             .context("missing viewing handshake")?
             .downcast::<HandshakeData>()
             .map_err(|_| anyhow::anyhow!("invalid viewing handshake"))?;
-        ensure!(data.protocol.as_deref() == Some(ALPN));
+        let hd = data.protocol.as_deref() == Some(HD_ALPN);
+        ensure!(hd || data.protocol.as_deref() == Some(ALPN));
         verify_peer(&connection, &self.peer)?;
         let view = View {
+            hd,
             connection,
             _endpoint: self.endpoint.clone(),
             enrollment: self.enrollment.clone(),
@@ -167,6 +180,7 @@ impl Listener {
 
 /// Media lifetime guard. Race the worker against ended() and clear on either exit.
 pub struct View {
+    hd: bool,
     connection: Connection,
     _endpoint: Endpoint,
     enrollment: Enrollment,
