@@ -199,7 +199,8 @@ impl Offer {
             self.ticket = Some(EdgeCopy::begin(app, true, self.basename.get().cloned())?);
         }
         if let Some(ticket) = &mut self.ticket {
-            if let Some(id) = ticket.poll(app)? {
+            let source = Some((self.live.as_ref(), self.hovering.as_ref()));
+            if let Some(id) = ticket.poll(app, &self.pin, source)? {
                 self.validate_drop(app, Instant::now())?;
                 return Ok(Some((self.pending.take().context("未收到文件")?, Some(id))));
             }
@@ -324,6 +325,8 @@ impl Offer {
                 "松开发送"
             } else if hovering.load(Ordering::Acquire) {
                 "等待另一台就绪"
+            } else if !native {
+                "拖入一个文件，松开发送"
             } else {
                 "拖入后向另一台预告文件名"
             };

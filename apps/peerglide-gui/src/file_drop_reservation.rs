@@ -145,7 +145,10 @@ mod native {
     use std::{
         io::Write,
         net::SocketAddr,
-        sync::{atomic::Ordering, Arc},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
         time::{Duration, Instant},
     };
 
@@ -239,7 +242,12 @@ mod native {
             )
         }
 
-        pub(crate) fn poll(&mut self, app: &mut App) -> Result<Option<[u8; 16]>> {
+        pub(crate) fn poll(
+            &mut self,
+            app: &mut App,
+            pin: &Pin,
+            source: Option<(&AtomicBool, &AtomicBool)>,
+        ) -> Result<Option<[u8; 16]>> {
             ensure!(self.link.current(app) && Instant::now() < self.expires);
             let (fence, events) = self
                 .link
@@ -251,6 +259,17 @@ mod native {
                 .context("拖放会话已变化")?;
             for Reply { event, lease_fence } in events {
                 if self.session.is_none() && event.state == State::Session {
+                    // An inspection reply can arrive after the offer was withdrawn.
+                    // Recheck only at admission: a committed drag may leave the strip.
+                    pin.recheck(app)?;
+                    if self.sending {
+                        let (live, hovering) = source.context("边沿发送已取消")?;
+                        ensure!(
+                            live.load(Ordering::Acquire) && hovering.load(Ordering::Acquire),
+                            "已离开边沿，拖放取消"
+                        );
+                    }
+                    ensure!(Instant::now() < self.expires);
                     self.session = Some(event.session);
                     let command = if let Some(name) = self.name.take() {
                         ensure!(self.sending);
@@ -1790,7 +1809,7 @@ mod native {
             Ok(commands)
         }
 
-        fn exercise_approval(fault: Option<DropFault>) -> Result<()> {
+        fn drag_fixture() -> Result<(crate::tests::Fixture, App, Pin, Arc<WorkerSnapshot>)> {
             let fixture = crate::tests::Fixture::new()?;
             let mut app = App::load(fixture.path.clone());
             Identity::create(&app.identity_dir())?;
@@ -1820,6 +1839,45 @@ mod native {
                 .unwrap()
                 .connection(WorkerState::Authenticated);
             app.worker_state = Some(worker.clone());
+            Ok((fixture, app, pin, worker))
+        }
+
+        #[test]
+        fn delayed_inspection_cannot_disclose_a_withdrawn_basename() -> Result<()> {
+            let (fixture, mut app, pin, worker) = drag_fixture()?;
+            for (live, over, revoked) in [
+                (true, true, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let mut ticket = EdgeCopy::begin(&mut app, true, Some("sample.tar.gz".into()))?;
+                worker
+                    .7
+                    .lock()
+                    .unwrap()
+                    .publish(Event::new(3, 0, State::Session, None));
+                if revoked {
+                    std::fs::remove_file(app.dir.join("trusted-peer.crt.der"))?;
+                }
+                let active = AtomicBool::new(live);
+                let hovering = AtomicBool::new(over);
+                let result = ticket.poll(&mut app, &pin, Some((&active, &hovering)));
+                assert_eq!(result.is_ok(), live && over && !revoked);
+                ticket.cancel(&mut app);
+            }
+            let output = app.child.take().unwrap().wait_with_output()?;
+            assert!(output.status.success());
+            let commands = String::from_utf8(output.stdout)?;
+            assert_eq!(commands.matches("fixture fd inspect").count(), 4);
+            assert_eq!(commands.matches("fixture fd named ").count(), 1);
+            assert_eq!(commands.matches("sample.tar.gz").count(), 1);
+            drop(app);
+            fixture.close()
+        }
+
+        fn exercise_approval(fault: Option<DropFault>) -> Result<()> {
+            let (fixture, mut app, pin, worker) = drag_fixture()?;
 
             let now = Instant::now();
             let mut reservation = Reservation::new(

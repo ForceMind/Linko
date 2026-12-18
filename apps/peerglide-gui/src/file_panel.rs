@@ -289,16 +289,14 @@ impl Panel {
                 let listening = self
                     .active
                     .as_ref()
-                    .is_some_and(|a| !a.stopping && a.pin.matches(app) && a.offer.is_none());
+                    .filter(|a| !a.stopping && a.pin.matches(app) && a.offer.is_none());
                 let context = if ticket.dragging_target() {
                     receive_context(app, _ctx)
                 } else {
                     source_context(app, _ctx)
                 };
-                if !listening || !context {
-                    self.stop_edge(app);
-                } else {
-                    match ticket.poll(app) {
+                if let Some(active) = listening.filter(|_| context) {
+                    match ticket.poll(app, &active.pin, None) {
                         Ok(Some(id)) => {
                             self.deferred_delivery = ticket.take_delivery();
                             self.incoming_drag = None;
@@ -309,6 +307,8 @@ impl Panel {
                         }
                         Err(_) => self.stop_edge(app),
                     }
+                } else {
+                    self.stop_edge(app);
                 }
             }
             self.tick_source_handoff(app, _ctx);
