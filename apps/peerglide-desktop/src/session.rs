@@ -810,6 +810,14 @@ pub(super) async fn run_with_diagnostics(
                 }
             },
             changed=drop_requests.changed(),if drop_scope.is_some()=>{
+                // Readiness and release acknowledgements also wake the mailbox.
+                // They must not replace an in-flight authenticated hover.
+                if let Some(super::file_drop_control::Route::Hover(task)) = &drop_route {
+                    if changed.is_ok() && drop_requests.borrow_and_update().as_ref()
+                        .is_some_and(|arm| arm.request == task.request) {
+                        continue;
+                    }
+                }
                 drop(drop_route.take());
                 if changed.is_ok() && !*stop.borrow() {
                     if let (Some(scope), Some(config)) = (&drop_scope, file_drop) {
@@ -1257,7 +1265,21 @@ pub(super) async fn run_with_diagnostics(
                             continue;
                         }
                         size=(width,height);
-                        let entry=match primary_edge_entry(&mut edge_gate,edge,(x,y),size,now_ms(),topology.as_ref()) {
+                        let deferred = matches!(&drop_route,
+                            Some(super::file_drop_control::Route::Hover(task))
+                                if task.deferred && primary.is_some() && task.hold == primary);
+                        let point = if deferred {
+                            // The OS owns the file until release on the inset receiving strip.
+                            // Project the real drag along its exposed edge, retaining the
+                            // orthogonal coordinate and the normal topology checks.
+                            match edge {
+                                Edge::Left => (0.0, y),
+                                Edge::Right => (width - 1.0, y),
+                                Edge::Top => (x, 0.0),
+                                Edge::Bottom => (x, height - 1.0),
+                            }
+                        } else { (x, y) };
+                        let entry=match primary_edge_entry(&mut edge_gate,edge,point,size,now_ms(),topology.as_ref()) {
                             Ok(along)=>{count(Count::EdgeHit);Some(along)}
                             Err(reason)=>{count(reason);None}
                         };
@@ -1265,6 +1287,8 @@ pub(super) async fn run_with_diagnostics(
                         // Same order as the original condition chain; only the first blocker is tallied.
                         let gate_idle=capture.as_ref().is_some_and(|cap|cap.gate.idle());
                         let source_hold = match &drop_route {
+                            Some(super::file_drop_control::Route::Hover(task))
+                                if deferred && peer.supports(Input::Button { button: 1, down: true }) => task.hold,
                             Some(super::file_drop_control::Route::Source(source))
                                 if primary == Some(source.hold) && peer.supports(Input::Button { button: 1, down: true }) =>
                             {
@@ -1303,9 +1327,12 @@ pub(super) async fn run_with_diagnostics(
                                 }
                             }
                             if source_hold.is_some() {
-                                let (Some(scope), Some(config), Some(super::file_drop_control::Route::Source(source))) =
-                                    (&drop_scope, file_drop, drop_route.take()) else { continue; };
-                                let request = source.request;
+                                let (Some(scope), Some(config)) = (&drop_scope, file_drop) else { continue; };
+                                let request = match &drop_route {
+                                    Some(super::file_drop_control::Route::Source(source)) => source.request,
+                                    Some(super::file_drop_control::Route::Hover(task)) if deferred => task.request,
+                                    _ => continue,
+                                };
                                 let budget = Duration::from_millis(acquire.deadline.saturating_sub(now_ms()).min(450));
                                 let mut updates = drop_requests.clone();
                                 if scope.current(request) && cap.gate.commit_pending(token) {
@@ -1313,7 +1340,14 @@ pub(super) async fn run_with_diagnostics(
                                         biased;
                                         _ = super::stop_requested(&mut stop) => None,
                                         _ = updates.changed() => None,
-                                        result = tokio::time::timeout(budget, Box::pin(source.reserve(config, &c, next_lease))) =>
+                                        result = tokio::time::timeout(budget, Box::pin(async {
+                                            if let Some(super::file_drop_control::Route::Hover(task)) = &mut drop_route {
+                                                return task.reserve(next_lease).await;
+                                            }
+                                            let Some(super::file_drop_control::Route::Source(source)) = drop_route.take()
+                                                else { return Ok(None); };
+                                            source.reserve(config, &c, next_lease).await
+                                        })) =>
                                             result.ok().and_then(Result::ok).flatten(),
                                     };
                                 }
@@ -1396,6 +1430,19 @@ pub(super) async fn run_with_diagnostics(
                                         input_status.reporter.file_drop(FileDropEvent::new(
                                             scope.session, request, FileDropState::SourceReleased, Some(lease),
                                         ));
+                                    }
+                                    if let Some(super::file_drop_control::Route::Hover(task)) = &mut drop_route {
+                                        if task.request == request && task.deferred {
+                                            input_status.restore(capture.as_ref())?;
+                                            outgoing = None;
+                                            file_lease = None;
+                                            edge_gate.require_interior();
+                                            if !task.released() {
+                                                scope.retire(request);
+                                                send(&mut tx, &Message::Release { lease, cursor: None }).await?;
+                                            }
+                                            continue;
+                                        }
                                     }
                                     file_release_deadline = Some(now_ms().saturating_add(FILE_RELEASE_WAIT_MS));
                                 }
