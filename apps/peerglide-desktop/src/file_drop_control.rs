@@ -1,4 +1,5 @@
 //! Local supervisor approval for a lease-bound file reservation.
+mod hover;
 use anyhow::{ensure, Context, Result};
 use peerglide_platform::{now_ms, CaptureGate, HeldPrimary};
 use peerglide_protocol::{
@@ -107,6 +108,7 @@ pub(super) enum TargetAction {
 }
 
 pub(super) struct Arm {
+    release: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     request: u32,
     direction: Direction,
     proof: Mutex<Option<String>>,
@@ -115,6 +117,7 @@ pub(super) struct Arm {
 
 #[derive(Clone, Copy)]
 enum Direction {
+    Hover(bool),
     Receive(SocketAddr),
     Send(SocketAddr),
 }
@@ -170,6 +173,33 @@ impl Controller {
         let (session, request, lifetime_ms, direction, proof) = match command {
             Command::Inspect => {
                 return Some(Event::new(active.session, 0, State::Session, None));
+            }
+            Command::Hover {
+                session,
+                request,
+                sending,
+            } => (
+                session,
+                request,
+                if sending { 5000 } else { 60000 },
+                Direction::Hover(sending),
+                String::new(),
+            ),
+            Command::Dropped { session, request } => {
+                let current = active.sender.borrow();
+                let arm = current.as_ref().filter(|arm| {
+                    active.session == session
+                        && arm.request == request
+                        && matches!(arm.direction, Direction::Hover(true))
+                        && now_ms() < arm.deadline
+                })?;
+                let release = arm.release.lock().ok()?.take();
+                if release.is_some_and(|tx| tx.send(()).is_ok()) {
+                    return None;
+                }
+                drop(current);
+                active.sender.send_replace(None);
+                return Some(Event::new(session, request, State::Rejected, None));
             }
             Command::Arm {
                 session,
@@ -281,6 +311,7 @@ impl Controller {
             active.retire_target();
             let deadline = now_ms().saturating_add(u64::from(lifetime_ms));
             active.sender.send_replace(Some(Arc::new(Arm {
+                release: Mutex::new(None),
                 request,
                 direction,
                 proof: Mutex::new(Some(proof)),
@@ -607,6 +638,7 @@ fn matches_arm(arm: &Option<Arc<Arm>>, request: u32) -> bool {
 }
 
 pub(super) enum Route {
+    Hover(hover::Task),
     Target(Target),
     Source(Source),
 }
@@ -673,6 +705,15 @@ impl Route {
         let Some(arm) = mailbox.borrow_and_update().clone() else {
             return (None, None);
         };
+        if let Direction::Hover(sending) = arm.direction {
+            return match hover::Task::start(scope.session, &arm, sending, config, input, gate) {
+                Ok(task) => (Some(Self::Hover(task)), None),
+                Err(_) => {
+                    scope.retire(arm.request);
+                    (None, Some(scope.event(arm.request, State::Rejected)))
+                }
+            };
+        }
         let result = Self::arm(
             scope,
             &arm,
@@ -710,6 +751,7 @@ impl Route {
             .and_then(|mut proof| proof.take())
             .context("file reservation proof unavailable")?;
         match arm.direction {
+            Direction::Hover(_) => anyhow::bail!("unexpected hover"),
             Direction::Receive(bind) => {
                 ensure!(allow_receive, "file receive control is disabled");
                 let (route, port) = Target::bind(arm, bind, &proof, mailbox, config, input)?;
@@ -831,6 +873,39 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_or_repeated_os_drop_cannot_arm_a_later_hover() -> Result<()> {
+        let controller = Controller::default();
+        let (scope, mailbox) = controller.open()?;
+        let session = scope.session;
+        let hover = |request| Command::Hover {
+            session,
+            request,
+            sending: true,
+        };
+        let drop_command = |request| Command::Dropped { session, request };
+        controller.submit(hover(1));
+        assert_eq!(
+            controller.submit(drop_command(1)).unwrap().state,
+            State::Rejected
+        );
+        assert!(mailbox.borrow().is_none());
+        controller.submit(hover(2));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let arm = mailbox.borrow().clone().unwrap();
+        *arm.release.lock().unwrap() = Some(tx);
+        controller.submit(drop_command(1));
+        assert!(rx.try_recv().is_err());
+        controller.submit(drop_command(2));
+        rx.try_recv()?;
+        assert_eq!(
+            controller.submit(drop_command(2)).unwrap().state,
+            State::Rejected
+        );
+        assert!(!scope.current(2));
+        Ok(())
+    }
 
     #[test]
     fn target_coordinates_keep_the_first_press_at_the_local_entry() {
