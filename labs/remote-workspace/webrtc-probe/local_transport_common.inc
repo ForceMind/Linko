@@ -1,6 +1,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#if defined(__APPLE__) && defined(LINKO_HD)
+#include <array>
+#include <compression.h>
+#include <condition_variable>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -150,8 +155,17 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
             if (retired_) {
                 return;
             }
+#if defined(__APPLE__) && defined(LINKO_HD)
+            // VideoToolbox can deliver several frames before the consumer wakes.
+            // Retain at most three references and evict the oldest on overload.
+            if (count_ == slots_.size()) Pop();
+            slots_[(head_ + count_++) % slots_.size()] =
+                {frame.video_frame_buffer(), Clock::now()};
+            ready_.notify_one();
+#else
             latest_ = frame.video_frame_buffer();
             arrived_ = Clock::now();
+#endif
             return;
         }
         auto pixels = frame.video_frame_buffer()->ToI420ForInspection();
@@ -169,15 +183,37 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
     void Retire() {
         std::lock_guard lock(mutex_);
         retired_ = true;
+#if defined(__APPLE__) && defined(LINKO_HD)
+        while (count_) Pop();
+        ready_.notify_all();
+#else
         latest_ = nullptr;
+#endif
     }
 
     bool HasPendingFrame() {
         std::lock_guard lock(mutex_);
+#if defined(__APPLE__) && defined(LINKO_HD)
+        return count_ != 0;
+#else
         return latest_ != nullptr;
+#endif
     }
 
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> Take(Clock::time_point& received_at) {
+#if defined(__APPLE__) && defined(LINKO_HD)
+        std::unique_lock lock(mutex_);
+        ready_.wait_for(lock, 30ms, [this] { return retired_ || count_; });
+        while (count_) {
+            auto item = std::move(slots_[head_]);
+            Pop();
+            if (Clock::now() - item.second < 100ms) {
+                received_at = item.second;
+                return std::move(item.first);
+            }
+        }
+        return nullptr;
+#else
         std::lock_guard lock(mutex_);
         if (latest_ && Clock::now() - arrived_ >= 2s) {
             latest_ = nullptr;
@@ -186,6 +222,7 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
             received_at = arrived_;
         }
         return std::exchange(latest_, nullptr);
+#endif
     }
 
  private:
@@ -193,8 +230,21 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
     bool keep_pixels_;
     std::atomic<unsigned> matches_{0};
     std::mutex mutex_;
+#if defined(__APPLE__) && defined(LINKO_HD)
+    std::condition_variable ready_;
+    using Slot = std::pair<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, Clock::time_point>;
+    std::array<Slot, 3> slots_{};
+    size_t head_ = 0;
+    size_t count_ = 0;
+    void Pop() {
+        slots_[head_] = Slot{};
+        head_ = (head_ + 1) % slots_.size();
+        --count_;
+    }
+#else
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_;
     Clock::time_point arrived_;
+#endif
     bool retired_ = false;
 };
 
@@ -731,6 +781,10 @@ class FrameCounts : public webrtc::RTCStatsCollectorCallback {
 #ifdef LINKO_LIVE_VIEW
 int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
     std::vector<uint8_t> frame(kWidth * kHeight * 4);
+#if defined(__APPLE__) && defined(LINKO_HD)
+    std::vector<uint8_t> packed(source ? 0 : frame.size());
+    std::vector<uint8_t> scratch(compression_encode_scratch_buffer_size(COMPRESSION_LZ4));
+#endif
     auto deadline = Clock::now() + 8s;
     while (!endpoint.observer.invalid() && Clock::now() < deadline) {
         if (source) {
@@ -760,7 +814,20 @@ int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
                         pixels->DataU(), pixels->StrideU(), pixels->DataV(), pixels->StrideV(),
                         frame.data(), kWidth * 4, kWidth, kHeight)) return 43;
             }
-            if (std::fwrite(frame.data(), 1, frame.size(), stdout) != frame.size() ||
+            const auto* data = frame.data();
+            size_t size = frame.size();
+#if defined(__APPLE__) && defined(LINKO_HD)
+            // Local pipe only. A full-size block is raw, shorter blocks are independent LZ4.
+            const size_t bytes = compression_encode_buffer(packed.data(), packed.size() - 1,
+                frame.data(), frame.size(), scratch.data(), COMPRESSION_LZ4);
+            if (bytes) {
+                size = bytes;
+                data = packed.data();
+            }
+            const auto length = static_cast<uint32_t>(size);
+            if (std::fwrite(&length, sizeof(length), 1, stdout) != 1) break;
+#endif
+            if (std::fwrite(data, 1, size, stdout) != size ||
                 std::fflush(stdout)) break;
         }
         deadline = Clock::now() + 2s;

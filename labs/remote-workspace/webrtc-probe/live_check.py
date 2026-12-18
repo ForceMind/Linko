@@ -43,6 +43,31 @@ def relay(a, b):
     b.stdin.flush()
 
 
+def receive(stream):
+    if not hd or sys.platform != "darwin":
+        return stream.read(size)
+    import ctypes
+    header = stream.read(4)
+    if not header:
+        return b""
+    length, = struct.unpack("<I", header)
+    if not 0 < length <= size:
+        raise ValueError("invalid local frame length")
+    block = stream.read(length)
+    if len(block) != length:
+        raise ValueError("incomplete block")
+    if length == size:
+        return block
+    decoded = ctypes.create_string_buffer(size)
+    decode = ctypes.CDLL("/usr/lib/libcompression.dylib").compression_decode_buffer
+    decode.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                       ctypes.c_void_p, ctypes.c_uint32]
+    decode.restype = ctypes.c_size_t
+    if decode(decoded, size, block, length, None, 0x100) != size:
+        raise ValueError("invalid decoded length")
+    return decoded.raw
+
+
 source = start(0x51575053)
 viewer = start(0x51575056)
 timer = threading.Timer(35, lambda: (source.kill(), viewer.kill()))
@@ -68,7 +93,7 @@ try:
     seen = []
     arrivals = []
     while True:
-        data = viewer.stdout.read(size)
+        data = receive(viewer.stdout)
         if not data:
             break
         if len(data) != size:

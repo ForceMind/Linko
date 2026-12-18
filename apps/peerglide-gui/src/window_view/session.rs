@@ -72,10 +72,60 @@ fn spawn(name: &str, hash: Option<&str>, media: bool) -> Result<Child> {
         .spawn()?)
 }
 
+// Only the pinned Mac HD decoder uses local block framing. No peer-supplied sizes.
+#[cfg(target_os = "macos")]
+async fn read_hd_block(
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    frame: &mut [u8],
+) -> Result<()> {
+    #[link(name = "compression")]
+    unsafe extern "C" {
+        fn compression_decode_buffer(
+            dst: *mut u8,
+            capacity: usize,
+            src: *const u8,
+            length: usize,
+            scratch: *mut std::ffi::c_void,
+            algorithm: u32,
+        ) -> usize;
+    }
+    let length = output.read_u32_le().await? as usize;
+    ensure!((1..=frame.len()).contains(&length));
+    if length == frame.len() {
+        output.read_exact(frame).await?;
+    } else {
+        let mut packed = vec![0; length];
+        output.read_exact(&mut packed).await?;
+        const COMPRESSION_LZ4: u32 = 0x100;
+        // SAFETY: separate live slices bound both buffers. Null requests system scratch.
+        let written = unsafe {
+            compression_decode_buffer(
+                frame.as_mut_ptr(),
+                frame.len(),
+                packed.as_ptr(),
+                packed.len(),
+                std::ptr::null_mut(),
+                COMPRESSION_LZ4,
+            )
+        };
+        ensure!(written == frame.len());
+    }
+    Ok(())
+}
+
 struct Media {
     child: Child,
     input: tokio::process::ChildStdin,
     output: tokio::process::ChildStdout,
+}
+
+async fn read_frame(output: &mut tokio::process::ChildStdout, frame: &mut [u8]) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if frame.len() == 1920 * 1080 * 4 {
+        return read_hd_block(output, frame).await;
+    }
+    output.read_exact(frame).await?;
+    Ok(())
 }
 
 impl Media {
@@ -230,7 +280,7 @@ impl Session {
                     biased;
                     _ = view.ended() => return Ok(()),
                     _ = media.child.wait() => anyhow::bail!("media ended"),
-                    result = timeout(wait, media.output.read_exact(&mut frame)) => {
+                    result = timeout(wait, read_frame(&mut media.output, &mut frame)) => {
                         result??;
                         self.frames.send_replace(Some(Frame {
                             stamp: Instant::now(),
@@ -251,6 +301,25 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn local_blocks_are_bounded_and_must_be_complete() -> Result<()> {
+        let mut frame = [0; 4];
+        let invalid: [&[u8]; 4] = [
+            &[0, 0, 0, 0],
+            &[5, 0, 0, 0],
+            &[4, 0, 0, 0, 1],
+            &[1, 0, 0, 0, 0],
+        ];
+        for mut bytes in invalid {
+            assert!(read_hd_block(&mut bytes, &mut frame).await.is_err());
+        }
+        let mut bytes = &[4, 0, 0, 0, 1, 2, 3, 4][..];
+        read_hd_block(&mut bytes, &mut frame).await?;
+        assert_eq!(frame, [1, 2, 3, 4]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn native_window_round_trip() -> Result<()> {
