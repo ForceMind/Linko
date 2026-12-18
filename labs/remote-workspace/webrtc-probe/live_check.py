@@ -3,12 +3,15 @@ from pathlib import Path
 import os
 import struct
 import subprocess
+import sys
 import threading
 import time
 
 worker = Path(os.environ["RUNNER_TEMP"]) / "rw04-source/workspace/src/out/linko-rw04"
-worker /= "linko_window_live.exe" if os.name == "nt" else "linko_window_live"
-size = 640 * 480 * 4
+hd = sys.argv[1:] == ["--hd"]
+name = "linko_window_hd" if hd else "linko_window_live"
+worker /= name + (".exe" if os.name == "nt" else "")
+size = (1920 * 1080 if hd else 640 * 480) * 4
 
 
 def start(role):
@@ -41,21 +44,24 @@ try:
     def send():
         for value in (48, 192):
             data = bytes((value, value, value, 255)) * (size // 4)
-            for _ in range(32):
+            start_time = time.monotonic()
+            for i in range(60 if hd else 32):
                 source.stdin.write(data)
                 source.stdin.flush()
-                time.sleep(0.06)
+                time.sleep(max(0, start_time + (i + 1) / 30 - time.monotonic()) if hd else 0.06)
         source.stdin.close()
 
     thread = threading.Thread(target=send, daemon=True)
     thread.start()
     seen = []
+    arrivals = []
     while True:
         data = viewer.stdout.read(size)
         if not data:
             break
         if len(data) != size:
             raise ValueError("partial output")
+        arrivals.append(time.monotonic())
         if not seen and abs(data[0] - 48) < 20:
             seen.append(1)
         if seen == [1] and abs(data[0] - 192) < 20:
@@ -64,9 +70,16 @@ try:
     if seen != [1, 2] or source.wait(timeout=5) or viewer.wait(timeout=5):
         raise RuntimeError("video did not change and retire cleanly")
     print("Live window workers: two decoded changes, EOF and viewer retirement passed.")
+    if hd:
+        elapsed = arrivals[-1] - arrivals[0]
+        print(f"1920x1080 target 30 fps: decoded {len(arrivals)}/120 frames, "
+              f"{(len(arrivals)-1)/elapsed:.2f} fps over {elapsed:.2f}s")
 finally:
     timer.cancel()
     for child in (source, viewer):
         if child.poll() is None:
             child.kill()
         child.wait()
+
+if not hd:
+    subprocess.run([sys.executable, __file__, "--hd"], check=True, timeout=45)
