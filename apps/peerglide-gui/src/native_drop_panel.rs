@@ -1023,7 +1023,8 @@ mod tests {
         let worker = Arc::new(crate::WorkerSnapshot::default());
         app.worker_state = Some(worker.clone());
         app.connected = true;
-        worker.publish(crate::WorkerState::Authenticated);
+        let connection = |state| worker.7.lock().unwrap().connection(state);
+        connection(crate::WorkerState::Authenticated);
         app.input_state = Some(crate::WorkerInputState::Local);
         let link = crate::file_drop_reservation::Link::snapshot(&app).unwrap();
         assert!(link.local(&app));
@@ -1032,8 +1033,8 @@ mod tests {
         app.input_state = Some(crate::WorkerInputState::ReceivingRemote);
         assert!(!link.local(&app));
         app.input_state = Some(crate::WorkerInputState::Local);
-        worker.publish(crate::WorkerState::Disconnected);
-        worker.publish(crate::WorkerState::Authenticated);
+        connection(crate::WorkerState::Disconnected);
+        connection(crate::WorkerState::Authenticated);
         assert!(!link.local(&app));
         app.child.take().unwrap().wait_with_output()?;
         drop(app);

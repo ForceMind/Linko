@@ -356,8 +356,13 @@ impl Panel {
                     if !active.stopping && active.pin.matches(app) {
                         if let Some(file) = result.file {
                             let direct = active.direct.take().filter(|link| link.local(app));
-                            self.export
-                                .received(app, active.pin.clone(), file, Some(_bind), direct);
+                            self.export.received(
+                                app,
+                                active.pin.clone(),
+                                file,
+                                Some(_bind),
+                                direct,
+                            );
                         }
                     }
                     let local = outcome_label(outcome, true);
@@ -568,10 +573,9 @@ impl Panel {
         if let Err(error) = self.start_job(app, request, Some(&offer.pin)) {
             self.notice = error.to_string();
         } else if let Some(Active {
-            request:
-                Request::Send {
-                    prepare_handoff, ..
-                },
+            request: Request::Send {
+                prepare_handoff, ..
+            },
             ..
         }) = &mut self.active
         {
