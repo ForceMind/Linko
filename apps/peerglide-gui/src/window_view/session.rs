@@ -178,6 +178,7 @@ pub(super) struct Session {
     pub controls: mpsc::Receiver<Control>,
     pub state: watch::Sender<State>,
     pub frames: watch::Sender<Option<std::sync::Arc<Frame>>>,
+    pub repaint: Option<eframe::egui::Context>,
 }
 
 impl Session {
@@ -289,6 +290,8 @@ impl Session {
                 })
                 .await?;
             let mut wait = START;
+            #[cfg(all(test, target_os = "macos"))]
+            let mut counts = (Instant::now(), 0_u64);
             loop {
                 let mut frame = vec![0; width * height * 4];
                 tokio::select! {
@@ -302,6 +305,19 @@ impl Session {
                             hd,
                             pixels: frame,
                         })));
+                        if let Some(ctx) = &self.repaint {
+                            ctx.request_repaint();
+                        }
+                        #[cfg(all(test, target_os = "macos"))]
+                        if hd && self.repaint.is_some() {
+                            counts.1 += 1;
+                            if counts.0.elapsed() >= Duration::from_secs(1) {
+                                use std::time::{SystemTime, UNIX_EPOCH};
+                                let ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+                                eprintln!("Motion app ms={ms} delivered={}", counts.1);
+                                counts.0 = Instant::now();
+                            }
+                        }
                         if wait == START {
                             self.state.send_replace(State::Watching);
                         }
@@ -363,6 +379,7 @@ mod tests {
         let (state, mut status) = watch::channel(State::Starting);
         let (frames, mut pixels) = watch::channel(None);
         let viewer = Session {
+            repaint: None,
             identity: receiver,
             peer: source_pin,
             target,
@@ -375,6 +392,7 @@ mod tests {
         let (select, controls) = mpsc::channel(1);
         let (state, mut picker) = watch::channel(State::Starting);
         let source = Session {
+            repaint: None,
             identity: sender,
             peer: target_pin,
             target,

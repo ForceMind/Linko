@@ -90,7 +90,7 @@ with (resources / "NOTICE.txt").open("wb") as notes:
 
 def motion_rates(result):
     # Never forward arbitrary child stderr, titles, frame data or session descriptions.
-    samples = {stage: [] for stage in ("capture", "tx", "rx", "display")}
+    samples = {stage: [] for stage in ("capture", "tx", "rx", "app", "display")}
     log = result.stderr
     if result.returncode:
         print(f"Native motion test exited {result.returncode}", flush=True)
@@ -102,7 +102,7 @@ def motion_rates(result):
                 if reason in line:
                     print("Native fixture: " + reason.decode(), flush=True)
     for line in log.rsplit(b"Motion begin", 1)[-1].splitlines():
-        if not re.fullmatch(rb"Motion (capture|tx|rx|display)( [a-z]+=[0-9]+)+", line):
+        if not re.fullmatch(rb"Motion (capture|tx|rx|app|display)( [a-z]+=[0-9]+)+", line):
             continue
         parts = line.decode("ascii").split()
         samples[parts[1]].append({k: int(v) for k, v in (p.split("=") for p in parts[2:])})
@@ -116,10 +116,12 @@ def motion_rates(result):
         first, last = rows[1], rows[-1]
         seconds = (last["ms"] - first["ms"]) / 1000
         rates = {k: round((last[k] - first[k]) / seconds, 2)
-                 for k in first if k not in ("ms", "pollms")}
+                 for k in first if k not in ("ms", "pollms", "paintms")}
         if stage == "display":
             print("Motion UI poll ms per drawn frame:",
                   round((last["pollms"] - first["pollms"]) / max(1, last["drawn"] - first["drawn"]), 2))
+            print("Motion UI paint ms per tick:",
+                  round((last["paintms"] - first["paintms"]) / max(1, last["ticks"] - first["ticks"]), 2))
         print(f"Motion {stage} fps over {seconds:.2f}s: {rates}", flush=True)
         if any(rate <= 0 for key, rate in rates.items() if key != "dropped"):
             raise RuntimeError(f"inactive motion stage {stage}")

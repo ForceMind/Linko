@@ -77,17 +77,22 @@ impl Panel {
 }
 
 impl App {
-    fn begin_view(&mut self, sending: bool) -> Result<()> {
+    fn begin_view(&mut self, sending: bool, ctx: &egui::Context) -> Result<()> {
         let target = data_access::default_target(self, 24879)
             .filter(|addr| match addr.ip() {
                 std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
                 _ => false,
             })
             .context("请先连接局域网设备")?;
-        self.start_window_job(sending, target)
+        self.start_window_job(sending, target, ctx)
     }
 
-    fn start_window_job(&mut self, sending: bool, target: std::net::SocketAddr) -> Result<()> {
+    fn start_window_job(
+        &mut self,
+        sending: bool,
+        target: std::net::SocketAddr,
+        ctx: &egui::Context,
+    ) -> Result<()> {
         anyhow::ensure!(session::available() && self.window_view.job.is_none());
         let (pin, identity, cert) = data_access::Pin::load(self)?;
         let (controls, commands) = mpsc::channel(1);
@@ -102,6 +107,7 @@ impl App {
             controls: commands,
             state,
             frames,
+            repaint: Some(ctx.clone()),
         };
         std::thread::Builder::new()
             .name("window-view".into())
@@ -181,8 +187,14 @@ impl App {
                     panel.stripe = row.as_chunks::<4>().0.iter().position(|p| p[1] > 180);
                 }
                 let image = preview_image(session::dimensions(frame.hd), &frame.pixels);
-                let texture = ctx.load_texture("window-view", image, egui::TextureOptions::LINEAR);
-                panel.image = Some((frame.stamp, texture));
+                let options = egui::TextureOptions::LINEAR;
+                if let Some((stamp, texture)) = &mut panel.image {
+                    texture.set(image, options);
+                    *stamp = frame.stamp;
+                } else {
+                    let texture = ctx.load_texture("window-view", image, options);
+                    panel.image = Some((frame.stamp, texture));
+                }
             }
         }
         if panel
@@ -260,7 +272,7 @@ impl App {
                 .add_enabled(enabled, egui::Button::new("接收邀请"))
                 .clicked();
             if select || receive {
-                if self.begin_view(select).is_err() {
+                if self.begin_view(select, ui.ctx()).is_err() {
                     self.window_view.failed = true;
                 }
                 ui.ctx().request_repaint();
@@ -321,11 +333,20 @@ mod tests {
         let mut next = 0;
         let mut changes = 0;
         let mut stripe = None;
-        let mut pollms = 0;
+        let (wake, events) = std::sync::mpsc::sync_channel(1);
+        ctx.set_request_repaint_callback(move |request| {
+            if request.delay.is_zero() {
+                let _ = wake.try_send(());
+            }
+        });
+        let mut poll = Duration::ZERO;
+        let mut paint = Duration::ZERO;
+        let mut ticks = 0;
         while start.elapsed() < Duration::from_secs(12) {
             let tick = Instant::now();
             viewer.poll_window_view(ctx);
-            pollms += tick.elapsed().as_millis();
+            let prepared = Instant::now();
+            poll += prepared.duration_since(tick);
             let panel = &viewer.window_view;
             let (stamp, texture) = panel.image.as_ref().context("lost preview")?;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -335,6 +356,8 @@ mod tests {
             let meshes = ctx.tessellate(shapes, output.pixels_per_point);
             // This headless backend consumes meshes but has no GPU texture store.
             output.drop_without_applying_deltas();
+            paint += prepared.elapsed();
+            ticks += 1;
             let visible = meshes.iter().any(|item| match &item.primitive {
                 egui::epaint::Primitive::Mesh(mesh) => mesh.texture_id == texture.id(),
                 _ => false,
@@ -349,10 +372,14 @@ mod tests {
             }
             if start.elapsed().as_secs() >= next {
                 let ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-                eprintln!("Motion display ms={ms} drawn={drawn} changes={changes} pollms={pollms}");
+                let pollms = poll.as_millis();
+                let paintms = paint.as_millis();
+                eprintln!(
+                    "Motion display ms={ms} drawn={drawn} changes={changes} ticks={ticks} pollms={pollms} paintms={paintms}"
+                );
                 next += 1;
             }
-            std::thread::sleep(Duration::from_millis(16).saturating_sub(tick.elapsed()));
+            let _ = events.recv_timeout(Duration::from_millis(16).saturating_sub(tick.elapsed()));
         }
         anyhow::ensure!(changes > 1, "moving stripe not observed");
         Ok(())
@@ -379,14 +406,14 @@ mod tests {
         #[cfg(target_os = "macos")]
         eprintln!("Motion begin");
         let target = "127.0.0.1:24880".parse()?;
-        viewer.start_window_job(false, target)?;
+        viewer.start_window_job(false, target, &ctx)?;
         wait_for_panel(&mut viewer, &ctx, |panel| {
             panel
                 .job
                 .as_ref()
                 .is_some_and(|job| matches!(*job.state.borrow(), State::Listening))
         })?;
-        source.start_window_job(true, target)?;
+        source.start_window_job(true, target, &ctx)?;
         wait_for_panel(&mut source, &ctx, |panel| {
             panel
                 .job
