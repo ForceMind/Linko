@@ -75,6 +75,9 @@ static int pick(void) {
     uint32_t length = (uint32_t)data.length;
     double deadline = uptime() + 8;
     double next = uptime();
+    const BOOL measure = hd && getenv("LINKO_MOTION_COUNTS") != NULL;
+    double report = 0;
+    unsigned fresh = 0, submitted = 0;
     while (!sink.ended && uptime() < deadline && CGPreflightScreenCaptureAccess() &&
            sourceExists(source.windowID, owner)) {
         @autoreleasepool {
@@ -99,6 +102,7 @@ static int pick(void) {
                         data.bytes, data.length, scratch.mutableBytes, COMPRESSION_LZ4);
                     length = (uint32_t)(n ? n : data.length);
                     previous = image;
+                    ++fresh;
                 }
             }
             if (sink.ended || !CGPreflightScreenCaptureAccess() ||
@@ -106,6 +110,12 @@ static int pick(void) {
             if (hd && fwrite(&length, sizeof(length), 1, stdout) != 1) break;
             const void *block = length == data.length ? data.bytes : packed.bytes;
             if (fwrite(block, 1, length, stdout) != length || fflush(stdout)) break;
+            ++submitted;
+            if (measure && uptime() >= report) {
+                fprintf(stderr, "Motion capture ms=%.0f fresh=%u submitted=%u\n",
+                        NSDate.date.timeIntervalSince1970 * 1000, fresh, submitted);
+                report = uptime() + 1;
+            }
             deadline = uptime() + 2;
         }
     }

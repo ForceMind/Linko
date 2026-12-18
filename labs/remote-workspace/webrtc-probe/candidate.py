@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,27 @@ with (resources / "NOTICE.txt").open("wb") as notes:
             notes.write(path.read_bytes())
 
 
+def motion_rates(log):
+    # Never forward arbitrary child stderr, titles, frame data or session descriptions.
+    samples = {stage: [] for stage in ("capture", "tx", "rx", "display")}
+    for line in log.rsplit(b"Motion begin", 1)[-1].splitlines():
+        if not re.fullmatch(rb"Motion (capture|tx|rx|display)( [a-z]+=[0-9]+)+", line):
+            continue
+        parts = line.decode("ascii").split()
+        samples[parts[1]].append({k: int(v) for k, v in (p.split("=") for p in parts[2:])})
+    for stage, rows in samples.items():
+        if len(rows) < 4:
+            raise RuntimeError(f"missing motion samples for {stage}")
+        # Drop startup. Use actual deltas, not the nominal timer interval.
+        first, last = rows[1], rows[-1]
+        seconds = (last["ms"] - first["ms"]) / 1000
+        rates = {k: round((last[k] - first[k]) / seconds, 2) for k in first if k != "ms"}
+        print(f"Motion {stage} fps over {seconds:.2f}s: {rates}", flush=True)
+        print(f"Motion {stage} cumulative: {rows}", flush=True)
+        if any(rate <= 0 for key, rate in rates.items() if key != "dropped"):
+            raise RuntimeError(f"inactive motion stage {stage}")
+
+
 def native_check(folder):
     fixture = out / ("window-fixture" + suffix)
     if not win:
@@ -117,12 +139,17 @@ def native_check(folder):
         raise RuntimeError("missing edge disclosure regression")
     print("Withdrawn edge offers did not disclose a name.")
     env["LINKO_OWNED_TEST_WINDOW"] = "Linko-" + uuid.uuid4().hex
+    if not win:
+        env["LINKO_MOTION_COUNTS"] = "1"
     child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]])
     try:
         time.sleep(2)
         result = subprocess.run([test, "native_window_round_trip", "--nocapture", "--test-threads=1"],
                                 cwd=helpers, env=env, stdout=subprocess.PIPE,
-                                check=True, timeout=125)
+                                stderr=subprocess.PIPE, timeout=125)
+        if not win:
+            motion_rates(result.stderr)
+        result.check_returncode()
         if b"both colors and remote stop passed" not in result.stdout:
             raise RuntimeError("native capture check did not exercise both colors")
         if b"App receiver cleared live texture and source retired" not in result.stdout:

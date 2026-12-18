@@ -64,11 +64,17 @@ fn spawn(name: &str, hash: Option<&str>, media: bool) -> Result<Child> {
     }
     #[cfg(windows)]
     command.creation_flags(0x08000000);
+    let diagnostics = cfg!(all(test, target_os = "macos"))
+        && std::env::var_os("LINKO_MOTION_COUNTS").is_some();
     Ok(command
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if diagnostics {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .spawn()?)
 }
 

@@ -36,20 +36,30 @@ int wmain(int argc, wchar_t **argv) {
 }
 #else
 #import <AppKit/AppKit.h>
+@interface MotionView : NSView
+@end
+@implementation MotionView
+- (void)drawRect:(NSRect)dirty {
+    double now = NSProcessInfo.processInfo.systemUptime;
+    NSColor *color = ((long)(now / 0.8) & 1) ? NSColor.redColor : NSColor.blueColor;
+    [color setFill];
+    NSRectFill(self.bounds);
+    [NSColor.whiteColor setFill];
+    NSRectFill(NSMakeRect(fmod(now * 240, self.bounds.size.width), 0, 40, self.bounds.size.height));
+}
+@end
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 1;
         [NSApplication sharedApplication].activationPolicy = NSApplicationActivationPolicyRegular;
         [NSApp finishLaunching];
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 400, 300)
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 800, 450)
             styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
         window.title = [NSString stringWithUTF8String:argv[1]];
+        window.contentView = [[MotionView alloc] initWithFrame:window.contentView.bounds];
         [window orderFrontRegardless];
-        [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *timer) {
-            static BOOL red = NO;
-            red = !red;
-            window.backgroundColor = red ? NSColor.redColor : NSColor.blueColor;
-            [window display];
+        [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *timer) {
+            [window.contentView setNeedsDisplay:YES];
         }];
         [NSApp run];
     }
