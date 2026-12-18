@@ -186,6 +186,7 @@ if (is_mac) {
       defines = [ "LINKO_LIVE_VIEW" ]
       if (program == "linko_window_hd") {
         defines += [ "LINKO_HD" ]
+        libs = [ "compression" ]
       }
       deps += [ "//third_party/libyuv" ]
     }
