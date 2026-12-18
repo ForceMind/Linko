@@ -28,27 +28,32 @@ int main() {
             std::fwrite(name.data(), 1, length, stdout) != length) return 4;
     }
     if (std::fflush(stdout)) return 5;
-    const auto index = static_cast<size_t>(std::getchar());
+    const int selection = std::getchar();
+    if (selection == EOF) return 6;
+    const bool hd = (selection & 128) != 0;
+    const int width = hd ? 1920 : 640, height = hd ? 1080 : 480;
+    const auto index = static_cast<size_t>(selection & 127);
     if (index >= list.size()) return 6;
     const auto& item = list[index];
     if (!available(item) || title(item.window) != item.name) return 7;
     Preview capture;
-    capture.start(item);
-    std::vector<std::byte> output(640 * 480 * 4);
+    capture.start(item, hd);
+    std::vector<std::byte> output(width * height * 4);
     auto deadline = Clock::now() + 8s;
     while (Clock::now() < deadline && available(item)) {
+        const auto next = Clock::now() + (hd ? 33333us : 66667us);
         const auto frame = capture.view().second;
         if (!frame) {
             std::this_thread::sleep_for(25ms);
             continue;
         }
         std::fill(output.begin(), output.end(), std::byte{});
-        const int w = std::min(640, 480 * frame->width / frame->height);
-        const int h = std::min(480, 640 * frame->height / frame->width);
+        const int w = std::min(width, height * frame->width / frame->height);
+        const int h = std::min(height, width * frame->height / frame->width);
         if (!w || !h) return 8;
         for (int y = 0; y < h; ++y) {
             auto row = (y * frame->height / h) * frame->width;
-            auto offset = (y + (480 - h) / 2) * 640 + (640 - w) / 2;
+            auto offset = (y + (height - h) / 2) * width + (width - w) / 2;
             for (int x = 0; x < w; ++x)
                 std::memcpy(output.data() + 4 * (offset + x),
                             frame->pixels.data() + 4 * (row + x * frame->width / w), 4);
@@ -56,7 +61,7 @@ int main() {
         if (!available(item) || std::fwrite(output.data(), 1, output.size(), stdout) != output.size()
             || std::fflush(stdout)) return 9;
         deadline = Clock::now() + 2s;
-        std::this_thread::sleep_for(66ms);
+        std::this_thread::sleep_until(next);
     }
     return 0;
 }

@@ -8,15 +8,50 @@
 #include "sdk/objc/native/api/video_encoder_factory.h"
 #include "sdk/objc/native/api/video_frame_buffer.h"
 
+#ifdef LINKO_HD
+#import "sdk/objc/base/RTCVideoCodecInfo.h"
+
+// Both factories must advertise the same format as the fixed Windows worker.
+static NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *LinkoHDFormats(void) {
+    return @[[[RTC_OBJC_TYPE(RTCVideoCodecInfo) alloc] initWithName:@"H264"
+        parameters:@{@"profile-level-id": @"42e028", @"packetization-mode": @"1",
+                     @"level-asymmetry-allowed": @"1"}]];
+}
+
+@interface LinkoHDEncoder : RTC_OBJC_TYPE(RTCVideoEncoderFactoryH264)
+@end
+@implementation LinkoHDEncoder
+- (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *)supportedCodecs {
+    return LinkoHDFormats();
+}
+@end
+
+@interface LinkoHDDecoder : RTC_OBJC_TYPE(RTCVideoDecoderFactoryH264)
+@end
+@implementation LinkoHDDecoder
+- (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *> *)supportedCodecs {
+    return LinkoHDFormats();
+}
+@end
+#endif
+
 namespace {
 constexpr char kVideoCodec[] = "H264";
 
 auto CreateLoopbackEncoderFactory() {
+#ifdef LINKO_HD
+    return webrtc::ObjCToNativeVideoEncoderFactory([LinkoHDEncoder new]);
+#else
     return webrtc::ObjCToNativeVideoEncoderFactory([RTC_OBJC_TYPE(RTCVideoEncoderFactoryH264) new]);
+#endif
 }
 
 auto CreateLoopbackDecoderFactory() {
+#ifdef LINKO_HD
+    return webrtc::ObjCToNativeVideoDecoderFactory([LinkoHDDecoder new]);
+#else
     return webrtc::ObjCToNativeVideoDecoderFactory([RTC_OBJC_TYPE(RTCVideoDecoderFactoryH264) new]);
+#endif
 }
 }  // namespace
 

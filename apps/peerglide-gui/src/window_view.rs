@@ -26,7 +26,7 @@ struct Job {
     pin: data_access::Pin,
     controls: mpsc::Sender<Control>,
     state: watch::Receiver<State>,
-    frames: watch::Receiver<Option<(Instant, Vec<u8>)>>,
+    frames: watch::Receiver<Option<session::Frame>>,
     _cancel: oneshot::Sender<()>,
     result: oneshot::Receiver<bool>,
     started: Instant,
@@ -58,7 +58,8 @@ impl Panel {
         }
         let width = ui.available_width().min(640.0);
         ui.vertical_centered(|ui| {
-            ui.image((texture.id(), egui::vec2(width, width * 0.75)));
+            let size = egui::vec2(width, width / texture.aspect_ratio());
+            ui.image((texture.id(), size));
         });
         true
     }
@@ -148,7 +149,8 @@ impl App {
         };
         // Viewing can start independently while the input worker is still connecting.
         job.observed_connection |= self.connected;
-        ctx.request_repaint_after(Duration::from_millis(40));
+        let interval = if panel.image.is_some() { 16 } else { 40 };
+        ctx.request_repaint_after(Duration::from_millis(interval));
         match job.result.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
             outcome => {
@@ -158,10 +160,13 @@ impl App {
             }
         }
         if job.frames.has_changed().unwrap_or(false) {
-            if let Some((stamp, data)) = job.frames.borrow_and_update().as_ref() {
-                let image = egui::ColorImage::from_rgba_unmultiplied([640, 480], data);
+            if let Some(frame) = job.frames.borrow_and_update().as_ref() {
+                let image = egui::ColorImage::from_rgba_premultiplied(
+                    session::dimensions(frame.hd),
+                    &frame.pixels,
+                );
                 let texture = ctx.load_texture("window-view", image, egui::TextureOptions::LINEAR);
-                panel.image = Some((*stamp, texture));
+                panel.image = Some((frame.stamp, texture));
             }
         }
         if panel
@@ -331,6 +336,8 @@ mod tests {
         let job = viewer.window_view.job.as_ref().context("missing invite")?;
         anyhow::ensure!(job.controls.try_send(Control::Accept).is_ok());
         wait_for_panel(&mut viewer, &ctx, |panel| panel.image.is_some())?;
+        let texture = &viewer.window_view.image.as_ref().unwrap().1;
+        assert_eq!(texture.size(), [1920, 1080]);
         assert!(source.window_view.active());
         let stopped = Instant::now();
         viewer.window_view.stop();
@@ -374,7 +381,13 @@ mod tests {
                 started: Instant::now(),
                 observed_connection: app.connected,
             });
-            pixels.send_replace(Some((Instant::now(), vec![255; 640 * 480 * 4])));
+            let [width, height] = session::dimensions(mode == 5);
+            let frame = |value| session::Frame {
+                stamp: Instant::now(),
+                hd: mode == 5,
+                pixels: vec![value; width * height * 4],
+            };
+            pixels.send_replace(Some(frame(255)));
             app.poll_window_view(&ctx);
             assert!(app.window_view.image.is_some());
             match mode {
@@ -388,7 +401,7 @@ mod tests {
                     app.poll_window_view(&ctx);
                     assert!(app.window_view.image.is_some());
                     app.connected = false;
-                    pixels.send_replace(Some((Instant::now(), vec![0; 640 * 480 * 4])));
+                    pixels.send_replace(Some(frame(0)));
                 }
                 _ => app.stop(),
             }

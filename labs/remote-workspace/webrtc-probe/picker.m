@@ -33,16 +33,21 @@ static int pick(void) {
             fwrite(title.bytes, 1, count, stdout) != count) return 5;
     }
     if (fflush(stdout)) return 6;
-    NSUInteger index = (NSUInteger)getchar();
+    int selection = getchar();
+    if (selection == EOF) return 7;
+    BOOL hd = (selection & 128) != 0;
+    NSUInteger index = (NSUInteger)(selection & 127);
+    size_t width = hd ? 1920 : 640, height = hd ? 1080 : 480;
+    int fps = hd ? 30 : 15;
     if (index >= list.count) return 7;
     SCWindow *source = list[index];
     pid_t owner = source.owningApplication.processID;
     if (!CGPreflightScreenCaptureAccess() || !sourceExists(source.windowID, owner)) return 8;
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:source];
     SCStreamConfiguration *settings = [SCStreamConfiguration new];
-    settings.width = 640;
-    settings.height = 480;
-    settings.minimumFrameInterval = CMTimeMake(1, 15);
+    settings.width = width;
+    settings.height = height;
+    settings.minimumFrameInterval = CMTimeMake(1, fps);
     settings.queueDepth = 3;
     settings.pixelFormat = kCVPixelFormatType_32BGRA;
     settings.showsCursor = NO;
@@ -56,25 +61,28 @@ static int pick(void) {
     [stream startCaptureWithCompletionHandler:^(NSError *error) {
         if (error) [sink discard];
     }];
-    NSMutableData *data = [NSMutableData dataWithLength:640 * 480 * 4];
+    NSMutableData *data = [NSMutableData dataWithLength:width * height * 4];
     CGColorSpaceRef color = CGColorSpaceCreateDeviceRGB();
-    CGContextRef canvas = CGBitmapContextCreate(data.mutableBytes, 640, 480, 8, 640*4, color,
+    CGContextRef canvas = CGBitmapContextCreate(data.mutableBytes, width, height, 8, width*4, color,
         kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(color);
     if (!canvas) return 10;
     double deadline = uptime() + 8;
+    double next = uptime();
     while (!sink.ended && uptime() < deadline && CGPreflightScreenCaptureAccess() &&
            sourceExists(source.windowID, owner)) {
         @autoreleasepool {
-            [NSThread sleepForTimeInterval:0.066];
+            double delay = next - uptime();
+            if (delay > 0) [NSThread sleepForTimeInterval:delay];
+            next = uptime() + 1.0 / fps;
             NSImage *image = [sink currentAt:uptime()];
             if (!image) continue;
             CGImageRef pixels = [image CGImageForProposedRect:NULL context:nil hints:nil];
             if (!pixels) break;
             double w = CGImageGetWidth(pixels), h = CGImageGetHeight(pixels);
-            double scale = MIN(640 / w, 480 / h);
-            CGContextClearRect(canvas, CGRectMake(0, 0, 640, 480));
-            CGContextDrawImage(canvas, CGRectMake((640-w*scale)/2, (480-h*scale)/2, w*scale, h*scale), pixels);
+            double scale = MIN(width / w, height / h);
+            CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
+            CGContextDrawImage(canvas, CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale), pixels);
             if (sink.ended || !sourceExists(source.windowID, owner) ||
                 fwrite(data.bytes, 1, data.length, stdout) != data.length || fflush(stdout)) break;
             deadline = uptime() + 2;

@@ -29,6 +29,14 @@ def relay(a, b):
     body = a.stdout.read(length)
     if len(body) != length:
         raise ValueError("short description")
+    if hd:
+        lines = body.splitlines()
+        payloads = [line.split(b":", 1)[1].split()[0] for line in lines
+                    if line.startswith(b"a=rtpmap:") and line.endswith(b" H264/90000")]
+        required = {b"profile-level-id=42e028", b"packetization-mode=1"}
+        if not any(required <= set(line.split(b" ", 1)[1].split(b";"))
+                   for pt in payloads for line in lines if line.startswith(b"a=fmtp:" + pt + b" ")):
+            raise RuntimeError("missing common H264 HD profile")
     b.stdin.write(header + body)
     b.stdin.flush()
 
