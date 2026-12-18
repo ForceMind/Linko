@@ -56,7 +56,8 @@ else:
     run("xcrun", "clang", "-mmacosx-version-min=14.0", "-fobjc-arc", "-fblocks", "-O2",
         Path(__file__).with_name("picker.m"), "-framework", "AppKit", "-framework", "CoreGraphics",
         "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
-        "-framework", "QuartzCore", "-framework", "ScreenCaptureKit", "-lcompression",
+        "-framework", "QuartzCore", "-framework", "ScreenCaptureKit",
+        "-framework", "Accelerate", "-lcompression",
         "-o", payload / picker)
     for name in (worker, live, hd, picker):
         run("codesign", "--force", "--sign", "-", payload / name)
@@ -140,6 +141,7 @@ def motion_rates(result, source):
 def native_check(folder):
     fixture = out / ("window-fixture" + suffix)
     if not win:
+        run(folder / picker, "--check-visible-rows")
         run(folder / picker, "--preflight")
         run("xcrun", "clang", "-fobjc-arc", "-fblocks", Path(__file__).with_name("fixture.m"),
             "-framework", "AppKit", "-o", fixture)

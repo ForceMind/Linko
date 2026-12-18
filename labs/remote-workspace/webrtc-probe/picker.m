@@ -5,6 +5,41 @@
 #include <sys/stat.h>
 #include <stdio.h>
 #include <compression.h>
+#import <Accelerate/Accelerate.h>
+
+// The caller holds a read-only lock. Never scale the full backing surface when
+// ScreenCaptureKit supplied a smaller content rect, even for a one-pixel inset.
+static NSData *visibleBGRA(CVPixelBufferRef buffer, CGRect rect) {
+    const size_t width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer);
+    const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+    const uint8_t *base = CVPixelBufferGetBaseAddress(buffer);
+    if (!base || stride < width * 4 || CGRectIsEmpty(rect) ||
+        !CGRectContainsRect(CGRectMake(0, 0, width, height), rect) ||
+        !CGRectEqualToRect(rect, CGRectIntegral(rect))) return nil;
+    size_t w = (size_t)rect.size.width, h = (size_t)rect.size.height;
+    base += (size_t)rect.origin.y * stride + (size_t)rect.origin.x * 4;
+    const size_t row = MaxWidth * 4;
+    if (w == MaxWidth && h == MaxHeight && stride == row)
+        return [NSData dataWithBytes:base length:row * MaxHeight];
+
+    double scale = MIN((double)MaxWidth / w, (double)MaxHeight / h);
+    size_t dw = MAX(1, MIN(MaxWidth, (size_t)llround(w * scale)));
+    size_t dh = MAX(1, MIN(MaxHeight, (size_t)llround(h * scale)));
+    // Fresh, zero-initialized bars prevent pixels from a previous size surviving.
+    NSMutableData *packed = [NSMutableData dataWithLength:row * MaxHeight];
+    uint8_t *dst = packed.mutableBytes;
+    if (!dst) return nil;
+    dst += ((MaxHeight - dh) / 2) * row + ((MaxWidth - dw) / 2) * 4;
+    if (w == dw && h == dh) {
+        for (size_t y = 0; y < h; ++y) memcpy(dst + y * row, base + y * stride, w * 4);
+    } else {
+        // Channel-independent scaling preserves BGRA order.
+        vImage_Buffer src = { (void *)base, h, w, stride };
+        vImage_Buffer target = { dst, dh, dw, row };
+        if (vImageScale_ARGB8888(&src, &target, NULL, kvImageNoFlags) != kvImageNoError) return nil;
+    }
+    return packed;
+}
 
 // Own just the visible bytes, never the capture surface or its row padding.
 @interface FullFrame : NSImage
@@ -24,25 +59,10 @@
 
 @implementation PickerOutput
 - (NSImage *)imageForBuffer:(CVPixelBufferRef)buffer frame:(CIImage *)frame pixels:(CGRect)pixels {
-    const size_t row = MaxWidth * 4;
     double start = uptime();
     if (self.hd && CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA &&
-        CVPixelBufferGetWidth(buffer) == MaxWidth && CVPixelBufferGetHeight(buffer) == MaxHeight &&
-        CGRectEqualToRect(pixels, CGRectMake(0, 0, MaxWidth, MaxHeight)) &&
         CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-        const uint8_t *base = CVPixelBufferGetBaseAddress(buffer);
-        size_t stride = CVPixelBufferGetBytesPerRow(buffer);
-        NSData *bytes = nil;
-        if (base && stride == row) {
-            bytes = [NSData dataWithBytes:base length:row * MaxHeight];
-        } else if (base && stride > row) {
-            NSMutableData *packed = [NSMutableData dataWithLength:row * MaxHeight];
-            uint8_t *dst = packed.mutableBytes;
-            for (size_t y = 0; dst && y < MaxHeight; ++y) {
-                memcpy(dst + y * row, base + y * stride, row);
-            }
-            if (dst) bytes = packed;
-        }
+        NSData *bytes = visibleBGRA(buffer, pixels);
         CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
         if (bytes) {
             FullFrame *image = [[FullFrame alloc] initWithSize:pixels.size];
@@ -234,7 +254,47 @@ static int pick(void) {
     return 0;
 }
 
+// Local fixture: saturated red outside the crop must never reach the output.
+static int checkVisibleRows(void) {
+    CVPixelBufferRef buffer = NULL;
+    if (CVPixelBufferCreate(NULL, 80, 50, kCVPixelFormatType_32BGRA, NULL, &buffer)) return 13;
+    if (CVPixelBufferLockBaseAddress(buffer, 0)) {
+        CVPixelBufferRelease(buffer);
+        return 14;
+    }
+    uint8_t *base = CVPixelBufferGetBaseAddress(buffer);
+    size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+    for (size_t y = 0; y < 50; ++y) {
+        uint8_t *line = base + y * stride;
+        memset(line, 255, stride);
+        for (size_t x = 0; x < 80; ++x) {
+            BOOL inside = x >= 3 && x < 67 && y >= 5 && y < 37;
+            line[x * 4] = inside ? 255 : 0;
+            line[x * 4 + 1] = 0;
+            line[x * 4 + 2] = inside ? 0 : 255;
+        }
+    }
+    NSData *out = visibleBGRA(buffer, CGRectMake(3, 5, 64, 32));
+    BOOL rejected = !visibleBGRA(buffer, CGRectMake(17, 5, 64, 32));
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    CVPixelBufferRelease(buffer);
+    if (!rejected || out.length != MaxWidth * MaxHeight * 4) return 15;
+    const uint8_t *bytes = out.bytes;
+    for (size_t y = 0; y < MaxHeight; ++y) {
+        for (size_t x = 0; x < MaxWidth; ++x) {
+            const uint8_t *p = bytes + (y * MaxWidth + x) * 4;
+            BOOL bar = y < 60 || y >= 1020;
+            if (p[2] || p[1] || (bar ? p[0] != 0 : p[0] < 254)) return 16;
+        }
+    }
+    puts("Visible BGRA crop, padding and invalid bounds passed.");
+    return 0;
+}
+
 int main(int argc, const char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--check-visible-rows")) {
+        @autoreleasepool { return checkVisibleRows(); }
+    }
     if (argc == 2 && !strcmp(argv[1], "--preflight"))
         return CGPreflightScreenCaptureAccess() ? 0 : 12;
     @autoreleasepool { return pick(); }
