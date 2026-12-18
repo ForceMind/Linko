@@ -167,10 +167,16 @@ Name: "{{userprograms}}\Linko Media Candidate"; Filename: "{{app}}\peerglide-gui
     finally:
         run(installed / "unins000.exe", "/VERYSILENT", "/NORESTART")
 else:
-    info = dict(CFBundleExecutable=gui, CFBundleIdentifier="app.linko.media-candidate",
-                CFBundleName="Linko Media Candidate", CFBundlePackageType="APPL",
-                CFBundleVersion=os.environ["GITHUB_RUN_NUMBER"], CFBundleShortVersionString=version,
+    # The media build runs the full desktop app, including discovery and audio.
+    sys.path.insert(0, str(root / "tools"))
+    import package
+
+    info = package.bundle_info(version)
+    info.update(CFBundleIdentifier="app.linko.media-candidate",
+                CFBundleName=app.stem, CFBundleDisplayName=app.stem,
                 LSMinimumSystemVersion="14.0")
+    icon = root / "apps/peerglide-gui/assets/brand" / info["CFBundleIconFile"]
+    shutil.copy2(icon, resources / icon.name)
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     run("codesign", "--force", "--sign", "-", app)
     dmg = dest / f"Linko-Media-{version}-{platform.machine()}.dmg"
@@ -179,7 +185,14 @@ else:
     run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg)
     try:
         run("codesign", "--verify", "--deep", "--strict", mount / app.name)
-        verify(mount / app.name / "Contents/MacOS")
+        contents = mount / app.name / "Contents"
+        mounted = plistlib.loads((contents / "Info.plist").read_bytes())
+        if (mounted != info or not mounted.get("NSMicrophoneUsageDescription")
+                or not mounted.get("NSLocalNetworkUsageDescription")
+                or not mounted.get("NSBonjourServices")
+                or digest(contents / "Resources" / icon.name) != digest(icon)):
+            raise RuntimeError("media app metadata or icon mismatch")
+        verify(contents / "MacOS")
     finally:
         run("hdiutil", "detach", mount)
 (dest / "SHA256SUMS").write_text("".join(
