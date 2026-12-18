@@ -295,12 +295,25 @@ mod native {
     }
 
     #[derive(Clone)]
-    struct Link {
+    pub(crate) struct Link {
         worker: Arc<WorkerSnapshot>,
         epoch: u64,
     }
 
     impl Link {
+        pub(crate) fn snapshot(app: &App) -> Option<Self> {
+            let worker = app.worker_state.clone()?;
+            let epoch = worker.7.lock().ok()?.epoch;
+            let link = Self { worker, epoch };
+            link.current(app).then_some(link)
+        }
+
+        pub(crate) fn local(&self, app: &App) -> bool {
+            app.input_state == Some(crate::WorkerInputState::Local)
+                && super::super::file_edge_drop::native_session(app)
+                && self.current(app)
+        }
+
         fn current_pipe(&self, app: &App) -> bool {
             same_pipe(app, &self.worker)
                 && self
@@ -1591,7 +1604,7 @@ mod native {
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 pub(super) use native::NativeDelivery;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-pub(super) use native::{next_request, EdgeCopy, LayoutPoll, Reservation, Status};
+pub(super) use native::{next_request, EdgeCopy, LayoutPoll, Link, Reservation, Status};
 
 #[cfg(test)]
 mod tests {
