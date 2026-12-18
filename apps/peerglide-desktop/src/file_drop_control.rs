@@ -41,9 +41,30 @@ struct Active {
 struct LocalClaim {
     request: u32,
     lease: u64,
-    proof: file_drop_link::PendingWorkerClaim,
+    proof: ClaimProof,
     readiness: Option<Readiness>,
     deadline: u64,
+}
+
+enum ClaimProof {
+    File(file_drop_link::PendingWorkerClaim),
+    Deferred(tokio::sync::oneshot::Sender<()>),
+}
+
+impl ClaimProof {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::File(proof) => proof.is_live(),
+            Self::Deferred(tx) => !tx.is_closed(),
+        }
+    }
+
+    fn confirm(self) -> bool {
+        match self {
+            Self::File(proof) => proof.confirm(),
+            Self::Deferred(tx) => tx.send(()).is_ok(),
+        }
+    }
 }
 
 enum Readiness {
@@ -108,8 +129,9 @@ pub(super) enum TargetAction {
 }
 
 pub(super) struct Arm {
+    flight: hover::Flight,
     release: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    request: u32,
+    pub(super) request: u32,
     direction: Direction,
     proof: Mutex<Option<String>>,
     deadline: u64,
@@ -185,6 +207,17 @@ impl Controller {
                 Direction::Hover(sending),
                 String::new(),
             ),
+            Command::PrepareCopy { session, request } => {
+                let current = active.sender.borrow();
+                let arm = current.as_ref().filter(|arm| {
+                    active.session == session
+                        && arm.request == request
+                        && matches!(arm.direction, Direction::Hover(false))
+                        && now_ms() < arm.deadline
+                })?;
+                arm.flight.prepare();
+                return None;
+            }
             Command::ExpectCopy { session, request } => {
                 let current = active.sender.borrow();
                 let arm = current.as_ref().filter(|arm| {
@@ -322,6 +355,7 @@ impl Controller {
             active.retire_target();
             let deadline = now_ms().saturating_add(u64::from(lifetime_ms));
             active.sender.send_replace(Some(Arc::new(Arm {
+                flight: hover::Flight::default(),
                 release: Mutex::new(None),
                 request,
                 direction,
@@ -344,6 +378,9 @@ impl Active {
         }) else {
             return;
         };
+        if matches!(claim.proof, ClaimProof::Deferred(_)) && matches!(readiness, Readiness::Legacy) {
+            return;
+        }
         claim.readiness = Some(readiness);
         self.sender.send_modify(|_| {});
     }
@@ -369,8 +406,14 @@ impl Scope<'_> {
     }
 
     pub(super) fn retire(&self, request: u32) {
-        if let Ok(state) = self.controller.0.lock() {
-            if let Some(active) = state.active.as_ref().filter(|a| a.session == self.session) {
+        if let Ok(mut state) = self.controller.0.lock() {
+            if let Some(active) = state.active.as_mut().filter(|a| a.session == self.session) {
+                if active.claim.as_ref().is_some_and(|c| c.request == request) {
+                    active.claim = None;
+                }
+                if active.target.as_ref().is_some_and(|t| t.request == request) {
+                    active.retire_target();
+                }
                 active.sender.send_if_modified(|arm| {
                     if arm.as_ref().is_some_and(|arm| arm.request == request) {
                         *arm = None;
@@ -393,11 +436,32 @@ impl Scope<'_> {
         lease: u64,
         granted: bool,
     ) -> Option<Event> {
+        let mut state = self.controller.0.lock().ok()?;
+        let active = state.active.as_mut()?;
+        if let Route::Hover(task) = route {
+            let current = active.sender.borrow();
+            let arm = current.as_ref().filter(|arm| {
+                active.session == self.session
+                    && task.request == arm.request
+                    && matches!(arm.direction, Direction::Hover(false))
+                    && now_ms() < arm.deadline
+            })?;
+            let tx = arm.flight.take_claim(lease)?;
+            if !granted || tx.is_closed() || active.target.is_some() || active.claim.is_some() {
+                return Some(self.event(arm.request, State::Rejected));
+            }
+            active.claim = Some(LocalClaim {
+                request: arm.request,
+                lease,
+                proof: ClaimProof::Deferred(tx),
+                readiness: None,
+                deadline: arm.deadline,
+            });
+            return Some(Event::new(self.session, arm.request, State::Matched, Some(lease)));
+        }
         let Route::Target(route) = route else {
             return None;
         };
-        let mut state = self.controller.0.lock().ok()?;
-        let active = state.active.as_mut()?;
         let current =
             active.session == self.session && matches_arm(&active.sender.borrow(), route.request);
         let event = if granted {
@@ -405,7 +469,7 @@ impl Scope<'_> {
             active.claim = Some(LocalClaim {
                 request: route.request,
                 lease,
-                proof,
+                proof: ClaimProof::File(proof),
                 readiness: None,
                 deadline: route.deadline,
             });
@@ -611,6 +675,11 @@ impl Scope<'_> {
                 return None;
             }
             let target = active.target.take()?;
+            if let Some(arm) = active.sender.borrow().as_ref().filter(|arm| {
+                arm.request == target.request && matches!(arm.direction, Direction::Hover(false))
+            }) {
+                arm.flight.target_end(dropped);
+            }
             Some(if dropped {
                 Event::new(
                     self.session,
@@ -669,14 +738,17 @@ pub(super) struct Source {
     receipt: file_drop_link::SentReceipt,
 }
 
-pub(super) struct SourceReservation {
-    _endpoint: Endpoint,
-    confirmation: file_drop_link::SourceReservation,
+pub(super) enum SourceReservation {
+    File(Endpoint, file_drop_link::SourceReservation),
+    Deferred(tokio::sync::oneshot::Receiver<()>),
 }
 
 impl SourceReservation {
     pub(super) async fn confirm(self) -> Result<()> {
-        self.confirmation.confirm().await
+        match self {
+            Self::File(_endpoint, confirmation) => confirmation.confirm().await,
+            Self::Deferred(confirmed) => Ok(confirmed.await?),
+        }
     }
 }
 
@@ -697,10 +769,7 @@ impl Source {
         let confirmation =
             file_drop_link::reserve_for_worker(&sidecar, input, config.pin, self.receipt, lease)
                 .await?;
-        Ok(confirmation.map(|confirmation| SourceReservation {
-            _endpoint: endpoint,
-            confirmation,
-        }))
+        Ok(confirmation.map(|confirmation| SourceReservation::File(endpoint, confirmation)))
     }
 }
 
@@ -717,7 +786,7 @@ impl Route {
             return (None, None);
         };
         if let Direction::Hover(sending) = arm.direction {
-            return match hover::Task::start(scope.session, &arm, sending, config, input, gate) {
+            return match hover::Task::start(scope.session, &arm, sending, config, input, gate, allow_receive) {
                 Ok(task) => (Some(Self::Hover(task)), None),
                 Err(_) => {
                     scope.retire(arm.request);
