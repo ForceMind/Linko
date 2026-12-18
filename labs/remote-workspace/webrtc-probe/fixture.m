@@ -36,22 +36,46 @@ int wmain(int argc, wchar_t **argv) {
 }
 #else
 #import <AppKit/AppKit.h>
+@interface MotionView : NSView
+@end
+@implementation MotionView
+- (void)drawRect:(NSRect)dirty {
+    static unsigned drawn = 0;
+    static double report = 0;
+    double now = NSProcessInfo.processInfo.systemUptime;
+    NSColor *color = ((long)(now / 0.8) & 1) ? NSColor.redColor : NSColor.blueColor;
+    [color setFill];
+    NSRectFill(self.bounds);
+    [NSColor.whiteColor setFill];
+    NSRectFill(NSMakeRect(fmod(now * 240, self.bounds.size.width), 0, 40, self.bounds.size.height));
+    ++drawn;
+    if (now >= report) {
+        printf("Motion source ms=%.0f rendered=%u\n", NSDate.date.timeIntervalSince1970 * 1000, drawn);
+        fflush(stdout);
+        report = now + 1;
+    }
+}
+@end
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 1;
         [NSApplication sharedApplication].activationPolicy = NSApplicationActivationPolicyRegular;
         [NSApp finishLaunching];
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 400, 300)
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 800, 450)
             styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
         window.title = [NSString stringWithUTF8String:argv[1]];
+        window.contentView = [[MotionView alloc] initWithFrame:window.contentView.bounds];
         [window orderFrontRegardless];
-        [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *timer) {
-            static BOOL red = NO;
-            red = !red;
-            window.backgroundColor = red ? NSColor.redColor : NSColor.blueColor;
-            [window display];
-        }];
+        // Drawing through setNeedsDisplay can coalesce to ~13 Hz on a hosted Mac.
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
+            DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
+        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, 0);
+        dispatch_source_set_event_handler(timer, ^{
+            [window.contentView display];
+        });
+        dispatch_resume(timer);
         [NSApp run];
+        dispatch_source_cancel(timer);
     }
     return 0;
 }

@@ -761,13 +761,28 @@ std::string IceUser(const std::string& sdp) {
 #ifdef LINKO_HD
 class FrameCounts : public webrtc::RTCStatsCollectorCallback {
  public:
+    unsigned pipe_frames = 0;
     void OnStatsDelivered(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& report) override {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
         for (const auto* stats : report->GetStatsOfType<webrtc::RTCOutboundRtpStreamStats>()) {
+            if (pipe_frames) {
+                std::fprintf(stderr, "Motion tx ms=%lld input=%u encoded=%u sent=%u\n",
+                             static_cast<long long>(ms), pipe_frames,
+                             stats->frames_encoded.value_or(0), stats->frames_sent.value_or(0));
+                continue;
+            }
             std::fprintf(stderr, "HD counts encoded=%u sent=%u encode_ms=%.1f\n",
                          stats->frames_encoded.value_or(0), stats->frames_sent.value_or(0),
                          stats->total_encode_time.value_or(0) * 1000);
         }
         for (const auto* stats : report->GetStatsOfType<webrtc::RTCInboundRtpStreamStats>()) {
+            if (pipe_frames) {
+                std::fprintf(stderr, "Motion rx ms=%lld received=%u decoded=%u dropped=%u output=%u\n",
+                             static_cast<long long>(ms), stats->frames_received.value_or(0),
+                             stats->frames_decoded.value_or(0), stats->frames_dropped.value_or(0), pipe_frames);
+                continue;
+            }
             std::fprintf(stderr, "HD counts received=%u decoded=%u dropped=%u decode_ms=%.1f\n",
                          stats->frames_received.value_or(0), stats->frames_decoded.value_or(0),
                          stats->frames_dropped.value_or(0), stats->total_decode_time.value_or(0) * 1000);
@@ -787,6 +802,11 @@ int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
                                         : compression_encode_scratch_buffer_size(COMPRESSION_LZ4));
 #endif
     auto deadline = Clock::now() + 8s;
+#if defined(__APPLE__) && defined(LINKO_HD)
+    const bool measure = std::getenv("LINKO_MOTION_COUNTS") != nullptr;
+    auto report_at = Clock::now();
+    unsigned transferred = 0;
+#endif
     while (!endpoint.observer.invalid() && Clock::now() < deadline) {
         if (source) {
 #if defined(__APPLE__) && defined(LINKO_HD)
@@ -841,6 +861,15 @@ int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
             if (std::fwrite(data, 1, size, stdout) != size ||
                 std::fflush(stdout)) break;
         }
+#if defined(__APPLE__) && defined(LINKO_HD)
+        ++transferred;
+        if (measure && Clock::now() >= report_at) {
+            auto stats = webrtc::make_ref_counted<FrameCounts>();
+            stats->pipe_frames = transferred;
+            endpoint.peer->GetStats(stats.get());
+            report_at = Clock::now() + 1s;
+        }
+#endif
         deadline = Clock::now() + 2s;
     }
 #ifdef LINKO_HD
