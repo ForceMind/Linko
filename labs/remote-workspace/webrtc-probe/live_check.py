@@ -82,6 +82,8 @@ try:
             data = bytes((value, value, value, 255)) * (size // 4)
             start_time = time.monotonic()
             for i in range(60 if hd else 32):
+                if hd and sys.platform == "darwin":
+                    source.stdin.write(struct.pack("<I", size))
                 source.stdin.write(data)
                 source.stdin.flush()
                 submitted.append(time.monotonic())

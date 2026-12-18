@@ -72,7 +72,7 @@ fn spawn(name: &str, hash: Option<&str>, media: bool) -> Result<Child> {
         .spawn()?)
 }
 
-// Only the pinned Mac HD decoder uses local block framing. No peer-supplied sizes.
+// Only the pinned Mac HD workers use local block framing. No peer-supplied sizes.
 #[cfg(target_os = "macos")]
 async fn read_hd_block(
     output: &mut (impl tokio::io::AsyncRead + Unpin),
@@ -240,10 +240,19 @@ impl Session {
             let forward = async {
                 let [width, height] = dimensions(hd);
                 let mut frame = vec![0; width * height * 4];
-                while capture.read_exact(&mut frame).await.is_ok() {
-                    if media.input.write_all(&frame).await.is_err() {
-                        break;
+                loop {
+                    let length = if cfg!(target_os = "macos") && hd {
+                        let n = capture.read_u32_le().await? as usize;
+                        ensure!((1..=frame.len()).contains(&n));
+                        n
+                    } else {
+                        frame.len()
+                    };
+                    capture.read_exact(&mut frame[..length]).await?;
+                    if cfg!(target_os = "macos") && hd {
+                        media.input.write_u32_le(length as u32).await?;
                     }
+                    media.input.write_all(&frame[..length]).await?;
                 }
             };
             tokio::select! {
@@ -251,7 +260,7 @@ impl Session {
                 _ = view.ended() => Ok(()),
                 _ = picker.wait() => anyhow::bail!("window closed"),
                 _ = media.child.wait() => anyhow::bail!("media ended"),
-                _ = forward => anyhow::bail!("capture ended"),
+                result = forward => result,
             }
         } else {
             self.state.send_replace(State::Listening);

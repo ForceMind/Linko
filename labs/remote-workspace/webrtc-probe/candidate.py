@@ -55,7 +55,8 @@ else:
     run("xcrun", "clang", "-mmacosx-version-min=14.0", "-fobjc-arc", "-fblocks", "-O2",
         Path(__file__).with_name("picker.m"), "-framework", "AppKit", "-framework", "CoreGraphics",
         "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
-        "-framework", "QuartzCore", "-framework", "ScreenCaptureKit", "-o", payload / picker)
+        "-framework", "QuartzCore", "-framework", "ScreenCaptureKit", "-lcompression",
+        "-o", payload / picker)
     for name in (worker, live, hd, picker):
         run("codesign", "--force", "--sign", "-", payload / name)
 env["LINKO_WINDOW_LIVE_SHA256"] = digest(payload / live)

@@ -4,6 +4,7 @@
 #undef main
 #include <sys/stat.h>
 #include <stdio.h>
+#include <compression.h>
 
 static int pick(void) {
     struct stat in, out;
@@ -67,6 +68,11 @@ static int pick(void) {
         kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(color);
     if (!canvas) return 10;
+    NSMutableData *packed = hd ? [NSMutableData dataWithLength:data.length] : nil;
+    NSMutableData *scratch = hd ? [NSMutableData dataWithLength:
+        compression_encode_scratch_buffer_size(COMPRESSION_LZ4)] : nil;
+    NSImage *previous = nil;
+    uint32_t length = (uint32_t)data.length;
     double deadline = uptime() + 8;
     double next = uptime();
     while (!sink.ended && uptime() < deadline && CGPreflightScreenCaptureAccess() &&
@@ -74,17 +80,32 @@ static int pick(void) {
         @autoreleasepool {
             double delay = next - uptime();
             if (delay > 0) [NSThread sleepForTimeInterval:delay];
-            next = uptime() + 1.0 / fps;
+            next = MAX(next + 1.0 / fps, uptime());
             NSImage *image = [sink currentAt:uptime()];
-            if (!image) continue;
-            CGImageRef pixels = [image CGImageForProposedRect:NULL context:nil hints:nil];
-            if (!pixels) break;
-            double w = CGImageGetWidth(pixels), h = CGImageGetHeight(pixels);
-            double scale = MIN(width / w, height / h);
-            CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
-            CGContextDrawImage(canvas, CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale), pixels);
-            if (sink.ended || !sourceExists(source.windowID, owner) ||
-                fwrite(data.bytes, 1, data.length, stdout) != data.length || fflush(stdout)) break;
+            if (!image) {
+                previous = nil;
+                continue;
+            }
+            // Idle samples retain the same immutable image only while the source is valid.
+            if (!hd || image != previous) {
+                CGImageRef pixels = [image CGImageForProposedRect:NULL context:nil hints:nil];
+                if (!pixels) break;
+                double w = CGImageGetWidth(pixels), h = CGImageGetHeight(pixels);
+                double scale = MIN(width / w, height / h);
+                CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
+                CGContextDrawImage(canvas, CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale), pixels);
+                if (hd) {
+                    size_t n = compression_encode_buffer(packed.mutableBytes, data.length - 1,
+                        data.bytes, data.length, scratch.mutableBytes, COMPRESSION_LZ4);
+                    length = (uint32_t)(n ? n : data.length);
+                    previous = image;
+                }
+            }
+            if (sink.ended || !CGPreflightScreenCaptureAccess() ||
+                !sourceExists(source.windowID, owner)) break;
+            if (hd && fwrite(&length, sizeof(length), 1, stdout) != 1) break;
+            const void *block = length == data.length ? data.bytes : packed.bytes;
+            if (fwrite(block, 1, length, stdout) != length || fflush(stdout)) break;
             deadline = uptime() + 2;
         }
     }

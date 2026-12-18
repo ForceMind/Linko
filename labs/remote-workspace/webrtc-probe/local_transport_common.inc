@@ -782,12 +782,23 @@ class FrameCounts : public webrtc::RTCStatsCollectorCallback {
 int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
     std::vector<uint8_t> frame(kWidth * kHeight * 4);
 #if defined(__APPLE__) && defined(LINKO_HD)
-    std::vector<uint8_t> packed(source ? 0 : frame.size());
-    std::vector<uint8_t> scratch(compression_encode_scratch_buffer_size(COMPRESSION_LZ4));
+    std::vector<uint8_t> packed(frame.size());
+    std::vector<uint8_t> scratch(source ? compression_decode_scratch_buffer_size(COMPRESSION_LZ4)
+                                        : compression_encode_scratch_buffer_size(COMPRESSION_LZ4));
 #endif
     auto deadline = Clock::now() + 8s;
     while (!endpoint.observer.invalid() && Clock::now() < deadline) {
         if (source) {
+#if defined(__APPLE__) && defined(LINKO_HD)
+            uint32_t length = 0;
+            if (std::fread(&length, sizeof(length), 1, stdin) != 1) break;
+            if (!length || length > frame.size()) return 46;
+            if (length < frame.size()) {
+                if (std::fread(packed.data(), 1, length, stdin) != length ||
+                    compression_decode_buffer(frame.data(), frame.size(), packed.data(), length,
+                                              scratch.data(), COMPRESSION_LZ4) != frame.size()) return 47;
+            } else
+#endif
             if (std::fread(frame.data(), 1, frame.size(), stdin) != frame.size()) break;
             auto pixels = webrtc::I420Buffer::Create(kWidth, kHeight);
             if (libyuv::ARGBToI420(frame.data(), kWidth * 4,
