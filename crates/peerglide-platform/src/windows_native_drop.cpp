@@ -534,6 +534,10 @@ int32_t start_content_drag(
 }
 
 HGLOBAL file_descriptor(const uint16_t* name, size_t units, uint64_t bytes, bool size_known = true) {
+    if (!name || !units || units >= MAX_PATH) return nullptr;
+    for (size_t i = 0; i < units; ++i) {
+        if (!name[i] || name[i] == '/' || name[i] == '\\' || name[i] == ':') return nullptr;
+    }
     HGLOBAL allocation = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(FILEGROUPDESCRIPTORW));
     if (!allocation) {
         return nullptr;
@@ -770,6 +774,10 @@ extern "C" int32_t linko_windows_file_stream_regression() {
 extern "C" int32_t linko_windows_deferred_copy_regression() {
     OleScope ole;
     if (FAILED(ole.result)) return 1;
+    const uint16_t path[] = {'.', '.', '/', 'x'};
+    const uint16_t truncated[] = {'x', 0, '.', 'z'};
+    if (file_descriptor(path, 4, 0, false) || file_descriptor(truncated, 4, 0, false))
+        return 20;
     const auto descriptor_format =
         static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileGroupDescriptorW"));
     const auto stream_format =
@@ -829,7 +837,7 @@ extern "C" int32_t linko_windows_deferred_copy_regression() {
         const auto deadline = GetTickCount64() + 10'000;
         ComPtr<DeferredFile> deferred;
         deferred.Attach(new DeferredFile(deadline, 10'000, &fixture, check, size, read, release));
-        const uint16_t name[] = {'L', 'i', 'n', 'k', 'o', '.', 'f', 'i', 'l', 'e'};
+        const uint16_t name[] = {0x62a5, 0x544a, 0xd83d, 0xde00, '.', 't', 'a', 'r', '.', 'g', 'z'};
         HGLOBAL descriptor = file_descriptor(name, sizeof(name) / sizeof(name[0]), 0, false);
         if (!descriptor) return 3;
         ComPtr<IDataObject> data;
@@ -849,7 +857,7 @@ extern "C" int32_t linko_windows_deferred_copy_regression() {
         auto* group = static_cast<FILEGROUPDESCRIPTORW*>(GlobalLock(medium.hGlobal));
         const bool described = group && group->cItems == 1 &&
             !(group->fgd[0].dwFlags & FD_FILESIZE) &&
-            std::wcscmp(group->fgd[0].cFileName, L"Linko.file") == 0;
+            std::wcscmp(group->fgd[0].cFileName, L"\u62a5\u544a\U0001f600.tar.gz") == 0;
         if (group) GlobalUnlock(medium.hGlobal);
         ReleaseStgMedium(&medium);
         if (!described || source->QueryContinueDrag(FALSE, MK_LBUTTON) != S_OK ||

@@ -353,6 +353,14 @@ extern "C" int32_t linko_macos_copy_drag_start(
     return start_drag(data, source, owner);
 }
 
+static NSString* promise_basename(const uint8_t* name, size_t bytes) {
+    if (!name || !bytes || bytes > 200) return nil;
+    for (size_t i = 0; i < bytes; ++i) {
+        if (!name[i] || name[i] == '/' || name[i] == '\\' || name[i] == ':') return nil;
+    }
+    return [[NSString alloc] initWithBytes:name length:bytes encoding:NSUTF8StringEncoding];
+}
+
 extern "C" int32_t linko_macos_file_promise_start(
     const uint8_t* name, size_t bytes, uint32_t millis, void* context, WritePromise write,
     DropContext destroy, void** owner, void* origin) {
@@ -367,7 +375,7 @@ extern "C" int32_t linko_macos_file_promise_start(
     source->promise_context = context;
     source->write_promise = write;
     source->drop_promise = destroy;
-    source->promise_name = [[NSString alloc] initWithBytes:name length:bytes encoding:NSUTF8StringEncoding];
+    source->promise_name = promise_basename(name, bytes);
     if (!source->promise_name) {
         return -1;
     }
@@ -531,6 +539,15 @@ extern "C" int32_t linko_macos_deferred_copy_regression() {
 
         Fixture valid;
         LinkoNativeCopySource* source = make_source(&valid);
+        const uint8_t name[] = {0xe6, 0x8a, 0xa5, 0xe5, 0x91, 0x8a, 0xf0, 0x9f, 0x98, 0x80,
+                                '.', 't', 'a', 'r', '.', 'g', 'z'};
+        source->promise_name = promise_basename(name, sizeof(name));
+        NSFilePromiseProvider* namedProvider = [[NSFilePromiseProvider alloc]
+            initWithFileType:@"public.data" delegate:source];
+        if (![[source filePromiseProvider:namedProvider fileNameForType:@"public.data"]
+                isEqualToString:@"\u62a5\u544a\U0001f600.tar.gz"]) return 10;
+        const uint8_t path[] = {'.', '.', '/', 'x'};
+        if (promise_basename(path, sizeof(path)) || promise_basename(name, 2)) return 11;
         if (can_write_promise((__bridge void*)source) || valid.accepted != 0) {
             return 1;
         }
