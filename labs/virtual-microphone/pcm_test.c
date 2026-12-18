@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "ingress.h"
 static void checkIngress(void) {
@@ -49,6 +50,21 @@ static void checkIngress(void) {
     assert(MicSubmit(&q, key, 2, &p, 537));
     MicPull(&q, out, 1, 538);
     assert(!out[0] && !q.writer);
+    MicQueue replay = {0};
+    p.sequence = p.generation = 1;
+    assert(MicSubmit(&replay, key, 1, &p, 540));
+    MicPacket first = p;
+    p.sequence = 0;
+    assert(MicSubmit(&replay, key, 1, &p, 541));
+    ++p.generation;
+    p.sequence = 1;
+    assert(MicSubmit(&replay, key, 1, &p, 542));
+    p.sequence = 0;
+    assert(MicSubmit(&replay, key, 1, &p, 543));
+    if (MicSubmit(&replay, key, 1, &first, 544)) {
+        fputs("Regression: retired first writer reactivated after second close\n", stderr);
+        exit(1);
+    }
     puts("Endpoint ownership, queue, expiry, replay and retirement passed");
 }
 int main(void) {
