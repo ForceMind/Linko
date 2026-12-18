@@ -150,7 +150,10 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn is_active(&self) -> bool {
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-        if self.export.active() || self.sending_handoff.is_some() || self.deferred_delivery.is_some() {
+        if self.export.active()
+            || self.sending_handoff.is_some()
+            || self.deferred_delivery.is_some()
+        {
             return true;
         }
         self.active.is_some() || self.edge_active()

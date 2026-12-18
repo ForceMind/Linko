@@ -334,7 +334,8 @@ mod native {
                 if target.copy_pending && target.native_accepted() {
                     let actual = peerglide_platform::read_display_layout()?;
                     ensure!(self.layout.same_configuration(&actual));
-                    self.link.send(app, Command::ExpectCopy { session, request })?;
+                    self.link
+                        .send(app, Command::ExpectCopy { session, request })?;
                     self.ready = false;
                     return Ok(Some(target.id));
                 }

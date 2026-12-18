@@ -140,6 +140,7 @@ pub struct CaptureCommitToken {
     epoch: CaptureEpoch,
     request: u64,
     primary: Option<HeldPrimary>,
+    external_drop: bool,
 }
 
 /// One uninterrupted local primary-button hold from the existing capture owner.
@@ -596,8 +597,21 @@ impl CaptureGate {
                 epoch: expected,
                 request,
                 primary,
+                external_drop: false,
             })
     }
+    /// The OS owns an active drag over the local edge window. Moving the
+    /// pointer or covering that window would redirect the original button-up.
+    pub fn prepare_external_drop(
+        &self,
+        expected: CaptureEpoch,
+        hold: HeldPrimary,
+    ) -> Option<CaptureCommitToken> {
+        let mut token = self.prepare_file_drop(expected, hold)?;
+        token.external_drop = true;
+        Some(token)
+    }
+
     pub fn commit_pending(&self, token: CaptureCommitToken) -> bool {
         let word = self.0.control.load(Ordering::Acquire);
         !self.0.return_pending.load(Ordering::Acquire)
@@ -1204,8 +1218,10 @@ impl CaptureSession {
             return Ok(CaptureCommit::Cancelled);
         }
         #[cfg(target_os = "macos")]
-        if let Some(result) = macos_cursor_host::prepare(&self.gate, token, deadline)? {
-            return Ok(result);
+        if !token.external_drop {
+            if let Some(result) = macos_cursor_host::prepare(&self.gate, token, deadline)? {
+                return Ok(result);
+            }
         }
         if self.return_pending_claim_failed() {
             return Ok(CaptureCommit::Cancelled);
@@ -1235,6 +1251,12 @@ impl CaptureSession {
             return Ok(CaptureCommit::Cancelled);
         }
         let effect: Result<()> = (|| {
+            if token.external_drop {
+                // Keep the system's drag image on the actual receiving strip.
+                // Existing capture suppresses movement and passes the local Up.
+                freeze_source_cursor(&self.gate, epoch);
+                return Ok(());
+            }
             *self
                 .return_position
                 .lock()
@@ -1262,7 +1284,7 @@ impl CaptureSession {
         }
         effect?;
         #[cfg(windows)]
-        if !windows_cursor_host::acquire(&self.gate, epoch) {
+        if !token.external_drop && !windows_cursor_host::acquire(&self.gate, epoch) {
             // Reject this grant without ending a healthy authenticated session.
             // Unconfirmed recovery remains a hard error.
             self.restore_checked()?;
@@ -2610,6 +2632,11 @@ mod hook_tests {
     }
     #[test]
     fn file_handoff_is_bound_to_one_physical_primary_pair() {
+        check_primary_pair(false);
+        check_primary_pair(true);
+    }
+
+    fn check_primary_pair(external: bool) {
         let (mut hook, mut input) = state(16);
         let gate = hook.gate.clone();
         let physical = |hook: &mut HookState, down| {
@@ -2624,13 +2651,19 @@ mod hook_tests {
         let original = gate.held_primary().unwrap();
         assert!(gate.prepare_commit(epoch).is_none());
         let abandoned = gate.prepare_file_drop(epoch, original).unwrap();
+        assert!(!abandoned.external_drop);
         assert!(!physical(&mut hook, false));
         assert!(!physical(&mut hook, true));
         assert!(!gate.commit_pending(abandoned));
         assert!(gate.prepare_file_drop(epoch, original).is_none());
 
         let hold = gate.held_primary().unwrap();
-        let token = gate.prepare_file_drop(epoch, hold).unwrap();
+        let token = if external {
+            gate.prepare_external_drop(epoch, hold).unwrap()
+        } else {
+            gate.prepare_file_drop(epoch, hold).unwrap()
+        };
+        assert_eq!(token.external_drop, external);
         let CaptureCommit::Committed(remote) = gate.commit_from(token, u64::MAX, now_ms()) else {
             panic!("expected the current hold to commit");
         };
