@@ -97,7 +97,7 @@ class Preview {
         }
     }
 
-    void capture(std::stop_token stop, Source const& source) {
+    void capture(std::stop_token stop, Source const& source, bool hd) {
         init_apartment(apartment_type::multi_threaded);
         struct Apartment {
             ~Apartment() { uninit_apartment(); }
@@ -149,7 +149,7 @@ class Preview {
                 if (Clock::now() - lastFrame > 2s) {
                     publish(L"暂无画面。");
                 }
-                std::this_thread::sleep_for(40ms);
+                std::this_thread::sleep_for(hd ? 8ms : 40ms);
                 continue;
             }
             auto next = captured.ContentSize();
@@ -204,7 +204,7 @@ class Preview {
                 lastFrame = Clock::now();
                 publish(L"正在本机预览。", std::move(frame));
             }
-            std::this_thread::sleep_for(40ms);
+            std::this_thread::sleep_for(hd ? 16ms : 40ms);
         }
         onClosed.revoke();
         pool.Close();
@@ -220,13 +220,13 @@ public:
         viewWindow_ = window;
     }
 
-    void start(Source source) {
+    void start(Source source, bool hd = false) {
         stop();
         publish(L"正在打开预览。");
         try {
-            worker_ = std::jthread([this, source = std::move(source)](std::stop_token stopToken) {
+            worker_ = std::jthread([this, hd, source = std::move(source)](std::stop_token stopToken) {
                 try {
-                    capture(stopToken, source);
+                    capture(stopToken, source, hd);
                 } catch (hresult_error const& error) {
 #ifdef LINKO_RW03_CI
                     std::fprintf(stderr, "WGC HRESULT 0x%08X\n", static_cast<unsigned>(error.code().value));

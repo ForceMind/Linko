@@ -30,6 +30,7 @@ gui = "peerglide-gui" + suffix
 cli = "peerglide" + suffix
 picker = "linko-window-picker" + suffix
 live = "linko-window-live" + suffix
+hd = "linko-window-hd" + suffix
 native = "windows_h264_peer.exe" if win else "macos_loopback"
 shutil.copy2(out / ("linko_rw04_" + native), payload / worker)
 
@@ -44,6 +45,7 @@ def digest(path):
 
 env = os.environ.copy()
 shutil.copy2(out / ("linko_window_live" + suffix), payload / live)
+shutil.copy2(out / ("linko_window_hd" + suffix), payload / hd)
 if win:
     shutil.copy2(out / picker, payload / picker)
     dll = "linko_wgc.dll"
@@ -54,9 +56,10 @@ else:
         Path(__file__).with_name("picker.m"), "-framework", "AppKit", "-framework", "CoreGraphics",
         "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
         "-framework", "QuartzCore", "-framework", "ScreenCaptureKit", "-o", payload / picker)
-    for name in (worker, live, picker):
+    for name in (worker, live, hd, picker):
         run("codesign", "--force", "--sign", "-", payload / name)
 env["LINKO_WINDOW_LIVE_SHA256"] = digest(payload / live)
+env["LINKO_WINDOW_HD_SHA256"] = digest(payload / hd)
 env["LINKO_WINDOW_PICKER_SHA256"] = digest(payload / picker)
 env["LINKO_MEDIA_SHA256"] = digest(payload / worker)
 run("cargo", "build", "--locked", "-p", "peerglide-transport",
@@ -103,7 +106,7 @@ def native_check(folder):
     helpers.mkdir()
     test = helpers / ("window-check" + suffix)
     shutil.copy2(binaries[0], test)
-    for name in [picker, live] + (["linko_wgc.dll"] if win else []):
+    for name in [picker, live, hd] + (["linko_wgc.dll"] if win else []):
         shutil.copy2(folder / name, helpers / name)
     env["LINKO_OWNED_TEST_WINDOW"] = "Linko-" + uuid.uuid4().hex
     child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]])
@@ -116,6 +119,11 @@ def native_check(folder):
             raise RuntimeError("native capture check did not exercise both colors")
         if b"App receiver cleared live texture and source retired" not in result.stdout:
             raise RuntimeError("missing application receiver stop evidence")
+        for tx, rx in [(True, True), (False, True), (True, False)]:
+            evidence = f"Native profiles tx={str(tx).lower()} rx={str(rx).lower()} passed"
+            if evidence.encode() not in result.stdout:
+                raise RuntimeError("missing native profile evidence")
+            print(evidence)
         print("App receiver cleared live texture and source retired.")
         print("Native selection, paired video, both colors and remote stop passed.")
     finally:
@@ -124,7 +132,7 @@ def native_check(folder):
 
 
 def verify(folder):
-    for name in [gui, cli, picker, live, worker, entry] + (["linko_wgc.dll"] if win else []):
+    for name in [gui, cli, picker, live, hd, worker, entry] + (["linko_wgc.dll"] if win else []):
         if digest(folder / name) != digest(payload / name):
             raise RuntimeError("installed media changed")
     run(folder / gui, "--version", cwd=tmp)
