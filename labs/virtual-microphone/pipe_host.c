@@ -98,7 +98,20 @@ static int streamFrames(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 1) {
+#ifndef LINKO_SYNTHETIC_CHECK
+        if (argc == 2 && !strcmp(argv[1], "--probe") && openEndpoint()) {
+            unsigned present = 0;
+            for (unsigned i = 0; i < MicKeyBytes; ++i) present |= packet.key[i];
+            memset(&packet, 0, sizeof(packet));
+            return present ? 0 : 8;
+        }
+#else
+        (void)argv;
+#endif
+        return 8;
+    }
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
         _setmode(_fileno(stdout), _O_BINARY) == -1) return 7;

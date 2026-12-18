@@ -30,7 +30,8 @@ cl /nologo /W4 /WX /O2 "$PSScriptRoot\pcm_test.c" /Fe:pcm_test.exe
 .\pcm_test.exe
 cl /nologo /W4 /WX /O2 "$PSScriptRoot\pipe_host.c" cfgmgr32.lib advapi32.lib /Fe:linko-mic-output.exe
 cl /nologo /W4 /WX /O2 /DLINKO_SYNTHETIC_CHECK "$PSScriptRoot\pipe_host.c" /Fe:linko-mic-host.exe
-cl /nologo /c /kernel /W3 /WX /O2 /D_AMD64_ /DAMD64 /D_WIN64 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000 "/I$km" "/I$shared" "$PSScriptRoot\windows.c"
+# ExAllocatePool2 is available from Windows 10 version 2004.
+cl /nologo /c /kernel /W3 /WX /O2 /D_AMD64_ /DAMD64 /D_WIN64 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=NTDDI_WIN10_VB "/I$km" "/I$shared" "$PSScriptRoot\windows.c"
 link /nologo /driver /subsystem:native /nodefaultlib /entry:GsDriverEntry /out:LinkoMic.sys "/libpath:$libs" windows.obj ks.lib ntoskrnl.lib BufferOverflowFastFailK.lib
 dumpbin /headers LinkoMic.sys | Select-String 'machine|subsystem'
 Write-Host 'Built x64 microphone minidriver without loading it.'

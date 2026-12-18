@@ -12,6 +12,13 @@ folder = Path(os.environ["RUNNER_TEMP"])
 if win:
     folder /= "microphone-build"
 host = folder / ("linko-mic-host" + suffix)
+production = folder / ("linko-mic-output" + suffix)
+for binary in (production, host):
+    result = subprocess.run([binary, "--probe"], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=5)
+    if result.returncode != 8 or result.stdout or result.stderr:
+        raise RuntimeError("unprovisioned or synthetic device exposed as available")
+print("Uninstalled and synthetic outputs remain unavailable.")
 owner = struct.pack("<Q", 17)
 hello = b"PGM1" + owner
 seq = struct.pack("<Q", 1)
