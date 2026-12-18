@@ -1,10 +1,10 @@
 //! The managed input worker owns the v5 binding. Only the ordinary file
-//! correlation can leave it, after a real primary release and an OS copy drop.
+//! correlation leaves it. A provisional id cannot authorize transfer.
 use super::*;
+use drag_intent::deferred;
 use peerglide_platform::CaptureRoute;
 use peerglide_transport::drag_intent::{self, Format, Hover};
 use tokio::sync::{mpsc, oneshot};
-use drag_intent::deferred;
 
 const PORT: u16 = 24881;
 
@@ -26,7 +26,10 @@ impl Flight {
 
     pub(super) fn take_claim(&self, lease: u64) -> Option<oneshot::Sender<()>> {
         let mut slot = self.claim.lock().ok()?;
-        (slot.as_ref()?.0 == lease).then(|| slot.take().unwrap().1)
+        if slot.as_ref()?.0 != lease {
+            return None;
+        }
+        Some(slot.take()?.1)
     }
 
     pub(super) fn target_end(&self, dropped: bool) {
@@ -111,7 +114,8 @@ impl Task {
                         deferred::Offer::Ordinary(pending) => {
                             let (signal, dropped) = oneshot::channel();
                             *arm.release.lock().ok().context("drag cancelled")? = Some(signal);
-                            tx.send(Event::new(session, request, State::HoverReady, None)).await?;
+                            tx.send(Event::new(session, request, State::HoverReady, None))
+                                .await?;
                             dropped.await?;
                             let deadline = now_ms().saturating_add(50);
                             while !gate.released_primary(hold) {
@@ -124,7 +128,8 @@ impl Task {
                         }
                         deferred::Offer::Deferred(proposal) => {
                             promised = true;
-                            tx.send(Event::new(session, request, State::DeferredReady, None)).await?;
+                            tx.send(Event::new(session, request, State::DeferredReady, None))
+                                .await?;
                             let (lease, result) = reservation.await?;
                             let reserved = proposal.reserve(lease).await?;
                             let (confirm, confirmed) = oneshot::channel();
@@ -155,46 +160,54 @@ impl Task {
                         Ok::<_, anyhow::Error>(())
                     };
                     if allow_receive {
-                    let flight = &arm.flight;
-                    let deferred_mode = &mut promised;
-                    deferred::receive(
-                        link,
-                        &input,
-                        &pin,
-                        hover,
-                        |id| async move {
-                            ensure!(current() && gate.idle());
-                            let (signal, prepared) = oneshot::channel();
-                            *flight.prepare.lock().ok().context("drag cancelled")? = Some(signal);
-                            let mut event = Event::new(session, request, State::DeferredPending, None);
-                            event.copy_id = Some(id);
-                            events.send(event).await?;
-                            prepared.await?;
-                            ensure!(current() && gate.idle());
-                            Ok(())
-                        },
-                        |lease| {
-                            let (signal, confirmed) = oneshot::channel();
-                            *flight.dropped.lock().ok().context("drag cancelled")? = Some(end);
-                            *flight.claim.lock().ok().context("drag cancelled")? = Some((lease, signal));
-                            Ok(async move { Ok(confirmed.await?) })
-                        },
-                        |id, deferred| async move {
-                            *deferred_mode = deferred;
-                            if deferred {
-                                ended.await?;
-                            } else {
-                                ensure!(current());
-                            }
-                            register(id).await
-                        },
-                    )
-                    .await?
+                        let flight = &arm.flight;
+                        let deferred_mode = &mut promised;
+                        deferred::receive(
+                            link,
+                            &input,
+                            &pin,
+                            hover,
+                            |id| async move {
+                                ensure!(current() && gate.idle());
+                                let (signal, prepared) = oneshot::channel();
+                                *flight.prepare.lock().ok().context("drag cancelled")? =
+                                    Some(signal);
+                                let mut event =
+                                    Event::new(session, request, State::DeferredPending, None);
+                                event.copy_id = Some(id);
+                                events.send(event).await?;
+                                prepared.await?;
+                                ensure!(current() && gate.idle());
+                                Ok(())
+                            },
+                            |lease| {
+                                let (signal, confirmed) = oneshot::channel();
+                                *flight.dropped.lock().ok().context("drag cancelled")? = Some(end);
+                                *flight.claim.lock().ok().context("drag cancelled")? =
+                                    Some((lease, signal));
+                                Ok(async move { confirmed.await.context("drag cancelled") })
+                            },
+                            |id, deferred| async move {
+                                *deferred_mode = deferred;
+                                if deferred {
+                                    ended.await?;
+                                } else {
+                                    ensure!(current());
+                                }
+                                register(id).await
+                            },
+                        )
+                        .await?
                     } else {
                         drag_intent::await_registered_drop(
-                            link, &input, &pin, hover,
-                            || (current() && gate.idle()).then_some(hover), register,
-                        ).await?
+                            link,
+                            &input,
+                            &pin,
+                            hover,
+                            || (current() && gate.idle()).then_some(hover),
+                            register,
+                        )
+                        .await?
                     }
                 };
                 ensure!(promised || current());
@@ -238,7 +251,9 @@ impl Task {
 
     pub fn released(&mut self) -> bool {
         self.hold = None;
-        self.physical_up.take().is_some_and(|tx| tx.send(()).is_ok())
+        self.physical_up
+            .take()
+            .is_some_and(|tx| tx.send(()).is_ok())
     }
 
     pub async fn reserve(&mut self, lease: u64) -> Result<Option<SourceReservation>> {
@@ -268,18 +283,32 @@ mod tests {
         let (scope, mut mailbox) = controller.open()?;
         let session = scope.session;
         let request = 1;
-        controller.submit(Command::Hover { session, request, sending: false });
-        let config = Config { controller: &controller, identity: &b, pin: &a.certificate };
+        controller.submit(Command::Hover {
+            session,
+            request,
+            sending: false,
+        });
+        let config = Config {
+            controller: &controller,
+            identity: &b,
+            pin: &a.certificate,
+        };
         let gate = CaptureGate::default();
         let (route, _) = Route::update(&scope, &mut mailbox, config, &remote, Some(&gate), true);
         let mut route = route.context("no listener")?;
-        let Route::Hover(task) = &mut route else { anyhow::bail!("missing hover") };
+        let Route::Hover(task) = &mut route else {
+            anyhow::bail!("missing hover")
+        };
         let ready = task.events.recv().await.context("no ready")?;
         let mut target = server.local_addr()?;
         target.set_port(ready.port.context("missing port")?);
         let endpoint = layout_reservation::endpoint(bind, &a, &b.certificate)?;
         let link = endpoint.connect(target, "peerglide.local")?.await?;
-        let hover = Hover { format: Format::File, drag_generation: 1, layout_generation: 1 };
+        let hover = Hover {
+            format: Format::File,
+            drag_generation: 1,
+            layout_generation: 1,
+        };
         let sender = deferred::announce(link, &input, &b.certificate, hover);
         let prepare = async {
             let pending = task.events.recv().await.context("no proposal")?;
@@ -288,34 +317,78 @@ mod tests {
             pending.copy_id.context("missing id")
         };
         let (offer, id) = tokio::try_join!(sender, prepare)?;
-        let deferred::Offer::Deferred(proposal) = offer else { anyhow::bail!("unexpected legacy fallback") };
+        let deferred::Offer::Deferred(proposal) = offer else {
+            anyhow::bail!("unexpected legacy fallback")
+        };
         let lease = 9;
         let reserved = proposal.reserve(lease).await?;
-        assert!(scope.resolve(&route, &remote, &a.certificate, 8, true).is_none());
-        let matched = scope.resolve(&route, &remote, &a.certificate, lease, true).context("no lease")?;
+        assert!(scope
+            .resolve(&route, &remote, &a.certificate, 8, true)
+            .is_none());
+        let matched = scope
+            .resolve(&route, &remote, &a.certificate, lease, true)
+            .context("no lease")?;
         assert_eq!(matched.state, State::Matched);
-        controller.submit(Command::Ready { session, request, lease });
+        controller.submit(Command::Ready {
+            session,
+            request,
+            lease,
+        });
         assert!(scope.advance_claim(|_| true).is_none());
         controller.submit(Command::PrepareTarget {
-            session, request, lease, entry: EntryPoint::new(0.5, 0.5).unwrap(),
+            session,
+            request,
+            lease,
+            entry: EntryPoint::new(0.5, 0.5).unwrap(),
         });
-        assert_eq!(scope.advance_claim(|l| l == lease).unwrap().state, State::Claimed);
+        assert_eq!(
+            scope.advance_claim(|l| l == lease).unwrap().state,
+            State::Claimed
+        );
         let claimed = reserved.confirm().await?;
-        let mut cursor = Motion { lease, sequence: 1, x: 0.0, y: 0.2 };
+        let mut cursor = Motion {
+            lease,
+            sequence: 1,
+            x: 0.0,
+            y: 0.2,
+        };
         let button = |down| Input::Button { button: 1, down };
-        assert!(matches!(scope.target_input(lease, button(true), cursor), TargetAction::AtEntry(_)));
+        assert!(matches!(
+            scope.target_input(lease, button(true), cursor),
+            TargetAction::AtEntry(_)
+        ));
         assert_eq!(scope.target_down(lease).unwrap().state, State::TargetDown);
-        controller.submit(Command::TargetStarted { session, request, lease });
+        controller.submit(Command::TargetStarted {
+            session,
+            request,
+            lease,
+        });
         cursor.sequence += 1;
-        assert!(matches!(scope.target_input(lease, button(false), cursor), TargetAction::Drop(_)));
-        let Route::Hover(task) = &mut route else { unreachable!() };
+        assert!(matches!(
+            scope.target_input(lease, button(false), cursor),
+            TargetAction::Drop(_)
+        ));
+        let Route::Hover(task) = &mut route else {
+            unreachable!()
+        };
         let release = claimed.release(hover);
         tokio::pin!(release);
-        assert!(tokio::time::timeout(Duration::from_millis(20), &mut release).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut release)
+                .await
+                .is_err()
+        );
         assert!(task.poll().is_none());
-        controller.submit(Command::TargetDropReady { session, request, lease });
+        controller.submit(Command::TargetDropReady {
+            session,
+            request,
+            lease,
+        });
         assert!(scope.confirmed_drop(lease).is_some());
-        assert_eq!(scope.end_target(lease, true).unwrap().state, State::TargetReleased);
+        assert_eq!(
+            scope.end_target(lease, true).unwrap().state,
+            State::TargetReleased
+        );
         let registration = task.events.recv().await.context("missing registration")?;
         assert_eq!(registration.state, State::CopyPending);
         assert_eq!(registration.copy_id, Some(id));

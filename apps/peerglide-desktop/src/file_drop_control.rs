@@ -378,7 +378,8 @@ impl Active {
         }) else {
             return;
         };
-        if matches!(claim.proof, ClaimProof::Deferred(_)) && matches!(readiness, Readiness::Legacy) {
+        if matches!(claim.proof, ClaimProof::Deferred(_)) && matches!(readiness, Readiness::Legacy)
+        {
             return;
         }
         claim.readiness = Some(readiness);
@@ -457,7 +458,12 @@ impl Scope<'_> {
                 readiness: None,
                 deadline: arm.deadline,
             });
-            return Some(Event::new(self.session, arm.request, State::Matched, Some(lease)));
+            return Some(Event::new(
+                self.session,
+                arm.request,
+                State::Matched,
+                Some(lease),
+            ));
         }
         let Route::Target(route) = route else {
             return None;
@@ -747,7 +753,7 @@ impl SourceReservation {
     pub(super) async fn confirm(self) -> Result<()> {
         match self {
             Self::File(_endpoint, confirmation) => confirmation.confirm().await,
-            Self::Deferred(confirmed) => Ok(confirmed.await?),
+            Self::Deferred(confirmed) => confirmed.await.context("drag cancelled"),
         }
     }
 }
@@ -786,7 +792,15 @@ impl Route {
             return (None, None);
         };
         if let Direction::Hover(sending) = arm.direction {
-            return match hover::Task::start(scope.session, &arm, sending, config, input, gate, allow_receive) {
+            return match hover::Task::start(
+                scope.session,
+                &arm,
+                sending,
+                config,
+                input,
+                gate,
+                allow_receive,
+            ) {
                 Ok(task) => (Some(Self::Hover(task)), None),
                 Err(_) => {
                     scope.retire(arm.request);
