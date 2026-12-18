@@ -29,6 +29,15 @@ impl EntryPoint {
 // diagnostics. The worker receives it only through the bounded private stdin.
 pub enum Command {
     Inspect,
+    Hover {
+        session: u32,
+        request: u32,
+        sending: bool,
+    },
+    Dropped {
+        session: u32,
+        request: u32,
+    },
     Arm {
         session: u32,
         request: u32,
@@ -81,6 +90,15 @@ impl Command {
         }
         let command = match fields.next()? {
             "inspect" => Self::Inspect,
+            direction @ ("hover" | "listen-hover") => Self::Hover {
+                session: identifier(fields.next()?)?,
+                request: identifier(fields.next()?)?,
+                sending: direction == "hover",
+            },
+            "dropped" => Self::Dropped {
+                session: identifier(fields.next()?)?,
+                request: identifier(fields.next()?)?,
+            },
             direction @ ("arm" | "send") => {
                 let session = identifier(fields.next()?)?;
                 let request = identifier(fields.next()?)?;
@@ -156,6 +174,15 @@ impl Command {
     pub fn line(&self) -> String {
         match self {
             Self::Inspect => "fd inspect".into(),
+            Self::Hover {
+                session,
+                request,
+                sending,
+            } => {
+                let verb = if *sending { "hover" } else { "listen-hover" };
+                format!("fd {verb} {session:x} {request:x}")
+            }
+            Self::Dropped { session, request } => format!("fd dropped {session:x} {request:x}"),
             Self::Arm {
                 session,
                 request,
@@ -225,6 +252,8 @@ fn hex_id(field: &str, limit: usize) -> Option<u64> {
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Session,
+    HoverReady,
+    CopyReleased,
     Armed,
     Rejected,
     Cancelled,
@@ -250,6 +279,8 @@ pub struct Event {
     pub lease: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_id: Option<[u8; 16]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +299,7 @@ impl Event {
             state,
             lease,
             port: None,
+            copy_id: None,
         }
     }
 
@@ -284,6 +316,7 @@ impl Event {
         }
         serde_json::from_str::<Self>(line).ok().filter(|event| {
             event.version == 1
+                && (event.state == State::CopyReleased) == event.copy_id.is_some()
                 && event.session != 0
                 && (event.request == 0) == (event.state == State::Session)
                 && match event.state {
@@ -312,6 +345,20 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_commands_never_include_a_path_or_a_transfer_id() {
+        for line in ["fd hover 1 2", "fd listen-hover 1 2", "fd dropped 1 2"] {
+            assert_eq!(Command::parse(line).unwrap().line(), line);
+            assert!(Command::parse(&format!("{line} file")).is_none());
+        }
+        let mut event = Event::new(1, 2, State::CopyReleased, None);
+        assert!(Event::parse(&event.line()).is_none());
+        event.copy_id = Some([255; 16]);
+        assert_eq!(Event::parse(&event.line()), Some(event));
+        event.state = State::HoverReady;
+        assert!(Event::parse(&event.line()).is_none());
+    }
 
     #[test]
     fn file_drop_commands_are_bounded_and_accept_only_current_shape() {

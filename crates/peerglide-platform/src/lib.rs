@@ -282,6 +282,7 @@ struct GateState {
     instance: u64,
     deadline: AtomicU64,
     primary_stamp: AtomicU64,
+    released_primary: AtomicU64,
     pointer_local: AtomicU64,
     pointer_activity: AtomicU64,
     control: Arc<AtomicU64>,
@@ -374,6 +375,7 @@ impl Default for CaptureGate {
             instance,
             deadline: AtomicU64::new(0),
             primary_stamp: AtomicU64::new(0),
+            released_primary: AtomicU64::new(0),
             pointer_local: AtomicU64::new(0),
             pointer_activity: AtomicU64::new(0),
             control: Arc::new(AtomicU64::new(if instance == 0 { STOPPED } else { 0 })),
@@ -515,6 +517,17 @@ impl CaptureGate {
                 epoch: self.epoch_from(word),
                 stamp,
             })
+    }
+
+    /// A local OS file drop must correspond to this exact physical pair.
+    pub fn released_primary(&self, hold: HeldPrimary) -> bool {
+        let word = self.0.control.load(Ordering::Acquire);
+        word & (ACTIVE | RECEIVING | STOPPED | ADMISSIONS_CLOSED | COUNT | IN_CALLBACK) == 0
+            && self.epoch_from(word) == hold.epoch
+            && self.0.healthy.load(Ordering::Acquire)
+            && self.0.primary_stamp.load(Ordering::Acquire) == hold.stamp
+            && self.0.released_primary.load(Ordering::Acquire) == hold.stamp
+            && self.0.control.load(Ordering::Acquire) == word
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -907,6 +920,9 @@ impl CaptureGate {
     #[cfg(any(windows, target_os = "macos", test))]
     fn update_held(&self, count: u64, fresh_primary: bool) {
         // Only the serialized capture callback publishes physical holds.
+        if count != 0 {
+            self.0.released_primary.store(0, Ordering::Release);
+        }
         let fresh_primary = fresh_primary && count == 1;
         if fresh_primary && self.0.primary_stamp.fetch_add(1, Ordering::AcqRel) == u64::MAX {
             self.source_lost();
@@ -2633,6 +2649,24 @@ mod hook_tests {
         }
         assert_eq!(bridged_ups, 1);
         assert!(gate.finish_outgoing_if_idle(remote));
+    }
+
+    #[test]
+    fn local_drop_requires_the_original_uninterrupted_primary_release() {
+        let (mut hook, _input) = state(16);
+        let gate = hook.gate.clone();
+        assert!(!hook.button(1, true));
+        let hold = gate.held_primary().unwrap();
+        assert!(!gate.released_primary(hold));
+        assert!(!hook.button(1, false));
+        assert!(gate.released_primary(hold));
+        assert!(!hook.button(1, true));
+        let next = gate.held_primary().unwrap();
+        assert!(!hook.button(2, true));
+        assert!(!hook.button(2, false));
+        assert!(!hook.button(1, false));
+        assert!(!gate.released_primary(hold));
+        assert!(!gate.released_primary(next));
     }
 
     #[test]

@@ -795,6 +795,13 @@ pub(super) async fn run_with_diagnostics(
                         && !recovery.protection_pending()
                         && capture.as_ref().is_none_or(|cap|cap.gate.reconfigure_local());
                     if applied {
+                        if let Some(super::file_drop_control::Route::Hover(task)) = &drop_route {
+                            if let Some(scope) = &drop_scope {
+                                scope.retire(task.request);
+                                input_status.reporter.file_drop(scope.event(task.request, FileDropState::Rejected));
+                            }
+                            drop_route = None;
+                        }
                         edge=request.update.edge;
                         edge_gate.require_interior();
                         if let Some(layout)=layout {layout.applied(edge);}
@@ -821,6 +828,25 @@ pub(super) async fn run_with_diagnostics(
             _=pending_wake(acquire_wake),if !network_ready=>{},
             _=tick.tick()=>{
                 let now=now_ms();
+                if let (Some(super::file_drop_control::Route::Hover(task)), Some(scope)) =
+                    (&mut drop_route, &drop_scope)
+                {
+                    if !scope.current(task.request) {
+                        scope.retire(task.request);
+                        input_status.reporter.file_drop(scope.event(task.request, FileDropState::Rejected));
+                        drop_route = None;
+                    } else if let Some(event) = task.poll() {
+                        input_status.reporter.file_drop(event);
+                        if matches!(event.state, FileDropState::Rejected | FileDropState::CopyReleased) {
+                            // Keep the task alive briefly to drain the authenticated reply.
+                            if event.state == FileDropState::CopyReleased {
+                                task.delivered = true;
+                            }
+                            scope.retire(event.request);
+                            drop_route = None;
+                        }
+                    }
+                }
                 if let (Some(super::file_drop_control::Route::Source(source)), Some(scope)) =
                     (&drop_route, &drop_scope)
                 {

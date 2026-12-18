@@ -175,6 +175,14 @@ impl HookState {
         if let Some(block) = self.protect_pair(false, usize::from(button), down, route) {
             return block;
         }
+        if button == 1 && !down && matches!(route, CaptureRoute::Local(_)) {
+            if let Some(hold) = self.gate.held_primary() {
+                self.gate
+                    .0
+                    .released_primary
+                    .store(hold.stamp, Ordering::Release);
+            }
+        }
         let bridge_up = button == 1
             && !down
             && matches!(self.pairs.buttons[1], PairOwner::Local(_))
