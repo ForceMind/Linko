@@ -26,7 +26,7 @@ struct Job {
     pin: data_access::Pin,
     controls: mpsc::Sender<Control>,
     state: watch::Receiver<State>,
-    frames: watch::Receiver<Option<session::Frame>>,
+    frames: watch::Receiver<Option<std::sync::Arc<session::Frame>>>,
     _cancel: oneshot::Sender<()>,
     result: oneshot::Receiver<bool>,
     started: Instant,
@@ -162,11 +162,14 @@ impl App {
             }
         }
         if job.frames.has_changed().unwrap_or(false) {
-            if let Some(frame) = job.frames.borrow_and_update().as_ref() {
+            // Release the watch guard before converting 1080p pixels. Otherwise
+            // send_replace stalls the receiver's single-threaded runtime.
+            let latest = job.frames.borrow_and_update().clone();
+            if let Some(frame) = latest {
                 #[cfg(all(test, target_os = "macos"))]
                 if frame.hd && std::env::var_os("LINKO_MOTION_COUNTS").is_some() {
                     let row = &frame.pixels[540 * 1920 * 4..541 * 1920 * 4];
-                    panel.stripe = row.chunks_exact(4).position(|p| p[1] > 180);
+                    panel.stripe = row.as_chunks::<4>().0.iter().position(|p| p[1] > 180);
                 }
                 let image = egui::ColorImage::from_rgba_premultiplied(
                     session::dimensions(frame.hd),
@@ -301,15 +304,20 @@ mod tests {
         let mut next = 0;
         let mut changes = 0;
         let mut stripe = None;
+        let mut pollms = 0;
         while start.elapsed() < Duration::from_secs(12) {
             let tick = Instant::now();
             viewer.poll_window_view(ctx);
+            pollms += tick.elapsed().as_millis();
             let panel = &viewer.window_view;
             let (stamp, texture) = panel.image.as_ref().context("lost preview")?;
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 assert!(panel.preview(ui));
             });
-            let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let shapes = std::mem::take(&mut output.shapes);
+            let meshes = ctx.tessellate(shapes, output.pixels_per_point);
+            // This headless backend consumes meshes but has no GPU texture store.
+            output.drop_without_applying_deltas();
             let visible = meshes.iter().any(|item| match &item.primitive {
                 egui::epaint::Primitive::Mesh(mesh) => mesh.texture_id == texture.id(),
                 _ => false,
@@ -324,7 +332,7 @@ mod tests {
             }
             if start.elapsed().as_secs() >= next {
                 let ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-                eprintln!("Motion display ms={ms} drawn={drawn} changes={changes}");
+                eprintln!("Motion display ms={ms} drawn={drawn} changes={changes} pollms={pollms}");
                 next += 1;
             }
             std::thread::sleep(Duration::from_millis(16).saturating_sub(tick.elapsed()));
@@ -437,10 +445,12 @@ mod tests {
                 observed_connection: app.connected,
             });
             let [width, height] = session::dimensions(mode == 5);
-            let frame = |value| session::Frame {
-                stamp: Instant::now(),
-                hd: mode == 5,
-                pixels: vec![value; width * height * 4],
+            let frame = |value| {
+                std::sync::Arc::new(session::Frame {
+                    stamp: Instant::now(),
+                    hd: mode == 5,
+                    pixels: vec![value; width * height * 4],
+                })
             };
             pixels.send_replace(Some(frame(255)));
             app.poll_window_view(&ctx);

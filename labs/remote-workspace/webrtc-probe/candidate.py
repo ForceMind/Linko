@@ -94,8 +94,8 @@ def motion_rates(result):
     log = result.stderr
     if result.returncode:
         print(f"Native motion test exited {result.returncode}", flush=True)
-        for line in log.splitlines():
-            for path in re.findall(rb"window_view(?:/session)?\.rs:[0-9]+:[0-9]+", line):
+        for line in (log + b"\n" + result.stdout).splitlines():
+            for path in re.findall(rb"[a-z_]+\.rs:[0-9]+:[0-9]+", line):
                 print("Native test failure at " + path.decode(), flush=True)
             for reason in (b"lost preview", b"window job ended early", b"window panel timeout",
                            b"moving stripe not observed", b"fixture", b"deadline has elapsed"):
@@ -115,7 +115,11 @@ def motion_rates(result):
         # Drop startup. Use actual deltas, not the nominal timer interval.
         first, last = rows[1], rows[-1]
         seconds = (last["ms"] - first["ms"]) / 1000
-        rates = {k: round((last[k] - first[k]) / seconds, 2) for k in first if k != "ms"}
+        rates = {k: round((last[k] - first[k]) / seconds, 2)
+                 for k in first if k not in ("ms", "pollms")}
+        if stage == "display":
+            print("Motion UI poll ms per drawn frame:",
+                  round((last["pollms"] - first["pollms"]) / max(1, last["drawn"] - first["drawn"]), 2))
         print(f"Motion {stage} fps over {seconds:.2f}s: {rates}", flush=True)
         if any(rate <= 0 for key, rate in rates.items() if key != "dropped"):
             raise RuntimeError(f"inactive motion stage {stage}")

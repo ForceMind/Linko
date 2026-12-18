@@ -177,7 +177,7 @@ pub(super) struct Session {
     pub target: SocketAddr,
     pub controls: mpsc::Receiver<Control>,
     pub state: watch::Sender<State>,
-    pub frames: watch::Sender<Option<Frame>>,
+    pub frames: watch::Sender<Option<std::sync::Arc<Frame>>>,
 }
 
 impl Session {
@@ -297,11 +297,11 @@ impl Session {
                     _ = media.child.wait() => anyhow::bail!("media ended"),
                     result = timeout(wait, read_frame(&mut media.output, &mut frame)) => {
                         result??;
-                        self.frames.send_replace(Some(Frame {
+                        self.frames.send_replace(Some(std::sync::Arc::new(Frame {
                             stamp: Instant::now(),
                             hd,
                             pixels: frame,
-                        }));
+                        })));
                         if wait == START {
                             self.state.send_replace(State::Watching);
                         }
