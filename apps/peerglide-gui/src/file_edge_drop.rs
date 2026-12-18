@@ -1,4 +1,5 @@
 //! An explicit, one-shot native window for files dropped by other applications.
+use super::file_drop_reservation::EdgeCopy;
 use super::{cursor_overlay, data_access::Pin, egui, native_drop_panel, App, Page};
 use anyhow::{ensure, Context, Result};
 use peerglide_platform::display_layout::{Bounds, Layout};
@@ -43,6 +44,11 @@ pub(super) enum Event {
 }
 
 pub(super) struct Offer {
+    native: bool,
+    hovering: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    ticket: Option<EdgeCopy>,
+    pending: Option<PathBuf>,
     pub(super) pin: Pin,
     pub(super) target: SocketAddr,
     edge: Edge,
@@ -70,7 +76,9 @@ impl Offer {
         ensure!(!ctx.embed_viewports(), "当前环境无法打开边沿接收条");
         let edge = configured_edge(app.displayed_edge()).context("当前发送边沿不可用")?;
         let layout = peerglide_platform::read_display_layout().context("无法读取本机显示器")?;
-        Self::with_layout(ctx, pin, target, edge, layout)
+        let mut offer = Self::with_layout(ctx, pin, target, edge, layout)?;
+        offer.native = native_session(app);
+        Ok(offer)
     }
 
     pub(super) fn with_layout(
@@ -85,6 +93,11 @@ impl Offer {
         let now = Instant::now();
         let (sender, events) = mpsc::sync_channel(1);
         Ok(Self {
+            native: false,
+            hovering: Arc::default(),
+            ready: Arc::default(),
+            ticket: None,
+            pending: None,
             pin,
             target,
             edge,
@@ -105,6 +118,7 @@ impl Offer {
     pub(super) fn current(&self, app: &App, now: Instant) -> bool {
         now < self.expires
             && eligible(app)
+            && self.native == native_session(app)
             && self.pin.matches(app)
             && self.parent.zoom_factor() == self.zoom
             && configured_edge(app.displayed_edge()) == Some(self.edge)
@@ -136,6 +150,57 @@ impl Offer {
         self.events.try_recv().ok()
     }
 
+    pub(super) fn cancel(&mut self, app: &mut App) {
+        if let Some(ticket) = self.ticket.take() {
+            ticket.cancel(app);
+        }
+    }
+
+    pub(super) fn advance(&mut self, app: &mut App) -> Result<Option<CopyFile>> {
+        if self.native {
+            let peer = app.worker_state.as_ref().and_then(|w| w.peer_address());
+            ensure!(
+                peer.is_some_and(|p| p.ip().to_canonical() == self.target.ip().to_canonical()),
+                "发送目标与键鼠会话不一致"
+            );
+        }
+        let event = self.poll();
+        if let Some(event) = event {
+            let path = match event {
+                Event::File(path) => path,
+                Event::InvalidFile => anyhow::bail!("请拖入一个本机文件并等待就绪"),
+                Event::Cancelled => anyhow::bail!("边沿发送已取消"),
+                Event::PositionUnavailable => anyhow::bail!("无法定位边沿接收条"),
+            };
+            self.validate_drop(app, Instant::now())?;
+            if !self.native {
+                return Ok(Some((path, None)));
+            }
+            let ticket = self.ticket.as_mut().context("松手过早")?;
+            ticket.drop_file(app)?;
+            self.pending = Some(path);
+        }
+        if self.native && self.pending.is_none() {
+            if self.hovering.load(Ordering::Acquire) {
+                if self.ticket.is_none() {
+                    self.ticket = Some(EdgeCopy::begin(app, true)?);
+                }
+            } else if self.ticket.is_some() {
+                anyhow::bail!("已离开边沿，拖放取消");
+            }
+        }
+        if let Some(ticket) = &mut self.ticket {
+            if let Some(id) = ticket.poll(app)? {
+                self.validate_drop(app, Instant::now())?;
+                return Ok(Some((self.pending.take().context("未收到文件")?, Some(id))));
+            }
+            self.ready.store(ticket.ready(), Ordering::Release);
+            self.parent.request_repaint_after(Duration::from_millis(20));
+            self.parent.request_repaint_of(self.id);
+        }
+        Ok(None)
+    }
+
     pub(super) fn show(&self, ctx: &egui::Context) {
         let Some(position) = self.placement.points(ctx) else {
             finish(
@@ -159,6 +224,9 @@ impl Offer {
             .with_always_on_top()
             .with_drag_and_drop(true);
         let live = self.live.clone();
+        let native = self.native;
+        let hovering = self.hovering.clone();
+        let ready = self.ready.clone();
         let attempts = self.attempts.clone();
         let sender = self.sender.clone();
         let placement = self.placement;
@@ -183,9 +251,21 @@ impl Offer {
                 return;
             };
             let aligned = info.inner_rect.is_some_and(|rect| aligned(rect, expected));
+            let armed = ready.load(Ordering::Acquire);
             if let Some(event) = ui.input(|input| drop_event(&input.raw.dropped_files, aligned)) {
+                let event = if native && !armed {
+                    Event::InvalidFile
+                } else {
+                    event
+                };
                 finish(&live, &sender, ctx, id, event);
                 return;
+            }
+            if native {
+                let over = aligned && ui.input(|i| i.raw.hovered_files.len() == 1);
+                if hovering.swap(over, Ordering::AcqRel) != over {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
             }
             if !aligned {
                 if let Some(rect) = info.inner_rect {
@@ -204,7 +284,14 @@ impl Offer {
             }
             ui.painter()
                 .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
-            ui.centered_and_justified(|ui| ui.strong("拖入单个文件发送"));
+            let label = if armed {
+                "松开发送"
+            } else if hovering.load(Ordering::Acquire) {
+                "等待另一台就绪"
+            } else {
+                "拖入单个文件发送"
+            };
+            ui.centered_and_justified(|ui| ui.strong(label));
         });
     }
 }
@@ -217,11 +304,25 @@ impl Drop for Offer {
     }
 }
 
+type CopyFile = (PathBuf, Option<[u8; 16]>);
+
+pub(super) fn native_session(app: &App) -> bool {
+    app.active_mode == Some(super::SessionMode::Native)
+        && app.child.is_some()
+        && app.connected
+        && !app.routed_active
+        && !app.input_terminal
+        && !app.window_hidden
+        && !app.recovery_blocked
+        && app.stopping.is_none()
+        && super::data_access::ready(app)
+}
+
 fn eligible(app: &App) -> bool {
     app.page == Page::Transfers
         && !app.quit_check_mode
         && !app.resource_check_mode
-        && native_drop_panel::eligible(app)
+        && (native_drop_panel::eligible(app) || native_session(app))
 }
 
 fn configured_edge(name: &str) -> Option<Edge> {
@@ -452,26 +553,11 @@ mod tests {
         let now = Instant::now();
         let primary = display(1, [0.0, 0.0, 1200.0, 900.0]);
         let layout = Layout::new(primary.id, vec![primary]).unwrap();
-        let (sender, events) = mpsc::sync_channel(1);
         let ctx = egui::Context::default();
-        let offer = Offer {
-            pin,
-            target: "127.0.0.1:24873".parse()?,
-            edge: Edge::Right,
-            placement: placement(&layout, Edge::Right, ctx.zoom_factor())?,
-            layout,
-            zoom: ctx.zoom_factor(),
-            expires: now + LIFETIME,
-            next_layout_check: now + LAYOUT_POLL,
-            id: egui::ViewportId::from_hash_of("edge-lifetime-test"),
-            parent: ctx,
-            live: Arc::new(AtomicBool::new(true)),
-            attempts: Arc::new(AtomicUsize::new(0)),
-            sender,
-            events,
-        };
+        let target = "127.0.0.1:24873".parse()?;
+        let offer = Offer::with_layout(&ctx, pin, target, Edge::Right, layout)?;
         assert!(offer.current(&app, now));
-        assert!(!offer.current(&app, now + LIFETIME));
+        assert!(!offer.current(&app, offer.expires));
         app.page = Page::Home;
         assert!(!offer.current(&app, now));
         app.page = Page::Transfers;

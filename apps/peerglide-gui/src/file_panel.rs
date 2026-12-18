@@ -116,6 +116,10 @@ pub(super) struct Panel {
     sending_handoff: Option<SourceHandoff>,
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     edge: Option<super::file_edge_drop::Offer>,
+    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+    incoming_drag: Option<super::file_drop_reservation::EdgeCopy>,
+    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+    drop_id: Option<[u8; 16]>,
     source: String,
     destination: String,
     target: String,
@@ -143,7 +147,7 @@ impl Panel {
         {
             self.export.stop(_app);
             self.cancel_source_handoff(_app);
-            self.edge = None;
+            self.stop_edge(_app);
         }
         if let Some(active) = self.active.as_mut().filter(|active| !active.stopping) {
             active.job.stop();
@@ -194,7 +198,19 @@ impl Panel {
     }
 
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+    fn stop_edge(&mut self, app: &mut App) {
+        if let Some(mut edge) = self.edge.take() {
+            edge.cancel(app);
+        }
+        if let Some(ticket) = self.incoming_drag.take() {
+            ticket.cancel(app);
+        }
+        self.drop_id = None;
+    }
+
+    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     pub(super) fn cancel_handoff(&mut self, app: &mut App) {
+        self.stop_edge(app);
         self.cancel_source_handoff(app);
         if self.export.handoff_active() {
             self.export.stop(app);
@@ -212,6 +228,26 @@ impl Panel {
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         if _ctx.viewport_id() == egui::ViewportId::ROOT {
             self.tick_edge(app, _ctx);
+            if let Some(ticket) = &mut self.incoming_drag {
+                let listening = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| !a.stopping && a.pin.matches(app) && a.offer.is_none());
+                if !listening || !source_context(app, _ctx) {
+                    self.stop_edge(app);
+                } else {
+                    match ticket.poll(app) {
+                        Ok(Some(id)) => {
+                            self.incoming_drag = None;
+                            self.drop_id = Some(id);
+                        }
+                        Ok(None) => {
+                            _ctx.request_repaint_after(std::time::Duration::from_millis(40))
+                        }
+                        Err(_) => self.stop_edge(app),
+                    }
+                }
+            }
             self.tick_source_handoff(app, _ctx);
         }
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
@@ -331,6 +367,13 @@ impl Panel {
                     )
                 }
                 Event::Offer(offer) => {
+                    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+                    if self.drop_id.take().is_some_and(|id| id != offer.id) {
+                        active.job.stop();
+                        active.stopping = true;
+                        self.notice = "文件与本次拖放不匹配，已取消。".into();
+                        continue;
+                    }
                     active.offer = Some(offer);
                     "收到文件请求，请选择接收、恢复或拒绝。".into()
                 }
@@ -343,6 +386,8 @@ impl Panel {
                 self.notice = "文件任务已停止。请在接收端确认目录状态。".into();
             }
             self.active = None;
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            self.stop_edge(app);
         }
     }
 
@@ -449,7 +494,6 @@ impl Panel {
 
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     fn tick_edge(&mut self, app: &mut App, ctx: &egui::Context) {
-        use super::file_edge_drop::Event;
         let Some(offer) = self.edge.as_mut() else {
             return;
         };
@@ -460,42 +504,34 @@ impl Panel {
         let target =
             data_access::send_address(&self.target, data_access::default_target(app, PORT));
         if unavailable || !offer.current(app, now) || target.ok() != Some(offer.target) {
-            self.edge = None;
+            self.stop_edge(app);
             self.notice = "边沿发送许可已结束。".into();
             return;
         }
         if let Err(error) = offer.check_layout_if_due(now) {
-            self.edge = None;
+            self.stop_edge(app);
             self.notice = error.to_string();
             return;
         }
-        let Some(event) = offer.poll() else {
-            return;
+        let (source, resume_id) = match offer.advance(app) {
+            Ok(Some(file)) => file,
+            Ok(None) => return,
+            Err(error) => {
+                self.stop_edge(app);
+                self.notice = error.to_string();
+                return;
+            }
         };
         let offer = self.edge.take().expect("edge offer is present");
-        self.notice = match event {
-            Event::File(source) => {
-                let result = offer.validate_drop(app, now).and_then(|()| {
-                    self.start_job(
-                        app,
-                        Request::Send {
-                            target: offer.target,
-                            source,
-                            resume_id: None,
-                            prepare_handoff: false,
-                        },
-                        Some(&offer.pin),
-                    )
-                });
-                match result {
-                    Ok(()) => return,
-                    Err(error) => error.to_string(),
-                }
-            }
-            Event::Cancelled => "边沿发送已取消。".into(),
-            Event::InvalidFile => "请重新开启边沿发送并拖入一个本机文件。".into(),
-            Event::PositionUnavailable => "无法定位边沿接收条，请检查屏幕布局。".into(),
+        let request = Request::Send {
+            target: offer.target,
+            source,
+            resume_id,
+            prepare_handoff: false,
         };
+        if let Err(error) = self.start_job(app, request, Some(&offer.pin)) {
+            self.notice = error.to_string();
+        }
     }
 
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
@@ -705,6 +741,11 @@ impl Panel {
             );
             if ui.button("等待文件请求").clicked() {
                 let result = self.start(app, false, false);
+                #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+                if result.is_ok() && super::file_edge_drop::native_session(app) {
+                    self.incoming_drag =
+                        super::file_drop_reservation::EdgeCopy::begin(app, false).ok();
+                }
                 if let Err(error) = result {
                     self.notice = error.to_string();
                 }
@@ -722,7 +763,7 @@ impl Panel {
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         if let Some(offer) = &self.edge {
             if ui.button("取消边沿发送").clicked() {
-                self.edge = None;
+                self.stop_edge(app);
                 self.notice = "边沿发送已取消。".into();
             } else {
                 offer.show(ui.ctx());

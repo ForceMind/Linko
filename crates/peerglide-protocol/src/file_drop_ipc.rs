@@ -38,6 +38,10 @@ pub enum Command {
         session: u32,
         request: u32,
     },
+    ExpectCopy {
+        session: u32,
+        request: u32,
+    },
     Arm {
         session: u32,
         request: u32,
@@ -96,6 +100,10 @@ impl Command {
                 sending: direction == "hover",
             },
             "dropped" => Self::Dropped {
+                session: identifier(fields.next()?)?,
+                request: identifier(fields.next()?)?,
+            },
+            "expect-copy" => Self::ExpectCopy {
                 session: identifier(fields.next()?)?,
                 request: identifier(fields.next()?)?,
             },
@@ -183,6 +191,9 @@ impl Command {
                 format!("fd {verb} {session:x} {request:x}")
             }
             Self::Dropped { session, request } => format!("fd dropped {session:x} {request:x}"),
+            Self::ExpectCopy { session, request } => {
+                format!("fd expect-copy {session:x} {request:x}")
+            }
             Self::Arm {
                 session,
                 request,
@@ -253,6 +264,7 @@ fn hex_id(field: &str, limit: usize) -> Option<u64> {
 pub enum State {
     Session,
     HoverReady,
+    CopyPending,
     CopyReleased,
     Armed,
     Rejected,
@@ -316,7 +328,8 @@ impl Event {
         }
         serde_json::from_str::<Self>(line).ok().filter(|event| {
             event.version == 1
-                && (event.state == State::CopyReleased) == event.copy_id.is_some()
+                && matches!(event.state, State::CopyPending | State::CopyReleased)
+                    == event.copy_id.is_some()
                 && event.session != 0
                 && (event.request == 0) == (event.state == State::Session)
                 && match event.state {
