@@ -348,7 +348,7 @@ mod native {
                     self.link
                         .send(app, Command::ExpectCopy { session, request })?;
                     self.ready = false;
-                    return Ok(Some(target.id));
+                    return Ok(Some(target.file.id));
                 }
             }
             Ok(None)
@@ -400,8 +400,7 @@ mod native {
     }
 
     struct DeferredTarget {
-        name: String,
-        id: [u8; 16],
+        file: PromisedFile,
         phase: DeferredPhase,
         lease: Option<u64>,
         fence: u64,
@@ -422,8 +421,7 @@ mod native {
     impl DeferredTarget {
         fn new(id: [u8; 16], name: String, now: Instant) -> Self {
             Self {
-                name,
-                id,
+                file: PromisedFile { name, id },
                 phase: DeferredPhase::Preparing,
                 lease: None,
                 fence: 0,
@@ -449,7 +447,7 @@ mod native {
                 return Ok(());
             }
             if self.phase == Released && event.state == State::CopyPending {
-                ensure!(!self.copy_pending && event.copy_id == Some(self.id));
+                ensure!(!self.copy_pending && event.copy_id == Some(self.file.id));
                 self.copy_pending = true;
                 return Ok(());
             }
@@ -616,14 +614,13 @@ mod native {
                 #[cfg(target_os = "macos")]
                 let drag = DeferredDrag::start(
                     ticket.clone(),
-                    &self.name,
+                    &self.file.name,
                     self.region.press.take().context("没有对应的鼠标按下")?,
                 )?;
                 #[cfg(all(windows, target_env = "msvc"))]
-                let drag = DeferredDrag::start(ticket.clone(), &self.name)?;
+                let drag = DeferredDrag::start(ticket.clone(), &self.file.name)?;
                 self.delivery = Some(DeferredDelivery {
-                    name: self.name.clone(),
-                    id: self.id,
+                    file: self.file.clone(),
                     pin: Pin::load(app)?.0,
                     link: link.clone(),
                     guard,
@@ -654,9 +651,20 @@ mod native {
     #[cfg(all(windows, target_env = "msvc"))]
     use peerglide_platform::windows_native_drop::DeferredDrag;
 
-    pub(crate) struct DeferredDelivery {
+    #[derive(Clone)]
+    struct PromisedFile {
         name: String,
         id: [u8; 16],
+    }
+
+    impl PromisedFile {
+        fn matches(&self, id: [u8; 16], name: &str) -> bool {
+            self.id == id && self.name == name
+        }
+    }
+
+    pub(crate) struct DeferredDelivery {
+        file: PromisedFile,
         pin: Pin,
         link: Link,
         guard: DeliveryGuard,
@@ -671,7 +679,7 @@ mod native {
 
     impl DeferredDelivery {
         pub(crate) fn matches_offer(&self, id: [u8; 16], name: &str) -> bool {
-            self.id == id && self.name == name
+            self.file.matches(id, name)
         }
 
         pub(crate) fn submitted(&self) -> bool {
@@ -1645,6 +1653,19 @@ mod native {
             io::BufRead,
             process::{Command as ProcessCommand, Stdio},
         };
+
+        #[test]
+        fn a_renamed_or_replayed_offer_cannot_fulfil_a_promise() {
+            let file = PromisedFile {
+                name: "报告 😀.tar.gz".into(),
+                id: [7; 16],
+            };
+            assert!(file.matches([7; 16], "报告 😀.tar.gz"));
+            assert!(!file.matches([8; 16], "报告 😀.tar.gz"));
+            assert!(!file.matches([7; 16], "报告 😀.tar.GZ"));
+            assert!(!file.matches([7; 16], "报告 😀.tar.gz.exe"));
+            assert!(!file.matches([7; 16], "报告 😀"));
+        }
 
         #[test]
         fn deferred_copy_requires_the_original_release_and_correlation() -> Result<()> {

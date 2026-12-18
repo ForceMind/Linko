@@ -283,15 +283,16 @@ impl Offer {
                 return;
             }
             if native {
-                let over = aligned && ui.input(|i| {
-                    let [file] = i.raw.hovered_files.as_slice() else {
-                        return false;
-                    };
-                    let Some(name) = file.path.as_deref().and_then(drop_name) else {
-                        return basename.get().is_none();
-                    };
-                    basename.get_or_init(|| name.to_owned()) == name
-                });
+                let over = aligned
+                    && ui.input(|i| {
+                        let [file] = i.raw.hovered_files.as_slice() else {
+                            return false;
+                        };
+                        let Some(name) = file.path.as_deref().and_then(drop_name) else {
+                            return basename.get().is_none();
+                        };
+                        basename.get_or_init(|| name.to_owned()) == name
+                    });
                 if hovering.swap(over, Ordering::AcqRel) != over {
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }

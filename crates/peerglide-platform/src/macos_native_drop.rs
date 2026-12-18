@@ -74,7 +74,10 @@ pub struct DeferredDrag {
 
 impl DeferredDrag {
     pub fn start(ticket: DeferredDrop, name: &str, press: HandoffPress) -> Result<Self> {
-        ensure!(peerglide_transfer::valid_name(name), "invalid native drop name");
+        ensure!(
+            peerglide_transfer::valid_name(name),
+            "invalid native drop name"
+        );
         let (gesture, delivery) = ticket.limits()?;
         let context = Box::into_raw(Box::new(ticket.clone())).cast();
         let drag = Drag::start(|owner| {

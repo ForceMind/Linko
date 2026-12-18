@@ -111,9 +111,12 @@ impl Task {
                     let offer = if let Some(name) = &arm.name {
                         deferred::announce(link, &input, &pin, hover, name, || {
                             current() && gate.held_primary() == Some(hold)
-                        }).await?
+                        })
+                        .await?
                     } else {
-                        deferred::Offer::Ordinary(drag_intent::announce(link, &input, &pin, hover).await?)
+                        deferred::Offer::Ordinary(
+                            drag_intent::announce(link, &input, &pin, hover).await?,
+                        )
                     };
                     ensure!(current() && gate.held_primary() == Some(hold));
                     match offer {
@@ -181,7 +184,8 @@ impl Task {
                                     Some(signal);
                                 let mut event =
                                     Event::new(session, request, State::DeferredPending, None);
-                                event.name = Some(peerglide_protocol::file_drop_ipc::PrivateName(name));
+                                event.name =
+                                    Some(peerglide_protocol::file_drop_ipc::PrivateName(name));
                                 event.copy_id = Some(id);
                                 events.send(event).await?;
                                 prepared.await?;
@@ -319,7 +323,14 @@ mod tests {
             drag_generation: 1,
             layout_generation: 1,
         };
-        let sender = deferred::announce(link, &input, &b.certificate, hover, "报告 😀.tar.gz", || true);
+        let sender = deferred::announce(
+            link,
+            &input,
+            &b.certificate,
+            hover,
+            "报告 😀.tar.gz",
+            || true,
+        );
         let prepare = async {
             let pending = task.events.recv().await.context("no proposal")?;
             assert_eq!(pending.state, State::DeferredPending);

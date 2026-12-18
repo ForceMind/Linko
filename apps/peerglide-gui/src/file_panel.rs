@@ -463,9 +463,10 @@ impl Panel {
                 Event::Offer(offer) => {
                     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
                     if self.drop_id.take().is_some_and(|id| id != offer.id)
-                        || self.deferred_delivery.as_ref().is_some_and(|delivery| {
-                            !delivery.matches_offer(offer.id, &offer.name)
-                        })
+                        || self
+                            .deferred_delivery
+                            .as_ref()
+                            .is_some_and(|delivery| !delivery.matches_offer(offer.id, &offer.name))
                     {
                         self.deferred_delivery = None;
                         active.job.stop();

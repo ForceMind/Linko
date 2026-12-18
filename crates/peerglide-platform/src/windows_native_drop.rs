@@ -70,7 +70,10 @@ pub struct DeferredDrag {
 
 impl DeferredDrag {
     pub fn start(ticket: DeferredDrop, name: &str) -> Result<Self> {
-        ensure!(peerglide_transfer::valid_name(name), "invalid native drop name");
+        ensure!(
+            peerglide_transfer::valid_name(name),
+            "invalid native drop name"
+        );
         let units: Vec<_> = name.encode_utf16().collect();
         let result = Arc::new(Mutex::new(None));
         let reply = result.clone();

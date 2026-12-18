@@ -301,7 +301,16 @@ mod tests {
                         .release(hover)
                         .await;
                 }
-                match deferred::announce(x, &input, &b.certificate, hover, "报告 😀.tar.gz", || case != "withdrawn").await? {
+                match deferred::announce(
+                    x,
+                    &input,
+                    &b.certificate,
+                    hover,
+                    "报告 😀.tar.gz",
+                    || case != "withdrawn",
+                )
+                .await?
+                {
                     deferred::Offer::Ordinary(pending) => {
                         ensure!(case == "old-target");
                         pending.release(hover).await

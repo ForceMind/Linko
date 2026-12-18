@@ -198,12 +198,22 @@ impl Controller {
             Command::Inspect => {
                 return Some(Event::new(active.session, 0, State::Session, None));
             }
-            Command::NamedHover { session, request, name } => {
+            Command::NamedHover {
+                session,
+                request,
+                name,
+            } => {
                 if !peerglide_transport::drag_intent::deferred::valid_name(&name) {
                     return Some(Event::new(session, request, State::Rejected, None));
                 }
                 basename = Some(name);
-                (session, request, 5000, Direction::Hover(true), String::new())
+                (
+                    session,
+                    request,
+                    5000,
+                    Direction::Hover(true),
+                    String::new(),
+                )
             }
             Command::Hover {
                 session,

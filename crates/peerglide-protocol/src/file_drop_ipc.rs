@@ -451,7 +451,13 @@ mod tests {
             assert!(!format!("{event:?}").contains(name));
             assert_eq!(Event::parse(&event.line()), Some(event));
         }
-        for bad in ["../b", "C:\\temp", "x\rstop", "two\nlines", &"x".repeat(201)] {
+        for bad in [
+            "../b",
+            "C:\\temp",
+            "x\rstop",
+            "two\nlines",
+            &"x".repeat(201),
+        ] {
             assert!(Command::parse(&format!("fd named 1 2 {bad}")).is_none());
         }
     }
