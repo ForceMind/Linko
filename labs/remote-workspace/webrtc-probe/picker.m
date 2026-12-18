@@ -68,6 +68,8 @@ static int pick(void) {
         kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(color);
     if (!canvas) return 10;
+    // Each image replaces the previous one. Clear first only when bars can remain.
+    CGContextSetBlendMode(canvas, kCGBlendModeCopy);
     NSMutableData *packed = hd ? [NSMutableData dataWithLength:data.length] : nil;
     NSMutableData *scratch = hd ? [NSMutableData dataWithLength:
         compression_encode_scratch_buffer_size(COMPRESSION_LZ4)] : nil;
@@ -95,7 +97,9 @@ static int pick(void) {
                 if (!pixels) break;
                 double w = CGImageGetWidth(pixels), h = CGImageGetHeight(pixels);
                 double scale = MIN(width / w, height / h);
-                CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
+                if (w * height != h * width) {
+                    CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
+                }
                 CGContextDrawImage(canvas, CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale), pixels);
                 if (hd) {
                     size_t n = compression_encode_buffer(packed.mutableBytes, data.length - 1,

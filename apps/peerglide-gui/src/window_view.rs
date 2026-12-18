@@ -12,6 +12,15 @@ enum Control {
     Accept,
 }
 
+fn preview_image(size: [usize; 2], rgba: &[u8]) -> egui::ColorImage {
+    // The worker already returns premultiplied RGBA. Color32 requires 4-byte
+    // alignment, which a byte buffer does not guarantee.
+    match bytemuck::try_cast_slice::<u8, egui::Color32>(rgba) {
+        Ok(pixels) => egui::ColorImage::new(size, pixels.to_vec()),
+        Err(_) => egui::ColorImage::from_rgba_premultiplied(size, rgba),
+    }
+}
+
 enum State {
     Starting,
     Pick(Vec<String>),
@@ -171,10 +180,7 @@ impl App {
                     let row = &frame.pixels[540 * 1920 * 4..541 * 1920 * 4];
                     panel.stripe = row.as_chunks::<4>().0.iter().position(|p| p[1] > 180);
                 }
-                let image = egui::ColorImage::from_rgba_premultiplied(
-                    session::dimensions(frame.hd),
-                    &frame.pixels,
-                );
+                let image = preview_image(session::dimensions(frame.hd), &frame.pixels);
                 let texture = ctx.load_texture("window-view", image, egui::TextureOptions::LINEAR);
                 panel.image = Some((frame.stamp, texture));
             }
@@ -276,6 +282,17 @@ impl App {
 mod tests {
     use super::*;
     use crate::Identity;
+
+    #[test]
+    fn preview_preserves_rgba_at_every_byte_alignment() {
+        let mut bytes = [0; 11];
+        for offset in 0..4 {
+            let rgba = &mut bytes[offset..offset + 8];
+            rgba.copy_from_slice(&[35, 7, 4, 128, 0, 64, 255, 255]);
+            let reference = egui::ColorImage::from_rgba_premultiplied([2, 1], rgba);
+            assert_eq!(preview_image([2, 1], rgba).pixels, reference.pixels);
+        }
+    }
 
     fn wait_for_panel(
         app: &mut App,
