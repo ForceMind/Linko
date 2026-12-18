@@ -6,6 +6,34 @@
 #include <stdio.h>
 #include <compression.h>
 
+// A sample may complete just after the sender's timer. Give it one interval
+// before repeating the last valid image. Never hold up the capture queue.
+@interface PickerOutput : CaptureOutput
+@property(nonatomic, strong) NSCondition *changed;
+@property(atomic) unsigned published;
+@end
+
+@implementation PickerOutput
+- (void)publish:(NSImage *)image {
+    [super publish:image];
+    if (image) self.published = self.published + 1; // single serial producer
+    [self.changed lock];
+    [self.changed signal];
+    [self.changed unlock];
+}
+
+- (NSImage *)latestAfter:(NSImage *)previous interval:(double)interval {
+    [self.changed lock];
+    NSImage *image = [self currentAt:uptime()];
+    if (previous && image == previous && !self.ended) {
+        [self.changed waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:interval]];
+        image = [self currentAt:uptime()];
+    }
+    [self.changed unlock];
+    return image;
+}
+@end
+
 static int pick(void) {
     struct stat in, out;
     if (fstat(0, &in) || fstat(1, &out) || !S_ISFIFO(in.st_mode) || !S_ISFIFO(out.st_mode)) return 1;
@@ -55,7 +83,8 @@ static int pick(void) {
     settings.capturesAudio = NO;
     settings.ignoreShadowsSingleWindow = YES;
     settings.preservesAspectRatio = YES;
-    CaptureOutput *sink = [[CaptureOutput alloc] initWithRenderingContext:makeRenderingContext()];
+    PickerOutput *sink = [[PickerOutput alloc] initWithRenderingContext:makeRenderingContext()];
+    sink.changed = [NSCondition new];
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:sink];
     dispatch_queue_t queue = dispatch_queue_create("app.linko.view", DISPATCH_QUEUE_SERIAL);
     if (![stream addStreamOutput:sink type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL]) return 9;
@@ -86,7 +115,8 @@ static int pick(void) {
             double delay = next - uptime();
             if (delay > 0) [NSThread sleepForTimeInterval:delay];
             next = MAX(next + 1.0 / fps, uptime());
-            NSImage *image = [sink currentAt:uptime()];
+            NSImage *image = hd ? [sink latestAfter:previous interval:1.0 / fps]
+                                : [sink currentAt:uptime()];
             if (!image) {
                 previous = nil;
                 continue;
@@ -116,8 +146,8 @@ static int pick(void) {
             if (fwrite(block, 1, length, stdout) != length || fflush(stdout)) break;
             ++submitted;
             if (measure && uptime() >= report) {
-                fprintf(stderr, "Motion capture ms=%.0f fresh=%u submitted=%u\n",
-                        NSDate.date.timeIntervalSince1970 * 1000, fresh, submitted);
+                fprintf(stderr, "Motion capture ms=%.0f published=%u fresh=%u submitted=%u\n",
+                        NSDate.date.timeIntervalSince1970 * 1000, sink.published, fresh, submitted);
                 report = uptime() + 1;
             }
             deadline = uptime() + 2;

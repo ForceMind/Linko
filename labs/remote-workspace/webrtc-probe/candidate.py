@@ -88,7 +88,7 @@ with (resources / "NOTICE.txt").open("wb") as notes:
             notes.write(path.read_bytes())
 
 
-def motion_rates(result):
+def motion_rates(result, source):
     # Never forward arbitrary child stderr, titles, frame data or session descriptions.
     samples = {stage: [] for stage in ("capture", "tx", "rx", "app", "display")}
     log = result.stderr
@@ -106,6 +106,13 @@ def motion_rates(result):
             continue
         parts = line.decode("ascii").split()
         samples[parts[1]].append({k: int(v) for k, v in (p.split("=") for p in parts[2:])})
+    display = samples["display"]
+    if display:
+        samples["source"] = [
+            {"ms": int(ms), "rendered": int(count)}
+            for ms, count in re.findall(rb"Motion source ms=(\d+) rendered=(\d+)", source)
+            if display[0]["ms"] <= int(ms) <= display[-1]["ms"]
+        ]
     for stage, rows in samples.items():
         print(f"Motion {stage} cumulative: {rows}", flush=True)
     result.check_returncode()
@@ -159,14 +166,17 @@ def native_check(folder):
     env["LINKO_OWNED_TEST_WINDOW"] = "Linko-" + uuid.uuid4().hex
     if not win:
         env["LINKO_MOTION_COUNTS"] = "1"
-    child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]])
+    child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]],
+                             stdout=None if win else subprocess.PIPE)
     try:
         time.sleep(2)
         result = subprocess.run([test, "native_window_round_trip", "--nocapture", "--test-threads=1"],
                                 cwd=helpers, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=125)
         if not win:
-            motion_rates(result)
+            child.terminate()
+            source, _ = child.communicate(timeout=10)
+            motion_rates(result, source)
         result.check_returncode()
         if b"both colors and remote stop passed" not in result.stdout:
             raise RuntimeError("native capture check did not exercise both colors")
@@ -183,8 +193,9 @@ def native_check(folder):
         print("App receiver cleared live texture and source retired.")
         print("Native selection, paired video, both colors and remote stop passed.")
     finally:
-        child.terminate()
-        child.wait(timeout=10)
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
 
 
 def verify(folder):

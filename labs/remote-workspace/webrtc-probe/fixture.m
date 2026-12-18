@@ -40,12 +40,20 @@ int wmain(int argc, wchar_t **argv) {
 @end
 @implementation MotionView
 - (void)drawRect:(NSRect)dirty {
+    static unsigned drawn = 0;
+    static double report = 0;
     double now = NSProcessInfo.processInfo.systemUptime;
     NSColor *color = ((long)(now / 0.8) & 1) ? NSColor.redColor : NSColor.blueColor;
     [color setFill];
     NSRectFill(self.bounds);
     [NSColor.whiteColor setFill];
     NSRectFill(NSMakeRect(fmod(now * 240, self.bounds.size.width), 0, 40, self.bounds.size.height));
+    ++drawn;
+    if (now >= report) {
+        printf("Motion source ms=%.0f rendered=%u\n", NSDate.date.timeIntervalSince1970 * 1000, drawn);
+        fflush(stdout);
+        report = now + 1;
+    }
 }
 @end
 int main(int argc, const char **argv) {
