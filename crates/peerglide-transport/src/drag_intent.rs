@@ -18,6 +18,8 @@ const READY: u8 = 2;
 const RELEASE: u8 = 3;
 const CONFIRMED: u8 = 4;
 
+pub mod deferred;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Format {
@@ -265,6 +267,88 @@ mod tests {
         let incoming = server.accept().await.unwrap();
         let (a, b) = tokio::try_join!(connecting, incoming.into_future())?;
         Ok((a, b))
+    }
+
+    #[tokio::test]
+    async fn promise_requires_own_lease_and_os_drop_and_keeps_old_peers_ordinary() -> Result<()> {
+        let a = Identity::generate()?;
+        let b = Identity::generate()?;
+        let bind = "127.0.0.1:0".parse()?;
+        let left = crate::endpoint(bind, &a, &b.certificate)?;
+        let right = crate::endpoint(bind, &b, &a.certificate)?;
+        let src = layout_reservation::endpoint(bind, &a, &b.certificate)?;
+        let dst = layout_reservation::endpoint(bind, &b, &a.certificate)?;
+        let hover = Hover {
+            format: Format::File,
+            drag_generation: 1,
+            layout_generation: 2,
+        };
+        for case in ["copy", "legacy", "old-target", "denied", "cancel", "disconnect"] {
+            let (input, peer) = pair(&left, &right).await?;
+            let (x, y) = pair(&src, &dst).await?;
+            let send = async {
+                if case == "legacy" {
+                    return announce(x, &input, &b.certificate, hover)
+                        .await?
+                        .release(hover)
+                        .await;
+                }
+                match deferred::announce(x, &input, &b.certificate, hover).await? {
+                    deferred::Offer::Ordinary(pending) => {
+                        ensure!(case == "old-target");
+                        pending.release(hover).await
+                    }
+                    deferred::Offer::Deferred(proposal) => {
+                        let reserved = proposal.reserve(42).await?;
+                        let claimed = reserved.confirm().await?;
+                        if case == "disconnect" {
+                            input.close(0u8.into(), b"stop");
+                        }
+                        claimed.release(hover).await
+                    }
+                }
+            };
+            let id = std::cell::Cell::new(None);
+            let receive = async {
+                if case == "old-target" {
+                    return await_drop(y, &peer, &a.certificate, hover, || Some(hover)).await;
+                }
+                deferred::receive(
+                    y,
+                    &peer,
+                    &a.certificate,
+                    hover,
+                    |copy| {
+                        id.set(Some(copy));
+                        std::future::ready(Ok(()))
+                    },
+                    |lease| {
+                        ensure!(lease == 42 && id.get().is_some());
+                        Ok(async {
+                            ensure!(case != "denied");
+                            Ok(())
+                        })
+                    },
+                    |copy, promised| {
+                        let matches = promised == (case != "legacy")
+                            && id.get() == promised.then_some(copy);
+                        async move {
+                            ensure!(matches && case != "cancel");
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+            };
+            let (sent, received) = tokio::join!(send, receive);
+            if matches!(case, "denied" | "cancel" | "disconnect") {
+                ensure!(sent.is_err() && received.is_err());
+            } else {
+                let (sent, received) = (sent?, received?);
+                assert_eq!(sent.correlation(hover)?, received.correlation(hover)?);
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
