@@ -1,7 +1,58 @@
 #include <assert.h>
 #include <stdio.h>
-#include "pcm.h"
+#include <string.h>
+#include "ingress.h"
+static void checkIngress(void) {
+    MicQueue q = {0};
+    unsigned char key[MicKeyBytes] = {0};
+    MicPacket p = {0};
+    short out[LinkoLimit * 2];
+    assert(sizeof(p) == 1008);
+    p.sequence = p.generation = 1;
+    p.samples[0] = 36;
+    assert(!MicSubmit(&q, key, 1, &p, 1));
+    key[0] = 9;
+    assert(!MicSubmit(&q, key, 1, &p, 1));
+    p.key[0] = 9;
+    assert(MicSubmit(&q, key, 1, &p, 1));
+    assert(!MicSubmit(&q, key, 1, &p, 1));
+    ++p.sequence;
+    assert(!MicSubmit(&q, key, 2, &p, 2));
+    ++p.generation;
+    assert(!MicSubmit(&q, key, 1, &p, 2));
+    --p.generation;
+    p.samples[0] = -24;
+    assert(MicSubmit(&q, key, 1, &p, 2));
+    MicPull(&q, out, 1, 2);
+    assert(out[0] == 36);
+    MicPull(&q, out, LinkoLimit, 3);
+    assert(out[478] == -24 && !out[LinkoLimit*2-1]);
+    for (unsigned i = 3; i <= 8; ++i) {
+        p.sequence = i;
+        p.samples[0] = (short)i;
+        assert(MicSubmit(&q, key, 1, &p, i));
+    }
+    MicPull(&q, out, 1, 9);
+    assert(out[0] == 5);
+    MicPull(&q, out, LinkoLimit, 33);
+    for (unsigned i = 0; i < LinkoLimit * 2; ++i) assert(!out[i]);
+    p.sequence = 9;
+    assert(MicSubmit(&q, key, 1, &p, 34));
+    MicPull(&q, out, 1, 534);
+    assert(!out[0] && !q.writer);
+    p.sequence = 1;
+    assert(!MicSubmit(&q, key, 1, &p, 535));
+    ++p.generation;
+    assert(MicSubmit(&q, key, 2, &p, 536));
+    p.sequence = 0;
+    assert(!MicSubmit(&q, key, 1, &p, 537));
+    assert(MicSubmit(&q, key, 2, &p, 537));
+    MicPull(&q, out, 1, 538);
+    assert(!out[0] && !q.writer);
+    puts("Endpoint ownership, queue, expiry, replay and retirement passed");
+}
 int main(void) {
+    checkIngress();
     short samples[] = { 10, -10, 20, -20 };
     short sink[6];
     LinkoRead(sink, 3, samples, 2, 4, 4);

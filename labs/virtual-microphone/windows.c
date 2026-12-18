@@ -1,4 +1,4 @@
-// AVStream capture-only prototype. No installation, control device or writable IOCTL.
+// AVStream capture only. One private SET on the existing filter, no control device.
 #include <ntddk.h>
 #include <windef.h>
 #define NOBITMAP
@@ -6,7 +6,74 @@
 #include <initguid.h>
 #include <ks.h>
 #include <ksmedia.h>
-#include "pcm.h"
+#include "ingress.h"
+#include "windows_key.h"
+
+typedef struct {
+    KSPIN_LOCK lock;
+    MicQueue queue;
+} MicDevice;
+static unsigned char credential[MicKeyBytes];
+static const GUID Ingress = MIC_SET;
+
+static NTSTATUS Add(PKSDEVICE device) {
+    MicDevice *ctx = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MicDevice), 'oLnM');
+    if (!ctx) return STATUS_INSUFFICIENT_RESOURCES;
+    KeInitializeSpinLock(&ctx->lock);
+    NTSTATUS status = KsAddItemToObjectBag(device->Bag, ctx, NULL);
+    if (!NT_SUCCESS(status)) {
+        ExFreePool(ctx);
+        return status;
+    }
+    device->Context = ctx;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS Submit(PIRP irp, PKSIDENTIFIER request, PVOID data) {
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    PKSFILTER filter = KsGetFilterFromIrp(irp);
+    if (!filter || !request || !data || irp->RequestorMode != UserMode ||
+        request->Flags != KSPROPERTY_TYPE_SET || request->Id != 1 ||
+        !IsEqualGUID(&request->Set, &Ingress) ||
+        stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(KSPROPERTY) ||
+        stack->Parameters.DeviceIoControl.OutputBufferLength != sizeof(MicPacket))
+        return STATUS_INVALID_PARAMETER;
+    MicDevice *ctx = KsFilterGetDevice(filter)->Context;
+    MicPacket packet;
+    RtlCopyMemory(&packet, data, sizeof(packet));
+    KIRQL level;
+    KeAcquireSpinLock(&ctx->lock, &level);
+    int accepted = MicSubmit(&ctx->queue, credential, (MicWord)(ULONG_PTR)filter,
+                             &packet, KeQueryInterruptTime() / 10000);
+    KeReleaseSpinLock(&ctx->lock, level);
+    RtlSecureZeroMemory(&packet, sizeof(packet));
+    irp->IoStatus.Information = 0;
+    return accepted ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
+static NTSTATUS Close(PKSFILTER filter, PIRP irp) {
+    UNREFERENCED_PARAMETER(irp);
+    MicDevice *ctx = KsFilterGetDevice(filter)->Context;
+    KIRQL level;
+    KeAcquireSpinLock(&ctx->lock, &level);
+    if (ctx->queue.writer == (MicWord)(ULONG_PTR)filter) MicRetire(&ctx->queue);
+    KeReleaseSpinLock(&ctx->lock, level);
+    return STATUS_SUCCESS;
+}
+
+static const KSPROPERTY_ITEM Items[] = {
+    DEFINE_KSPROPERTY_ITEM(1, NULL, sizeof(KSPROPERTY), sizeof(MicPacket),
+                           Submit, NULL, 0, NULL, NULL, 0)
+};
+static const KSPROPERTY_SET Sets[] = {
+    DEFINE_KSPROPERTY_SET(&Ingress, SIZEOF_ARRAY(Items), Items, 0, NULL)
+};
+DEFINE_KSAUTOMATION_TABLE(Automation) {
+    DEFINE_KSAUTOMATION_PROPERTIES(Sets),
+    DEFINE_KSAUTOMATION_METHODS_NULL,
+    DEFINE_KSAUTOMATION_EVENTS_NULL
+};
+static const KSFILTER_DISPATCH FilterDispatch = { NULL, Close };
 
 DRIVER_INITIALIZE DriverEntry;
 static const GUID Microphone = { STATIC_KSNODETYPE_MICROPHONE };
@@ -40,8 +107,11 @@ static NTSTATUS ProcessPin(PKSPIN pin) {
         KsStreamPointerUnlock(p, TRUE);
         return STATUS_INVALID_BUFFER_SIZE;
     }
-    // No live worker is attached to this uninstalled endpoint.
-    LinkoRead((short *)h->Data, h->FrameExtent / 4, NULL, 0, 0, 0);
+    MicDevice *ctx = KsPinGetDevice(pin)->Context;
+    KIRQL level;
+    KeAcquireSpinLock(&ctx->lock, &level);
+    MicPull(&ctx->queue, (short *)h->Data, h->FrameExtent / 4, KeQueryInterruptTime() / 10000);
+    KeReleaseSpinLock(&ctx->lock, level);
     h->DataUsed = h->FrameExtent;
     KsStreamPointerUnlock(p, TRUE);
     return STATUS_SUCCESS;
@@ -62,15 +132,34 @@ static const KSPIN_DESCRIPTOR_EX Capture = {
     KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY, 1, 0, NULL, NULL
 };
 static const GUID Categories[] = {
-    { STATIC_KSCATEGORY_AUDIO }, { STATIC_KSCATEGORY_CAPTURE }
+    { STATIC_KSCATEGORY_AUDIO }, { STATIC_KSCATEGORY_CAPTURE }, MIC_SET
 };
 static const KSFILTER_DESCRIPTOR Filter = {
-    NULL, NULL, KSFILTER_DESCRIPTOR_VERSION, 0, NULL,
-    1, sizeof(KSPIN_DESCRIPTOR_EX), &Capture, 2, Categories
+    &FilterDispatch, &Automation, KSFILTER_DESCRIPTOR_VERSION, 0, NULL,
+    1, sizeof(KSPIN_DESCRIPTOR_EX), &Capture, 3, Categories
 };
 static const KSFILTER_DESCRIPTOR *Filters[] = { &Filter };
-static const KSDEVICE_DESCRIPTOR Device = { NULL, 1, Filters };
+static const KSDEVICE_DISPATCH Callbacks = { Add };
+static const KSDEVICE_DESCRIPTOR Device = { &Callbacks, 1, Filters };
+
+static void LoadKey(void) {
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\" MIC_KEY_PATH);
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"Ingress");
+    OBJECT_ATTRIBUTES attrs;
+    InitializeObjectAttributes(&attrs, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE handle;
+    if (!NT_SUCCESS(ZwOpenKey(&handle, KEY_QUERY_VALUE, &attrs))) return;
+    ULONG buffer[16] = {0}, length;
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    if (NT_SUCCESS(ZwQueryValueKey(handle, &name, KeyValuePartialInformation,
+                                   value, sizeof(buffer), &length)) &&
+        value->Type == REG_BINARY && value->DataLength == sizeof(credential))
+        RtlCopyMemory(credential, value->Data, sizeof(credential));
+    RtlSecureZeroMemory(buffer, sizeof(buffer));
+    ZwClose(handle);
+}
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
+    LoadKey();
     return KsInitializeDriver(driver, registry, &Device);
 }

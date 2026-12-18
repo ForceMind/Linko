@@ -1,10 +1,21 @@
-// Standalone, input-only HAL plug-in. No worker transport or device installer.
+// Input-only HAL plug-in. No device installer.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 #include "pcm.h"
+#include "ingress.h"
+#include "mac_key.h"
+#include <pthread.h>
+#include <time.h>
+
+static unsigned char credential[MicKeyBytes];
+static MicQueue queue;
+static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+static MicWord millis(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000;
+}
 
 enum { Plugin = kAudioObjectPlugInObject, Device = 2, Stream = 3 };
 static AudioServerPlugInDriverInterface methods;
@@ -41,6 +52,7 @@ typedef AudioServerPlugInDriverRef Driver;
 typedef AudioObjectID ID;
 typedef AudioObjectPropertyAddress Address;
 static OSStatus initialize(Driver d, AudioServerPlugInHostRef host) {
+    MicLoadKey(credential);
     mach_timebase_info(&timebase);
     origin = mach_absolute_time();
     return 0;
@@ -96,6 +108,18 @@ static OSStatus property(ID id, const Address *a, UInt32 qsize, const void *q,
         }
     } else if (id == Device) {
         switch (a->mSelector) {
+            case kAudioObjectPropertyCustomPropertyInfoList: {
+                AudioServerPlugInCustomPropertyInfo info = {
+                    MIC_SELECTOR, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
+                    kAudioServerPlugInCustomPropertyDataTypeNone
+                };
+                VALUE(AudioServerPlugInCustomPropertyInfo, info);
+            }
+            case MIC_SELECTOR:
+                if (a->mScope != kAudioObjectPropertyScopeGlobal || a->mElement)
+                    return kAudioHardwareUnknownPropertyError;
+                // Never expose audio, credentials or writer identity through GET.
+                STRING(CFSTR("LinkoMic/1"));
             case kAudioDevicePropertyDeviceUID: STRING(CFSTR("org.linko.mic.input"));
             case kAudioDevicePropertyModelUID: STRING(CFSTR("org.linko.mic"));
             case kAudioDevicePropertyTransportType: NUMBER(kAudioDeviceTransportTypeVirtual);
@@ -142,7 +166,7 @@ static Boolean has(Driver d, ID id, pid_t pid, const Address *a) {
 }
 static OSStatus writable(Driver d, ID id, pid_t pid, const Address *a, Boolean *out) {
     if (!out || !has(d, id, pid, a)) return kAudioHardwareUnknownPropertyError;
-    *out = false;
+    *out = id == Device && a->mSelector == MIC_SELECTOR;
     return 0;
 }
 static OSStatus sizeOf(Driver d, ID id, pid_t pid, const Address *a, UInt32 n, const void *q, UInt32 *size) {
@@ -154,7 +178,20 @@ static OSStatus get(Driver d, ID id, pid_t pid, const Address *a, UInt32 n, cons
 }
 static OSStatus set(Driver d, ID id, pid_t pid, const Address *a, UInt32 n, const void *q,
                     UInt32 size, const void *in) {
-    return kAudioHardwareUnsupportedOperationError;
+    if (id != Device || !a || a->mSelector != MIC_SELECTOR || a->mElement ||
+        a->mScope != kAudioObjectPropertyScopeGlobal || pid <= 0 || n || !in ||
+        size != sizeof(CFDataRef)) return kAudioHardwareUnsupportedOperationError;
+    CFDataRef data;
+    memcpy(&data, in, sizeof(data));
+    if (!data || CFGetTypeID(data) != CFDataGetTypeID() ||
+        CFDataGetLength(data) != sizeof(MicPacket)) return kAudioHardwareBadPropertySizeError;
+    MicPacket packet;
+    memcpy(&packet, CFDataGetBytePtr(data), sizeof(packet));
+    pthread_mutex_lock(&guard);
+    int ok = MicSubmit(&queue, credential, (MicWord)pid, &packet, millis());
+    pthread_mutex_unlock(&guard);
+    memset(&packet, 0, sizeof(packet));
+    return ok ? 0 : kAudioHardwareIllegalOperationError;
 }
 static OSStatus start(Driver d, ID id, UInt32 clientID) {
     if (id != Device) return kAudioHardwareBadObjectError;
@@ -165,6 +202,11 @@ static OSStatus stop(Driver d, ID id, UInt32 clientID) {
     if (id != Device) return kAudioHardwareBadObjectError;
     unsigned count = users;
     while (count && !atomic_compare_exchange_weak(&users, &count, count-1)) {}
+    if (count == 1) {
+        pthread_mutex_lock(&guard);
+        MicRetire(&queue);
+        pthread_mutex_unlock(&guard);
+    }
     return count ? 0 : kAudioHardwareIllegalOperationError;
 }
 static OSStatus timestamp(Driver d, ID id, UInt32 clientID, Float64 *sample, UInt64 *host, UInt64 *seed) {
@@ -191,11 +233,12 @@ static OSStatus readInput(Driver d, ID id, ID stream, UInt32 clientID, UInt32 op
                           const AudioServerPlugInIOCycleInfo *cycle, void *out, void *secondary) {
     if (id != Device || stream != Stream || op != kAudioServerPlugInIOOperationReadInput ||
         !out || frames > LinkoLimit) return kAudioHardwareIllegalOperationError;
-#ifdef LINKO_PIPE_HOST
-    consume(out, frames);
-#else
-    LinkoRead(out, frames, NULL, 0, 0, 0);
-#endif
+    if (!users || pthread_mutex_trylock(&guard)) {
+        memset(out, 0, frames * 4);
+    } else {
+        MicPull(&queue, out, frames, millis());
+        pthread_mutex_unlock(&guard);
+    }
     return users ? 0 : kAudioHardwareNotRunningError;
 }
 static AudioServerPlugInDriverInterface methods = {
