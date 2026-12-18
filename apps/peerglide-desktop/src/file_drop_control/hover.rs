@@ -105,7 +105,9 @@ impl Task {
                 result = tokio::time::timeout(limit, exchange) => matches!(result, Ok(Ok(()))),
             };
             if !success {
-                let _ = tx.send(Event::new(session, request, State::Rejected, None)).await;
+                let _ = tx
+                    .send(Event::new(session, request, State::Rejected, None))
+                    .await;
             }
         });
         Ok(Self {
