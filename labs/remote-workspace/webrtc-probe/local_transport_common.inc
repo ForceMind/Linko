@@ -605,6 +605,13 @@ class Runtime {
     bool OpenSingle(Endpoint& endpoint, const webrtc::scoped_refptr<FixtureTrack>& source) {
         if (!endpoint.Open(*factory, env, loopback, *sockets)) return false;
         if (!source) return true;
+#ifdef LINKO_HD
+        // Seed the LAN encoder for a full-size first keyframe. Leave the lower
+        // bound unset so transport congestion can still reduce the sending rate.
+        webrtc::BitrateSettings rates;
+        rates.start_bitrate_bps = 4'000'000;
+        if (!endpoint.peer->SetBitrate(rates).ok()) return false;
+#endif
         auto track = factory->CreateVideoTrack(source, "linko-fixture");
         webrtc::RtpTransceiverInit init;
         init.direction = webrtc::RtpTransceiverDirection::kSendOnly;

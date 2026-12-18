@@ -48,6 +48,7 @@ timer.start()
 try:
     relay(source, viewer)
     relay(viewer, source)
+    submitted = []
 
     def send():
         for value in (48, 192):
@@ -56,6 +57,7 @@ try:
             for i in range(60 if hd else 32):
                 source.stdin.write(data)
                 source.stdin.flush()
+                submitted.append(time.monotonic())
                 time.sleep(max(0, start_time + (i + 1) / 30 - time.monotonic()) if hd else 0.06)
         source.stdin.close()
 
@@ -75,13 +77,20 @@ try:
         if seen == [1] and abs(data[0] - 192) < 20:
             seen.append(2)
     thread.join(timeout=3)
-    if seen != [1, 2] or source.wait(timeout=5) or viewer.wait(timeout=5):
-        raise RuntimeError("video did not change and retire cleanly")
+    source_code = source.wait(timeout=5)
+    viewer_code = viewer.wait(timeout=5)
+    if (seen != [1, 2] or source_code or viewer_code or len(submitted) != (120 if hd else 64)):
+        raise RuntimeError(f"video check failed: sent={len(submitted)} received={len(arrivals)} "
+                           f"changes={len(seen)} exits={source_code},{viewer_code}")
     print("Live window workers: two decoded changes, EOF and viewer retirement passed.")
     if hd:
+        print(f"HD input {(len(submitted)-1)/(submitted[-1]-submitted[0]):.2f} fps")
         elapsed = arrivals[-1] - arrivals[0]
         print(f"1920x1080 target 30 fps: decoded {len(arrivals)}/120 frames, "
               f"{(len(arrivals)-1)/elapsed:.2f} fps over {elapsed:.2f}s")
+        midpoint = (arrivals[0] + arrivals[-1]) / 2
+        print(f"Decoded frames per half: {sum(t <= midpoint for t in arrivals)}, "
+              f"{sum(t > midpoint for t in arrivals)}")
 finally:
     timer.cancel()
     for child in (source, viewer):
