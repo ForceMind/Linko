@@ -542,9 +542,9 @@ extern "C" int32_t linko_macos_deferred_copy_regression() {
         const uint8_t name[] = {0xe6, 0x8a, 0xa5, 0xe5, 0x91, 0x8a, 0xf0, 0x9f, 0x98, 0x80,
                                 '.', 't', 'a', 'r', '.', 'g', 'z'};
         source->promise_name = promise_basename(name, sizeof(name));
-        NSFilePromiseProvider* provider = [[NSFilePromiseProvider alloc]
+        NSFilePromiseProvider* namedProvider = [[NSFilePromiseProvider alloc]
             initWithFileType:@"public.data" delegate:source];
-        if (![[source filePromiseProvider:provider fileNameForType:@"public.data"]
+        if (![[source filePromiseProvider:namedProvider fileNameForType:@"public.data"]
                 isEqualToString:@"\u62a5\u544a\U0001f600.tar.gz"]) return 10;
         const uint8_t path[] = {'.', '.', '/', 'x'};
         if (promise_basename(path, sizeof(path)) || promise_basename(name, 2)) return 11;
