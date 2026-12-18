@@ -6,14 +6,54 @@
 #include <stdio.h>
 #include <compression.h>
 
+// Own just the visible bytes, never the capture surface or its row padding.
+@interface FullFrame : NSImage
+@property(nonatomic, strong) NSData *bgra;
+@end
+@implementation FullFrame
+@end
+
 // A sample may complete just after the sender's timer. Give it one interval
 // before repeating the last valid image. Never hold up the capture queue.
 @interface PickerOutput : CaptureOutput
 @property(nonatomic, strong) NSCondition *changed;
 @property(atomic) unsigned published;
+@property(nonatomic) BOOL hd;
+@property(atomic) double copyTime;
 @end
 
 @implementation PickerOutput
+- (NSImage *)imageForBuffer:(CVPixelBufferRef)buffer frame:(CIImage *)frame pixels:(CGRect)pixels {
+    const size_t row = MaxWidth * 4;
+    double start = uptime();
+    if (self.hd && CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA &&
+        CVPixelBufferGetWidth(buffer) == MaxWidth && CVPixelBufferGetHeight(buffer) == MaxHeight &&
+        CGRectEqualToRect(pixels, CGRectMake(0, 0, MaxWidth, MaxHeight)) &&
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        const uint8_t *base = CVPixelBufferGetBaseAddress(buffer);
+        size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+        NSData *bytes = nil;
+        if (base && stride == row) {
+            bytes = [NSData dataWithBytes:base length:row * MaxHeight];
+        } else if (base && stride > row) {
+            NSMutableData *packed = [NSMutableData dataWithLength:row * MaxHeight];
+            uint8_t *dst = packed.mutableBytes;
+            for (size_t y = 0; dst && y < MaxHeight; ++y) {
+                memcpy(dst + y * row, base + y * stride, row);
+            }
+            if (dst) bytes = packed;
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        if (bytes) {
+            FullFrame *image = [[FullFrame alloc] initWithSize:pixels.size];
+            image.bgra = bytes;
+            self.copyTime = self.copyTime + uptime() - start;
+            return image;
+        }
+    }
+    return [super imageForBuffer:buffer frame:frame pixels:pixels];
+}
+
 - (void)publish:(NSImage *)image {
     [super publish:image];
     if (image) self.published = self.published + 1; // single serial producer
@@ -83,8 +123,13 @@ static int pick(void) {
     settings.capturesAudio = NO;
     settings.ignoreShadowsSingleWindow = YES;
     settings.preservesAspectRatio = YES;
+    if (hd) {
+        settings.scalesToFit = YES;
+        settings.colorSpaceName = kCGColorSpaceSRGB;
+    }
     PickerOutput *sink = [[PickerOutput alloc] initWithRenderingContext:makeRenderingContext()];
     sink.changed = [NSCondition new];
+    sink.hd = hd;
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:sink];
     dispatch_queue_t queue = dispatch_queue_create("app.linko.view", DISPATCH_QUEUE_SERIAL);
     if (![stream addStreamOutput:sink type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL]) return 9;
@@ -108,7 +153,8 @@ static int pick(void) {
     double next = uptime();
     const BOOL measure = hd && getenv("LINKO_MOTION_COUNTS") != NULL;
     double report = 0, conversion = 0;
-    unsigned fresh = 0, submitted = 0;
+    unsigned fresh = 0, submitted = 0, direct = 0;
+    NSData *raw = data;
     while (!sink.ended && uptime() < deadline && CGPreflightScreenCaptureAccess() &&
            sourceExists(source.windowID, owner)) {
         @autoreleasepool {
@@ -130,20 +176,27 @@ static int pick(void) {
             // Idle samples retain the same immutable image only while the source is valid.
             if (!hd || image != previous) {
                 double started = measure ? uptime() : 0;
-                CGImageRef pixels = [image CGImageForProposedRect:NULL context:nil hints:nil];
-                if (!pixels) break;
-                double w = CGImageGetWidth(pixels), h = CGImageGetHeight(pixels);
-                CGRect dest = CGRectMake(0, 0, width, height);
-                if (w * height != h * width) {
-                    double scale = MIN(width / w, height / h);
-                    dest = CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale);
-                    CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
+                if (hd && [image isKindOfClass:FullFrame.class]) {
+                    raw = ((FullFrame *)image).bgra;
+                    if (raw.length != data.length) break;
+                    ++direct;
+                } else {
+                    CGImageRef pixels = [image CGImageForProposedRect:NULL context:nil hints:nil];
+                    if (!pixels) break;
+                    double w = CGImageGetWidth(pixels), h = CGImageGetHeight(pixels);
+                    CGRect dest = CGRectMake(0, 0, width, height);
+                    if (w * height != h * width) {
+                        double scale = MIN(width / w, height / h);
+                        dest = CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale);
+                        CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
+                    }
+                    CGContextDrawImage(canvas, dest, pixels);
+                    raw = data;
                 }
-                CGContextDrawImage(canvas, dest, pixels);
                 if (measure) conversion += uptime() - started;
                 if (hd) {
                     size_t n = compression_encode_buffer(packed.mutableBytes, data.length - 1,
-                        data.bytes, data.length, scratch.mutableBytes, COMPRESSION_LZ4);
+                        raw.bytes, raw.length, scratch.mutableBytes, COMPRESSION_LZ4);
                     length = (uint32_t)(n ? n : data.length);
                     previous = image;
                     ++fresh;
@@ -163,13 +216,13 @@ static int pick(void) {
             if (sink.ended || !CGPreflightScreenCaptureAccess() ||
                 !sourceExists(source.windowID, owner)) break;
             if (hd && fwrite(&length, sizeof(length), 1, stdout) != 1) break;
-            const void *block = length == data.length ? data.bytes : packed.bytes;
+            const void *block = length == data.length ? raw.bytes : packed.bytes;
             if (fwrite(block, 1, length, stdout) != length || fflush(stdout)) break;
             ++submitted;
             if (measure && uptime() >= report) {
-                fprintf(stderr, "Motion capture ms=%.0f published=%u fresh=%u submitted=%u convertms=%.0f\n",
+                fprintf(stderr, "Motion capture ms=%.0f published=%u fresh=%u submitted=%u direct=%u convertms=%.0f\n",
                         NSDate.date.timeIntervalSince1970 * 1000, sink.published, fresh, submitted,
-                        conversion * 1000);
+                        direct, (conversion + sink.copyTime) * 1000);
                 report = uptime() + 1;
             }
             deadline = uptime() + 2;

@@ -54,6 +54,7 @@ static BOOL sourceExists(CGWindowID window, pid_t owner) {
 - (instancetype)initWithRenderingContext:(CIContext *)context;
 - (void)discard;
 - (void)publish:(NSImage *)image;
+- (NSImage *)imageForBuffer:(CVPixelBufferRef)buffer frame:(CIImage *)frame pixels:(CGRect)pixels;
 - (void)stillCurrent;
 - (NSImage *)currentAt:(NSTimeInterval)now;
 @end
@@ -150,6 +151,10 @@ static BOOL sourceExists(CGWindowID window, pid_t owner) {
         [self publish:nil];
         return;
     }
+    [self publish:[self imageForBuffer:buffer frame:frame pixels:pixels]];
+}
+
+- (NSImage *)imageForBuffer:(CVPixelBufferRef)buffer frame:(CIImage *)frame pixels:(CGRect)pixels {
     // ScreenCaptureKit reports a top-left content rectangle. Core Image uses bottom-left coordinates.
     pixels.origin.y = CGRectGetHeight(frame.extent) - CGRectGetMaxY(pixels);
     CGImageRef result = [_context createCGImage:frame fromRect:pixels];
@@ -157,7 +162,7 @@ static BOOL sourceExists(CGWindowID window, pid_t owner) {
     if (result) {
         CGImageRelease(result);
     }
-    [self publish:image];
+    return image;
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
