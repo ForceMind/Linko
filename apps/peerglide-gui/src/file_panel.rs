@@ -19,6 +19,8 @@ enum Approval {
 }
 
 struct Active {
+    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+    direct: Option<super::file_drop_reservation::Link>,
     pin: Pin,
     job: Job,
     stamp: Option<file_worker::SourceStamp>,
@@ -69,6 +71,15 @@ struct HistorySearch {
 }
 
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+struct PendingCopy {
+    link: super::file_drop_reservation::Link,
+    expires: std::time::Instant,
+    target: std::net::SocketAddr,
+    receipt: transport::file_drop_link::SentReceipt,
+    pin: Pin,
+}
+
+#[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 struct SourceHandoff {
     pin: Pin,
     edge: String,
@@ -114,6 +125,8 @@ pub(super) struct Panel {
     export: super::native_drop_panel::Export,
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     sending_handoff: Option<SourceHandoff>,
+    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+    pending_copy: Option<PendingCopy>,
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     edge: Option<super::file_edge_drop::Offer>,
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
@@ -303,8 +316,24 @@ impl Panel {
                     let notice = outcome_label(outcome, false);
                     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
                     if let Some((target, receipt)) = _handoff.filter(|_| {
-                        !active.stopping && source_context(app, _ctx) && active.pin.matches(app)
+                        !active.stopping
+                            && active.pin.matches(app)
+                            && active.direct.as_ref().is_none_or(|link| link.local(app))
                     }) {
+                        if !source_context(app, _ctx) {
+                            if let Some(link) = active.direct.take() {
+                                self.pending_copy = Some(PendingCopy {
+                                    link,
+                                    expires: std::time::Instant::now()
+                                        + std::time::Duration::from_secs(60),
+                                    target,
+                                    receipt,
+                                    pin: active.pin.clone(),
+                                });
+                            }
+                            self.notice = notice.into();
+                            continue;
+                        }
                         match SourceHandoff::new(app, active.pin.clone(), target, receipt) {
                             Ok(handoff) => self.sending_handoff = Some(handoff),
                             Err(_) => {
@@ -326,8 +355,14 @@ impl Panel {
                     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
                     if !active.stopping && active.pin.matches(app) {
                         if let Some(file) = result.file {
-                            self.export
-                                .received(app, active.pin.clone(), file, Some(_bind));
+                            let direct = active.direct.take().filter(|link| link.local(app));
+                            self.export.received(
+                                app,
+                                active.pin.clone(),
+                                file,
+                                Some(_bind),
+                                direct,
+                            );
                         }
                     }
                     let local = outcome_label(outcome, true);
@@ -432,6 +467,10 @@ impl Panel {
             "设备配对状态已变化"
         );
         let sending = matches!(request, Request::Send { .. });
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        {
+            self.pending_copy = None;
+        }
         let job = file_worker::start_checked(
             request.clone(),
             identity,
@@ -443,6 +482,8 @@ impl Panel {
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         self.export.stop(app);
         self.active = Some(Active {
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            direct: super::file_drop_reservation::Link::snapshot(app),
             pin,
             stamp,
             job,
@@ -527,15 +568,26 @@ impl Panel {
             target: offer.target,
             source,
             resume_id,
-            prepare_handoff: false,
+            prepare_handoff: resume_id.is_some(),
         };
         if let Err(error) = self.start_job(app, request, Some(&offer.pin)) {
             self.notice = error.to_string();
+        } else if let Some(Active {
+            request: Request::Send {
+                prepare_handoff, ..
+            },
+            ..
+        }) = &mut self.active
+        {
+            // Only the original worker may mint a drag receipt. Pause/retry
+            // preserves the file ID but must never replay the gesture.
+            *prepare_handoff = false;
         }
     }
 
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     fn cancel_source_handoff(&mut self, app: &mut App) {
+        self.pending_copy = None;
         if let Some(handoff) = self.sending_handoff.take() {
             handoff.reservation.cancel(app);
             self.notice = "本次跨机拖动已结束，另一台电脑保留已接收文件。".into();
@@ -545,6 +597,24 @@ impl Panel {
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     fn tick_source_handoff(&mut self, app: &mut App, ctx: &egui::Context) {
         use super::file_drop_reservation::Status;
+        if let Some(pending) = self.pending_copy.take() {
+            if pending.expires <= std::time::Instant::now()
+                || app.page != super::Page::Transfers
+                || !pending.link.local(app)
+                || !pending.pin.matches(app)
+            {
+                return;
+            }
+            if !source_context(app, ctx) {
+                self.pending_copy = Some(pending);
+                return;
+            }
+            let result = SourceHandoff::new(app, pending.pin, pending.target, pending.receipt);
+            match result {
+                Ok(handoff) => self.sending_handoff = Some(handoff),
+                Err(_) => self.notice = "文件已接收，无法准备本次跨机拖动。".into(),
+            }
+        }
         let Some(handoff) = &mut self.sending_handoff else {
             return;
         };

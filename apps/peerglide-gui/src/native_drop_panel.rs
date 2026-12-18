@@ -27,6 +27,7 @@ const PREPARED_FOR: Duration = Duration::from_secs(60);
 const LAYOUT_POLL: Duration = Duration::from_millis(500);
 
 struct Source {
+    direct: Option<super::file_drop_reservation::Link>,
     pin: Pin,
     file: Arc<ReceivedFile>,
     bind: Option<SocketAddr>,
@@ -227,6 +228,16 @@ fn can_prepare_handoff(app: &App) -> bool {
 }
 
 impl Export {
+    fn direct_copy(&self, app: &App) -> bool {
+        app.page == Page::Transfers
+            && app.config.allow
+            && self.source.as_ref().is_some_and(|source| {
+                source.bind.is_some()
+                    && source.pin.matches(app)
+                    && source.direct.as_ref().is_some_and(|link| link.local(app))
+            })
+    }
+
     pub(super) fn active(&self) -> bool {
         !matches!(self.state, State::Idle)
     }
@@ -237,10 +248,12 @@ impl Export {
         pin: Pin,
         file: ReceivedFile,
         bind: Option<SocketAddr>,
+        direct: Option<super::file_drop_reservation::Link>,
     ) {
         self.stop(app);
         self.notice = None;
         self.source = pin.authenticates(file.drop_origin()).then(|| Source {
+            direct,
             pin,
             file: Arc::new(file),
             bind,
@@ -301,7 +314,7 @@ impl Export {
             }
             return;
         }
-        if !eligible(app) || app.page != Page::Transfers {
+        if !(eligible(app) || self.direct_copy(app)) || app.page != Page::Transfers {
             self.stop(app);
             return;
         }
@@ -450,7 +463,10 @@ impl Export {
     }
 
     fn prepare_handoff(&mut self, app: &mut App) -> Result<()> {
-        ensure!(can_prepare_handoff(app), "须由本机先批准文件接棒");
+        ensure!(
+            can_prepare_handoff(app) || self.direct_copy(app),
+            "须由本机先批准文件接棒"
+        );
         let source = self.source.as_ref().context("没有已接收文件")?;
         source.pin.recheck(app)?;
         let bind = source.bind.context("没有已确认的本机文件接收地址")?;
@@ -503,7 +519,7 @@ impl Export {
         let source = self.source.as_ref().context("没有已接收文件")?;
         source.pin.recheck(app)?;
         ensure!(
-            eligible(app) && app.page == Page::Transfers,
+            (eligible(app) || self.direct_copy(app)) && app.page == Page::Transfers,
             "当前状态无法开始本机复制拖放"
         );
         let file = source.file.clone();
@@ -883,7 +899,8 @@ impl Export {
             }
             return;
         }
-        if !eligible(app) {
+        let direct = self.direct_copy(app);
+        if !eligible(app) && !direct {
             ui.label("停止键鼠会话后可以将已接收文件拖出复制。");
             return;
         }
@@ -906,11 +923,11 @@ impl Export {
             }
             State::Ready(_) => {
                 use super::file_drop_reservation::drag_pressed;
-                let copy = drag_pressed(ui, "按住并拖出文件副本");
-                let reference = drag_pressed(ui, "按住并拖出文件引用");
+                let copy = !direct && drag_pressed(ui, "按住并拖出文件副本");
+                let reference = !direct && drag_pressed(ui, "按住并拖出文件引用");
                 if copy || reference {
                     self.start_drag(app, copy);
-                } else if can_prepare_handoff(app)
+                } else if (can_prepare_handoff(app) || direct)
                     && source.bind.is_some()
                     && ui.button("准备一次跨机接收").clicked()
                     && self.prepare_handoff(app).is_err()
@@ -1003,6 +1020,22 @@ mod tests {
         app.child = Some(crate::lifecycle_tests::managed_child()?);
         app.active_mode = Some(SessionMode::Native);
         assert!(!can_prepare_handoff(&app));
+        let worker = Arc::new(crate::WorkerSnapshot::default());
+        app.worker_state = Some(worker.clone());
+        app.connected = true;
+        let connection = |state| worker.7.lock().unwrap().connection(state);
+        connection(crate::WorkerState::Authenticated);
+        app.input_state = Some(crate::WorkerInputState::Local);
+        let link = crate::file_drop_reservation::Link::snapshot(&app).unwrap();
+        assert!(link.local(&app));
+        assert!(!eligible(&app));
+        assert!(!Export::default().direct_copy(&app));
+        app.input_state = Some(crate::WorkerInputState::ReceivingRemote);
+        assert!(!link.local(&app));
+        app.input_state = Some(crate::WorkerInputState::Local);
+        connection(crate::WorkerState::Disconnected);
+        connection(crate::WorkerState::Authenticated);
+        assert!(!link.local(&app));
         app.child.take().unwrap().wait_with_output()?;
         drop(app);
         fixture.close()
