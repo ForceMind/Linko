@@ -47,6 +47,7 @@ pub(super) struct Offer {
     native: bool,
     hovering: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    crossing: Arc<AtomicBool>,
     ticket: Option<EdgeCopy>,
     pending: Option<PathBuf>,
     pub(super) pin: Pin,
@@ -96,6 +97,7 @@ impl Offer {
             native: false,
             hovering: Arc::default(),
             ready: Arc::default(),
+            crossing: Arc::default(),
             ticket: None,
             pending: None,
             pin,
@@ -156,6 +158,10 @@ impl Offer {
         }
     }
 
+    pub(super) fn deferred(&self) -> bool {
+        self.ticket.as_ref().is_some_and(EdgeCopy::deferred)
+    }
+
     pub(super) fn advance(&mut self, app: &mut App) -> Result<Option<CopyFile>> {
         if self.native {
             let peer = app.worker_state.as_ref().and_then(|w| w.peer_address());
@@ -180,21 +186,29 @@ impl Offer {
             ticket.drop_file(app)?;
             self.pending = Some(path);
         }
-        if self.native && self.pending.is_none() {
-            if self.hovering.load(Ordering::Acquire) {
-                if self.ticket.is_none() {
-                    self.ticket = Some(EdgeCopy::begin(app, true)?);
-                }
-            } else if self.ticket.is_some() {
-                anyhow::bail!("已离开边沿，拖放取消");
-            }
+        if self.native
+            && self.pending.is_none()
+            && self.hovering.load(Ordering::Acquire)
+            && self.ticket.is_none()
+        {
+            self.ticket = Some(EdgeCopy::begin(app, true)?);
         }
         if let Some(ticket) = &mut self.ticket {
             if let Some(id) = ticket.poll(app)? {
                 self.validate_drop(app, Instant::now())?;
                 return Ok(Some((self.pending.take().context("未收到文件")?, Some(id))));
             }
-            self.ready.store(ticket.ready(), Ordering::Release);
+            if self.pending.is_none()
+                && !self.hovering.load(Ordering::Acquire)
+                && !ticket.source_committed()
+            {
+                anyhow::bail!("已离开边沿，拖放取消");
+            }
+            self.crossing.store(ticket.deferred(), Ordering::Release);
+            self.ready.store(
+                ticket.ready() && (!ticket.deferred() || ticket.source_committed()),
+                Ordering::Release,
+            );
             self.parent.request_repaint_after(Duration::from_millis(20));
             self.parent.request_repaint_of(self.id);
         }
@@ -227,6 +241,7 @@ impl Offer {
         let native = self.native;
         let hovering = self.hovering.clone();
         let ready = self.ready.clone();
+        let crossing = self.crossing.clone();
         let attempts = self.attempts.clone();
         let sender = self.sender.clone();
         let placement = self.placement;
@@ -284,7 +299,13 @@ impl Offer {
             }
             ui.painter()
                 .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
-            let label = if armed {
+            let label = if crossing.load(Ordering::Acquire) {
+                if armed {
+                    "拖到另一台的目标位置松开"
+                } else {
+                    "按住并继续移动"
+                }
+            } else if armed {
                 "松开发送"
             } else if hovering.load(Ordering::Acquire) {
                 "等待另一台就绪"

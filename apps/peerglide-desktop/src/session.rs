@@ -1312,6 +1312,7 @@ pub(super) async fn run_with_diagnostics(
                             let CaptureRoute::Local(epoch)=route else{continue;};
                             let Some(cap)=&capture else{continue;};
                             let token = match source_hold {
+                                Some(hold) if deferred => cap.gate.prepare_external_drop(epoch, hold),
                                 Some(hold) => cap.gate.prepare_file_drop(epoch, hold),
                                 None => cap.gate.prepare_commit(epoch),
                             };

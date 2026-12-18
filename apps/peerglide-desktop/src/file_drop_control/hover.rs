@@ -192,9 +192,11 @@ impl Task {
                                 if deferred {
                                     ended.await?;
                                 } else {
-                                    ensure!(current());
+                                    ensure!(current() && gate.idle());
                                 }
-                                register(id).await
+                                register(id).await?;
+                                ensure!(deferred || (current() && gate.idle()));
+                                Ok(())
                             },
                         )
                         .await?
