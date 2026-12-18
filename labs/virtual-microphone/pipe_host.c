@@ -11,6 +11,9 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "OneCore.lib") // QueryInterruptTime
+#endif
 #include <io.h>
 #include <fcntl.h>
 #else
