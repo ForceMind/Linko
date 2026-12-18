@@ -290,6 +290,7 @@ mod tests {
             "denied",
             "cancel",
             "disconnect",
+            "withdrawn",
         ] {
             let (input, peer) = pair(&left, &right).await?;
             let (x, y) = pair(&src, &dst).await?;
@@ -300,7 +301,16 @@ mod tests {
                         .release(hover)
                         .await;
                 }
-                match deferred::announce(x, &input, &b.certificate, hover).await? {
+                match deferred::announce(
+                    x,
+                    &input,
+                    &b.certificate,
+                    hover,
+                    "报告 😀.tar.gz",
+                    || case != "withdrawn",
+                )
+                .await?
+                {
                     deferred::Offer::Ordinary(pending) => {
                         ensure!(case == "old-target");
                         pending.release(hover).await
@@ -325,7 +335,8 @@ mod tests {
                     &peer,
                     &a.certificate,
                     hover,
-                    |copy| {
+                    |copy, name| {
+                        assert_eq!(name, "报告 😀.tar.gz");
                         id.set(Some(copy));
                         std::future::ready(Ok(()))
                     },
@@ -348,7 +359,10 @@ mod tests {
                 .await
             };
             let (sent, received) = tokio::join!(send, receive);
-            if matches!(case, "denied" | "cancel" | "disconnect") {
+            if case == "withdrawn" {
+                assert!(id.get().is_none());
+            }
+            if matches!(case, "denied" | "cancel" | "disconnect" | "withdrawn") {
                 ensure!(sent.is_err() && received.is_err());
             } else {
                 let (sent, received) = (sent?, received?);

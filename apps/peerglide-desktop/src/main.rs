@@ -941,7 +941,7 @@ impl InputReporter {
     fn file_drop(&mut self, event: peerglide_protocol::file_drop_ipc::Event) {
         #[cfg(test)]
         if let Some(sender) = &self.file_drop_events {
-            let _ = sender.try_send(event);
+            let _ = sender.try_send(event.clone());
         }
         if self.managed {
             println!("{}", event.line());

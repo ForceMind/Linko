@@ -560,6 +560,7 @@ HGLOBAL file_descriptor(const uint16_t* name, size_t units, uint64_t bytes, bool
 } // namespace
 
 extern "C" int32_t linko_windows_deferred_file_drag(
+    const uint16_t* name, size_t units,
     uint32_t gesture_millis, uint32_t delivery_millis, void* owner, CheckDrag check,
     VerifiedSize size, ReadDropFile read, ReleaseDropFile release) {
     if (!gesture_millis || gesture_millis > 60'000 || !delivery_millis ||
@@ -582,10 +583,8 @@ extern "C" int32_t linko_windows_deferred_file_drag(
     }
     const auto descriptor_format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileGroupDescriptorW"));
     const auto stream_format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileContents"));
-    // The original file name and size are unknown until the source releases
-    // its own drag. The descriptor advertises only a single virtual file.
-    const uint16_t name[] = {'L', 'i', 'n', 'k', 'o', '.', 'f', 'i', 'l', 'e'};
-    HGLOBAL descriptor = file_descriptor(name, sizeof(name) / sizeof(name[0]), 0, false);
+    // The approved basename is known, but the real size is still private.
+    HGLOBAL descriptor = file_descriptor(name, units, 0, false);
     if (!descriptor || !descriptor_format || !stream_format) {
         if (descriptor) GlobalFree(descriptor);
         return E_FAIL;

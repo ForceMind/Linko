@@ -108,7 +108,16 @@ impl Task {
                 let mut promised = false;
                 let released = if let Some(hold) = hold {
                     let link = endpoint.connect(peer, "peerglide.local")?.await?;
-                    let offer = deferred::announce(link, &input, &pin, hover).await?;
+                    let offer = if let Some(name) = &arm.name {
+                        deferred::announce(link, &input, &pin, hover, name, || {
+                            current() && gate.held_primary() == Some(hold)
+                        })
+                        .await?
+                    } else {
+                        deferred::Offer::Ordinary(
+                            drag_intent::announce(link, &input, &pin, hover).await?,
+                        )
+                    };
                     ensure!(current() && gate.held_primary() == Some(hold));
                     match offer {
                         deferred::Offer::Ordinary(pending) => {
@@ -147,6 +156,7 @@ impl Task {
                     tx.send(Event::armed(session, request, bound)).await?;
                     let link = endpoint.accept().await.context("listener ended")?.await?;
                     ensure!(link.remote_address().ip() == peer.ip());
+                    ensure!(current() && gate.idle());
                     let registration = &arm.release;
                     let events = &tx;
                     let (end, ended) = oneshot::channel();
@@ -167,13 +177,15 @@ impl Task {
                             &input,
                             &pin,
                             hover,
-                            |id| async move {
+                            |id, name| async move {
                                 ensure!(current() && gate.idle());
                                 let (signal, prepared) = oneshot::channel();
                                 *flight.prepare.lock().ok().context("drag cancelled")? =
                                     Some(signal);
                                 let mut event =
                                     Event::new(session, request, State::DeferredPending, None);
+                                event.name =
+                                    Some(peerglide_protocol::file_drop_ipc::PrivateName(name));
                                 event.copy_id = Some(id);
                                 events.send(event).await?;
                                 prepared.await?;
@@ -311,10 +323,18 @@ mod tests {
             drag_generation: 1,
             layout_generation: 1,
         };
-        let sender = deferred::announce(link, &input, &b.certificate, hover);
+        let sender = deferred::announce(
+            link,
+            &input,
+            &b.certificate,
+            hover,
+            "报告 😀.tar.gz",
+            || true,
+        );
         let prepare = async {
             let pending = task.events.recv().await.context("no proposal")?;
             assert_eq!(pending.state, State::DeferredPending);
+            assert_eq!(pending.name.unwrap().0, "报告 😀.tar.gz");
             controller.submit(Command::PrepareCopy { session, request });
             pending.copy_id.context("missing id")
         };

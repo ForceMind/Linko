@@ -391,6 +391,7 @@ extern "C" int32_t linko_macos_file_promise_start(
 }
 
 extern "C" int32_t linko_macos_deferred_file_start(
+    const uint8_t* name, size_t bytes,
     uint32_t gesture_millis, uint32_t delivery_millis, void* context, WritePromise write,
     CheckDeferredDrop check, DropContext destroy, void** owner, void* origin) {
     if (gesture_millis == 0 || gesture_millis > 60'000
@@ -406,7 +407,8 @@ extern "C" int32_t linko_macos_deferred_file_start(
     source->write_promise = write;
     source->drop_promise = destroy;
     source->check_deferred = check;
-    source->promise_name = @"Linko.file";
+    source->promise_name = promise_basename(name, bytes);
+    if (!source->promise_name) return -1;
     source->deadline = Clock::now() + std::chrono::milliseconds(gesture_millis);
     source->delivery_lifetime = std::chrono::milliseconds(delivery_millis);
     source->promise_queue = [NSOperationQueue new];
