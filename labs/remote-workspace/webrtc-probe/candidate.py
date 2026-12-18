@@ -109,6 +109,13 @@ def native_check(folder):
     shutil.copy2(binaries[0], test)
     for name in [picker, live, hd] + (["linko_wgc.dll"] if win else []):
         shutil.copy2(folder / name, helpers / name)
+    # Check the same App build before the native viewing fixture takes focus.
+    gate = "delayed_inspection_cannot_disclose_a_withdrawn_basename"
+    result = subprocess.run([test, gate, "--test-threads=1"], cwd=helpers, env=env,
+                            stdout=subprocess.PIPE, check=True, timeout=30)
+    if (gate + " ... ok").encode() not in result.stdout:
+        raise RuntimeError("missing edge disclosure regression")
+    print("Withdrawn edge offers did not disclose a name.")
     env["LINKO_OWNED_TEST_WINDOW"] = "Linko-" + uuid.uuid4().hex
     child = subprocess.Popen([fixture, env["LINKO_OWNED_TEST_WINDOW"]])
     try:
