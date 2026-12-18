@@ -156,6 +156,9 @@ enum Command {
     /// List the local playback devices without opening an audio stream.
     #[cfg(any(windows, target_os = "macos"))]
     AudioOutputDevices,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[command(hide = true)]
+    ProbeMicrophoneOutput,
     /// Play audio from one explicitly verified computer on this computer.
     #[cfg(any(windows, target_os = "macos"))]
     PlayAudio {
@@ -293,6 +296,8 @@ enum Command {
     /// Play the microphone of one explicitly verified computer.
     #[cfg(any(windows, target_os = "macos"))]
     PlayMicrophone {
+        #[arg(long, requires = "managed", conflicts_with_all = ["device", "volume"])]
+        virtual_microphone: bool,
         #[arg(long, default_value = "identity")]
         identity: PathBuf,
         #[arg(long)]
@@ -522,6 +527,8 @@ fn main() -> Result<()> {
         #[cfg(any(windows, target_os = "macos"))]
         Command::AudioOutputDevices => audio_playback::list_outputs(),
         #[cfg(any(windows, target_os = "macos"))]
+        Command::ProbeMicrophoneOutput => run_cli_future(peerglide_desktop::microphone_pipe::probe),
+        #[cfg(any(windows, target_os = "macos"))]
         Command::PlayAudio {
             identity,
             peer_cert,
@@ -669,6 +676,7 @@ fn main() -> Result<()> {
         }),
         #[cfg(any(windows, target_os = "macos"))]
         Command::PlayMicrophone {
+            virtual_microphone,
             identity,
             peer_cert,
             bind,
@@ -681,8 +689,8 @@ fn main() -> Result<()> {
                 &identity,
                 &peer_cert,
                 bind,
-                device.as_deref(),
-                volume,
+                (device.as_deref(), volume),
+                virtual_microphone,
                 Duration::from_secs(duration_secs),
                 &supervisor,
             )
@@ -1696,6 +1704,32 @@ mod context_cli_tests {
         assert!(parse_display_origin("NaN,0").is_err());
         assert!(parse_display_origin("1,2,3").is_err());
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn virtual_output_requires_managed_microphone_and_no_speaker() {
+        let mut args = vec![
+            "peerglide",
+            "play-microphone",
+            "--peer-cert",
+            "peer.der",
+            "--virtual-microphone",
+        ];
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.extend([
+            "--managed",
+            "--expected-local-fingerprint",
+            "local",
+            "--expected-peer-fingerprint",
+            "peer",
+        ]);
+        assert!(Cli::try_parse_from(&args).is_ok());
+        args[1] = "play-audio";
+        assert!(Cli::try_parse_from(&args).is_err());
+        args[1] = "play-microphone";
+        args.extend(["--device", "1"]);
+        assert!(Cli::try_parse_from(&args).is_err());
+    }
+
     #[tokio::test]
     async fn initial_wait_invalid_modes_reject_before_identity_io() {
         for args in [

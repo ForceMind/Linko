@@ -180,8 +180,16 @@ impl App {
                                     all(windows, target_env = "msvc"),
                                     target_os = "macos"
                                 ))]
-                                self.audio_panel.select_microphone();
+                                self.audio_panel.select_microphone(false);
                                 self.navigate_to(Page::Audio);
+                            }
+                            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+                            if self.audio_panel.microphone_available(ui.ctx()) {
+                                if ui.button("屏跃麦克风").clicked() {
+                                    self.audio_panel.select_microphone(true);
+                                    self.navigate_to(Page::Audio);
+                                }
+                                return;
                             }
                             ui.add_enabled(false, egui::Button::new("屏跃麦克风 · 未安装"));
                         });

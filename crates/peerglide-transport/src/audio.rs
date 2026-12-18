@@ -184,6 +184,10 @@ pub async fn accept(
 pub mod microphone {
     use super::*;
 
+    pub fn output_generation() -> std::num::NonZeroU64 {
+        rand::random()
+    }
+
     pub fn endpoint(address: SocketAddr, local: &Identity, pinned_peer: &[u8]) -> Result<Endpoint> {
         scoped_endpoint(address, local, pinned_peer, Scope::Microphone)
     }

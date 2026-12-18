@@ -42,3 +42,20 @@ subprocess.run(["cargo", "build", "--locked", "-p", "peerglide-desktop",
 binary = Path("target/debug/examples") / ("microphone_pipe" + suffix)
 shutil.copy2(binary, folder / binary.name)
 subprocess.run([folder / binary.name], check=True, timeout=20)
+
+# Build the App and its normal CLI against the real host, never the fixture.
+env["LINKO_MIC_HOST_SHA256"] = hashlib.sha256(production.read_bytes()).hexdigest()
+env["CARGO_PROFILE_DEV_DEBUG"] = "0"
+subprocess.run(["cargo", "build", "--locked", "-p", "peerglide-desktop", "-p",
+                "peerglide-gui"], env=env, check=True)
+stage = folder / "mic-app"
+stage.mkdir()
+cli = "peerglide" + suffix
+for name in (cli, "peerglide-gui" + suffix):
+    shutil.copy2(Path("target/debug") / name, stage / name)
+shutil.copy2(production, stage / host.name)
+result = subprocess.run([stage / cli, "probe-microphone-output"],
+                        capture_output=True, timeout=10)
+if not result.returncode or b"virtual microphone unavailable" not in result.stderr:
+    raise RuntimeError("App failed to detect missing system endpoint")
+print("App and CLI built with pinned output host. Missing endpoint rejected.")
