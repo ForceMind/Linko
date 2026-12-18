@@ -345,17 +345,21 @@ std::optional<ViewingDescription> ReadViewingDescription(
                      })) {
         return std::nullopt;
     }
-#if defined(LINKO_RW04_MF_H264) && defined(LINKO_LIVE_VIEW)
+#ifdef LINKO_HD
+    if (!std::any_of(video->codecs().begin(), video->codecs().end(), [](const auto& codec) {
+            const auto profile = codec.params.find("profile-level-id");
+            const auto mode = codec.params.find("packetization-mode");
+            return codec.name == "H264" && codec.clockrate == 90000 &&
+                   profile != codec.params.end() && profile->second == "42e028" &&
+                   mode != codec.params.end() && mode->second == "1";
+        })) return std::nullopt;
+#elif defined(LINKO_RW04_MF_H264) && defined(LINKO_LIVE_VIEW)
     if (!std::any_of(video->codecs().begin(), video->codecs().end(), [](const auto& codec) {
             if (codec.name != "H264") return false;
             const auto profile = webrtc::ParseSdpForH264ProfileLevelId(codec.params);
             const auto mode = codec.params.find("packetization-mode");
             return profile && profile->profile == webrtc::H264Profile::kProfileConstrainedBaseline &&
-#ifdef LINKO_HD
-                   static_cast<int>(profile->level) >= 40 &&
-#else
                    static_cast<int>(profile->level) == 31 &&
-#endif
                    mode != codec.params.end() && mode->second == "1";
         })) return std::nullopt;
 #elif defined(LINKO_RW04_MF_H264)
@@ -722,7 +726,8 @@ int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
             if (decoded->width() != kWidth || decoded->height() != kHeight ||
                 Clock::now() >= receipt + 2s) return 42;
             auto pixels = decoded->ToI420ForInspection();
-            if (!pixels || libyuv::I420ToARGB(pixels->DataY(), pixels->StrideY(),
+            // Little-endian ABGR is opaque RGBA in the pinned App pipe.
+            if (!pixels || libyuv::I420ToABGR(pixels->DataY(), pixels->StrideY(),
                     pixels->DataU(), pixels->StrideU(), pixels->DataV(), pixels->StrideV(),
                     frame.data(), kWidth * 4, kWidth, kHeight)) return 43;
             if (std::fwrite(frame.data(), 1, frame.size(), stdout) != frame.size() ||

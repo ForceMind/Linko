@@ -124,6 +124,9 @@ def native_check(folder):
             if evidence.encode() not in result.stdout:
                 raise RuntimeError("missing native profile evidence")
             print(evidence)
+        for line in result.stdout.splitlines():
+            if b"Native HD receive rate " in line:
+                print("Native HD receive rate " + line.split(b"Native HD receive rate ")[1].decode())
         print("App receiver cleared live texture and source retired.")
         print("Native selection, paired video, both colors and remote stop passed.")
     finally:

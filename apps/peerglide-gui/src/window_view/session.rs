@@ -187,12 +187,21 @@ impl Session {
             selection.write_u8(index | (u8::from(hd) << 7)).await?;
             selection.flush().await?;
             self.state.send_replace(State::Sharing);
+            let forward = async {
+                let [width, height] = dimensions(hd);
+                let mut frame = vec![0; width * height * 4];
+                while capture.read_exact(&mut frame).await.is_ok() {
+                    if media.input.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+            };
             tokio::select! {
                 biased;
                 _ = view.ended() => Ok(()),
                 _ = picker.wait() => anyhow::bail!("window closed"),
                 _ = media.child.wait() => anyhow::bail!("media ended"),
-                _ = tokio::io::copy(&mut capture, &mut media.input) => anyhow::bail!("capture ended"),
+                _ = forward => anyhow::bail!("capture ended"),
             }
         } else {
             self.state.send_replace(State::Listening);
@@ -223,10 +232,6 @@ impl Session {
                     _ = media.child.wait() => anyhow::bail!("media ended"),
                     result = timeout(wait, media.output.read_exact(&mut frame)) => {
                         result??;
-                        for pixel in frame.as_chunks_mut::<4>().0 {
-                            pixel.swap(0, 2);
-                            pixel[3] = 255;
-                        }
                         self.frames.send_replace(Some(Frame {
                             stamp: Instant::now(),
                             hd,
@@ -306,8 +311,14 @@ mod tests {
         ensure!(pixels.borrow().is_none());
         reply.send(Control::Accept).await?;
         let mut colors = 0;
-        while colors != 3 {
+        let mut count = 0;
+        let mut started = Instant::now();
+        while colors != 3 || (tx && rx && started.elapsed() < Duration::from_secs(3)) {
             pixels.changed().await?;
+            if count == 0 {
+                started = Instant::now();
+            }
+            count += 1;
             let latest = pixels.borrow_and_update();
             let sample = latest.as_ref().context("no pixels")?;
             ensure!(sample.hd == (tx && rx));
@@ -315,12 +326,17 @@ mod tests {
             let frame = &sample.pixels;
             ensure!(frame.len() == width * height * 4);
             let at = (height / 2 * width + width / 2) * 4;
+            ensure!(frame[at + 3] == 255);
             if frame[at] > 150 && frame[at + 2] < 100 {
                 colors |= 1;
             }
             if frame[at + 2] > 150 && frame[at] < 100 {
                 colors |= 2;
             }
+        }
+        if tx && rx {
+            let fps = f64::from(count - 1) / started.elapsed().as_secs_f64();
+            println!("Native HD receive rate {fps:.2} fps");
         }
         sharing.abort();
         let _ = sharing.await;
