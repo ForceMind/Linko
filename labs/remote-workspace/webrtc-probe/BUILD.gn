@@ -1,7 +1,7 @@
 import("//webrtc.gni")
 
 group("linko_rw04_all_probes") {
-  deps = [ ":linko_rw04_probe", ":linko_window_live" ]
+  deps = [ ":linko_rw04_probe", ":linko_window_live", ":linko_window_hd" ]
   if (is_mac) {
     deps += [
       ":linko_rw04_macos_h264",
@@ -58,11 +58,14 @@ loopback_deps = [
 ]
 
 if (is_win) {
-  foreach(program, [ "linko_rw04_windows_h264_peer", "linko_window_live" ]) {
+  foreach(program, [ "linko_rw04_windows_h264_peer", "linko_window_live", "linko_window_hd" ]) {
   rtc_executable(program) {
     defines = [ "LINKO_RW04_MF_H264" ]
-    if (program == "linko_window_live") {
+    if (program == "linko_window_live" || program == "linko_window_hd") {
       defines += [ "LINKO_LIVE_VIEW" ]
+      if (program == "linko_window_hd") {
+        defines += [ "LINKO_HD" ]
+      }
     }
     lib_dirs = [ "//linko_probe" ]
     sources = [
@@ -165,7 +168,7 @@ if (is_mac) {
     frameworks = preview_frameworks
     deps = codec_deps
   }
-  foreach(program, [ "linko_rw04_macos_loopback", "linko_window_live" ]) {
+  foreach(program, [ "linko_rw04_macos_loopback", "linko_window_live", "linko_window_hd" ]) {
   rtc_executable(program) {
     sources = [
       "local_transport.mm",
@@ -179,8 +182,11 @@ if (is_mac) {
       "Foundation.framework",
     ]
     deps = codec_deps + loopback_deps
-    if (program == "linko_window_live") {
+    if (program == "linko_window_live" || program == "linko_window_hd") {
       defines = [ "LINKO_LIVE_VIEW" ]
+      if (program == "linko_window_hd") {
+        defines += [ "LINKO_HD" ]
+      }
       deps += [ "//third_party/libyuv" ]
     }
   }

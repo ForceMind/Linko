@@ -104,7 +104,7 @@ if ($IsWindows) { $generation += '--threads=1' }
 Invoke-Checked $gn $generation
 $exe = if ($IsWindows) { 'linko_rw04_probe.exe' } else { 'linko_rw04_probe' }
 $live = if ($IsWindows) { 'linko_window_live.exe' } else { 'linko_window_live' }
-$targets = @('-C', $out, $exe, $live)
+$targets = @('-C', $out, $exe, $live, $live.Replace('window_live', 'window_hd'))
 if ($IsMacOS) {
     $targets += @('linko_rw04_macos_h264', 'linko_rw04_macos_window', 'linko_rw04_macos_loopback',
                   'linko_rw04_macos_window_loopback')

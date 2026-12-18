@@ -62,8 +62,13 @@ using Clock = std::chrono::steady_clock;
 using Peer = webrtc::PeerConnectionInterface;
 
 #ifdef LINKO_LIVE_VIEW
+#ifdef LINKO_HD
+constexpr int kWidth = 1920;
+constexpr int kHeight = 1080;
+#else
 constexpr int kWidth = 640;
 constexpr int kHeight = 480;
+#endif
 // Set once via the inherited pipe before starting WebRTC threads.
 uint32_t local_address = 0x7f000001u;
 #else
@@ -346,7 +351,11 @@ std::optional<ViewingDescription> ReadViewingDescription(
             const auto profile = webrtc::ParseSdpForH264ProfileLevelId(codec.params);
             const auto mode = codec.params.find("packetization-mode");
             return profile && profile->profile == webrtc::H264Profile::kProfileConstrainedBaseline &&
+#ifdef LINKO_HD
+                   static_cast<int>(profile->level) >= 40 &&
+#else
                    static_cast<int>(profile->level) == 31 &&
+#endif
                    mode != codec.params.end() && mode->second == "1";
         })) return std::nullopt;
 #elif defined(LINKO_RW04_MF_H264)
