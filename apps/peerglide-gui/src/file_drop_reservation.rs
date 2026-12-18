@@ -153,6 +153,7 @@ mod native {
     const LAYOUT_POLL: Duration = Duration::from_millis(500);
 
     pub(crate) struct EdgeCopy {
+        name: Option<String>,
         layout: Layout,
         link: Link,
         session: Option<u32>,
@@ -169,7 +170,7 @@ mod native {
     }
 
     impl EdgeCopy {
-        pub(crate) fn begin(app: &mut App, sending: bool) -> Result<Self> {
+        pub(crate) fn begin(app: &mut App, sending: bool, name: Option<String>) -> Result<Self> {
             let layout = peerglide_platform::read_display_layout()?;
             let request = next_request(app)?;
             let worker = app.worker_state.clone().context("键鼠会话已结束")?;
@@ -183,6 +184,7 @@ mod native {
             let link = Link { worker, epoch };
             link.send(app, Command::Inspect)?;
             Ok(Self {
+                name,
                 layout,
                 link,
                 session: None,
@@ -250,14 +252,21 @@ mod native {
             for Reply { event, lease_fence } in events {
                 if self.session.is_none() && event.state == State::Session {
                     self.session = Some(event.session);
-                    self.link.send(
-                        app,
+                    let command = if let Some(name) = self.name.take() {
+                        ensure!(self.sending);
+                        Command::NamedHover {
+                            session: event.session,
+                            request: self.request,
+                            name,
+                        }
+                    } else {
                         Command::Hover {
                             session: event.session,
                             request: self.request,
                             sending: self.sending,
-                        },
-                    )?;
+                        }
+                    };
+                    self.link.send(app, command)?;
                 } else if Some(event.session) == self.session && event.request == self.request {
                     match (self.sending, event.state) {
                         (true, State::HoverReady) | (false, State::Armed) if !self.ready => {
@@ -288,7 +297,9 @@ mod native {
                             let id = event.copy_id.context("没有拖放编号")?;
                             ensure!(id != [0; 16]);
                             self.deferred = true;
-                            self.target = Some(DeferredTarget::new(id, Instant::now()));
+                            let name = event.name.context("未收到文件名")?.0;
+                            ensure!(crate::transport::drag_intent::deferred::valid_name(&name));
+                            self.target = Some(DeferredTarget::new(id, name, Instant::now()));
                             self.expires = Instant::now() + Duration::from_secs(5);
                         }
                         (false, _) if self.target.is_some() => {
@@ -389,6 +400,7 @@ mod native {
     }
 
     struct DeferredTarget {
+        name: String,
         id: [u8; 16],
         phase: DeferredPhase,
         lease: Option<u64>,
@@ -408,8 +420,9 @@ mod native {
     }
 
     impl DeferredTarget {
-        fn new(id: [u8; 16], now: Instant) -> Self {
+        fn new(id: [u8; 16], name: String, now: Instant) -> Self {
             Self {
+                name,
                 id,
                 phase: DeferredPhase::Preparing,
                 lease: None,
@@ -603,11 +616,13 @@ mod native {
                 #[cfg(target_os = "macos")]
                 let drag = DeferredDrag::start(
                     ticket.clone(),
+                    &self.name,
                     self.region.press.take().context("没有对应的鼠标按下")?,
                 )?;
                 #[cfg(all(windows, target_env = "msvc"))]
-                let drag = DeferredDrag::start(ticket.clone())?;
+                let drag = DeferredDrag::start(ticket.clone(), &self.name)?;
                 self.delivery = Some(DeferredDelivery {
+                    name: self.name.clone(),
                     id: self.id,
                     pin: Pin::load(app)?.0,
                     link: link.clone(),
@@ -640,6 +655,7 @@ mod native {
     use peerglide_platform::windows_native_drop::DeferredDrag;
 
     pub(crate) struct DeferredDelivery {
+        name: String,
         id: [u8; 16],
         pin: Pin,
         link: Link,
@@ -654,8 +670,8 @@ mod native {
     }
 
     impl DeferredDelivery {
-        pub(crate) fn id(&self) -> [u8; 16] {
-            self.id
+        pub(crate) fn matches_offer(&self, id: [u8; 16], name: &str) -> bool {
+            self.id == id && self.name == name
         }
 
         pub(crate) fn submitted(&self) -> bool {
@@ -699,7 +715,7 @@ mod native {
                     && self.ticket.native_accepted()
                     && *pin == self.pin
                     && pin.authenticates(file.drop_origin())
-                    && file.drop_origin().transfer() == self.id
+                    && self.matches_offer(file.drop_origin().transfer(), file.name())
             );
             self.submitted = true;
             let ticket = self.ticket.clone();
@@ -1633,10 +1649,10 @@ mod native {
         #[test]
         fn deferred_copy_requires_the_original_release_and_correlation() -> Result<()> {
             let id = [1; 16];
-            let mut target = DeferredTarget::new(id, Instant::now());
+            let mut target = DeferredTarget::new(id, "报告 😀.tar.gz".into(), Instant::now());
             let mut pending = Event::new(1, 2, State::CopyPending, None);
             pending.copy_id = Some(id);
-            assert!(target.event(pending, 0, 0).is_err());
+            assert!(target.event(pending.clone(), 0, 0).is_err());
             target.phase = DeferredPhase::Armed;
             target.event(Event::new(1, 2, State::Matched, Some(7)), 1, 1)?;
             target.phase = DeferredPhase::Releasing;
@@ -1646,13 +1662,13 @@ mod native {
             assert!(target
                 .event(Event::new(1, 2, State::TargetReleased, Some(7)), 2, 2)
                 .is_err());
-            assert!(target.event(pending, 1, 2).is_err());
+            assert!(target.event(pending.clone(), 1, 2).is_err());
             assert!(!target.copy_pending);
             target.phase = DeferredPhase::Released;
             pending.copy_id = Some([2; 16]);
-            assert!(target.event(pending, 1, 2).is_err());
+            assert!(target.event(pending.clone(), 1, 2).is_err());
             pending.copy_id = Some(id);
-            target.event(pending, 1, 2)?;
+            target.event(pending.clone(), 1, 2)?;
             assert!(target.copy_pending && !target.native_accepted());
             assert!(target.event(pending, 1, 2).is_err());
             Ok(())

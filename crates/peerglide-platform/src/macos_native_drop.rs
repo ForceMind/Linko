@@ -19,6 +19,8 @@ type NativePromiseWriter =
 
 extern "C" {
     fn linko_macos_deferred_file_start(
+        name: *const u8,
+        bytes: usize,
         gesture_millis: u32,
         delivery_millis: u32,
         context: *mut c_void,
@@ -71,7 +73,8 @@ pub struct DeferredDrag {
 }
 
 impl DeferredDrag {
-    pub fn start(ticket: DeferredDrop, press: HandoffPress) -> Result<Self> {
+    pub fn start(ticket: DeferredDrop, name: &str, press: HandoffPress) -> Result<Self> {
+        ensure!(peerglide_transfer::valid_name(name), "invalid native drop name");
         let (gesture, delivery) = ticket.limits()?;
         let context = Box::into_raw(Box::new(ticket.clone())).cast();
         let drag = Drag::start(|owner| {
@@ -80,6 +83,8 @@ impl DeferredDrag {
             // live through the start call.
             unsafe {
                 linko_macos_deferred_file_start(
+                    name.as_ptr(),
+                    name.len(),
                     gesture,
                     delivery,
                     context,

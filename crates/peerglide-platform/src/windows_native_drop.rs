@@ -23,6 +23,8 @@ type DragControl<'a> = &'a dyn Fn(u8) -> bool;
 
 extern "C" {
     fn linko_windows_deferred_file_drag(
+        name: *const u16,
+        units: usize,
         gesture_millis: u32,
         delivery_millis: u32,
         context: *mut c_void,
@@ -67,7 +69,9 @@ pub struct DeferredDrag {
 }
 
 impl DeferredDrag {
-    pub fn start(ticket: DeferredDrop) -> Result<Self> {
+    pub fn start(ticket: DeferredDrop, name: &str) -> Result<Self> {
+        ensure!(peerglide_transfer::valid_name(name), "invalid native drop name");
+        let units: Vec<_> = name.encode_utf16().collect();
         let result = Arc::new(Mutex::new(None));
         let reply = result.clone();
         let worker_ticket = ticket.clone();
@@ -81,6 +85,8 @@ impl DeferredDrag {
                         // asynchronous operation ends, including failed startup.
                         let native = unsafe {
                             linko_windows_deferred_file_drag(
+                                units.as_ptr(),
+                                units.len(),
                                 gesture,
                                 delivery,
                                 context,

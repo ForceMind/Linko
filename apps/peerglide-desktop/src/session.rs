@@ -844,7 +844,7 @@ pub(super) async fn run_with_diagnostics(
                         input_status.reporter.file_drop(scope.event(task.request, FileDropState::Rejected));
                         drop_route = None;
                     } else if let Some(event) = task.poll() {
-                        input_status.reporter.file_drop(event);
+                        input_status.reporter.file_drop(event.clone());
                         if matches!(event.state, FileDropState::Rejected | FileDropState::CopyReleased) {
                             // Keep the task alive briefly to drain the authenticated reply.
                             if event.state == FileDropState::CopyReleased {

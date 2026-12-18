@@ -538,7 +538,7 @@ fn read_worker_output(
             if let Ok(mut inbox) = snapshot.7.lock() {
                 inbox.publish(_event);
             }
-        } else {
+        } else if !line.starts_with(peerglide_protocol::file_drop_ipc::NAME_PREFIX) {
             let _ = diagnostics.try_send(bounded_diagnostic(&line));
         }
         wake();

@@ -129,6 +129,7 @@ pub(super) enum TargetAction {
 }
 
 pub(super) struct Arm {
+    name: Option<String>,
     flight: hover::Flight,
     release: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(super) request: u32,
@@ -192,9 +193,17 @@ impl Controller {
     pub(super) fn submit(&self, command: Command) -> Option<Event> {
         let mut state = self.0.lock().ok()?;
         let active = state.active.as_mut()?;
+        let mut basename = None;
         let (session, request, lifetime_ms, direction, proof) = match command {
             Command::Inspect => {
                 return Some(Event::new(active.session, 0, State::Session, None));
+            }
+            Command::NamedHover { session, request, name } => {
+                if !peerglide_transport::drag_intent::deferred::valid_name(&name) {
+                    return Some(Event::new(session, request, State::Rejected, None));
+                }
+                basename = Some(name);
+                (session, request, 5000, Direction::Hover(true), String::new())
             }
             Command::Hover {
                 session,
@@ -355,6 +364,7 @@ impl Controller {
             active.retire_target();
             let deadline = now_ms().saturating_add(u64::from(lifetime_ms));
             active.sender.send_replace(Some(Arc::new(Arm {
+                name: basename,
                 flight: hover::Flight::default(),
                 release: Mutex::new(None),
                 request,

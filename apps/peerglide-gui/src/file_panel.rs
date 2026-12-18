@@ -462,7 +462,11 @@ impl Panel {
                 }
                 Event::Offer(offer) => {
                     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-                    if self.drop_id.take().is_some_and(|id| id != offer.id) {
+                    if self.drop_id.take().is_some_and(|id| id != offer.id)
+                        || self.deferred_delivery.as_ref().is_some_and(|delivery| {
+                            !delivery.matches_offer(offer.id, &offer.name)
+                        })
+                    {
                         self.deferred_delivery = None;
                         active.job.stop();
                         active.stopping = true;
@@ -774,7 +778,7 @@ impl Panel {
                     active
                         .offer
                         .as_ref()
-                        .is_some_and(|offer| offer.id == delivery.id()),
+                        .is_some_and(|offer| delivery.matches_offer(offer.id, &offer.name)),
                     "文件与本次拖放不匹配"
                 );
                 delivery.approve()?;
@@ -908,7 +912,7 @@ impl Panel {
                 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
                 if result.is_ok() && super::file_edge_drop::native_session(app) {
                     self.incoming_drag =
-                        super::file_drop_reservation::EdgeCopy::begin(app, false).ok();
+                        super::file_drop_reservation::EdgeCopy::begin(app, false, None).ok();
                 }
                 if let Err(error) = result {
                     self.notice = error.to_string();
@@ -1074,7 +1078,7 @@ impl Panel {
             ui.separator();
             #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
             if self.deferred_delivery.is_some() {
-                ui.weak("接收并校验后，目标应用将获得 Linko.file 副本。恢复暂存文件会取消拖放。");
+                ui.weak("接收并校验后，目标应用将获得同名副本。恢复暂存文件会取消拖放。");
             }
             ui.label(format!("{} 字节", offer.size));
             ui.label(format!("续传编号 {}", encode_id(offer.id)));
