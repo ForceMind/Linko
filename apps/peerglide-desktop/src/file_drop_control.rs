@@ -185,6 +185,17 @@ impl Controller {
                 Direction::Hover(sending),
                 String::new(),
             ),
+            Command::ExpectCopy { session, request } => {
+                let current = active.sender.borrow();
+                let arm = current.as_ref().filter(|arm| {
+                    active.session == session
+                        && arm.request == request
+                        && matches!(arm.direction, Direction::Hover(false))
+                        && now_ms() < arm.deadline
+                })?;
+                let _ = arm.release.lock().ok()?.take()?.send(());
+                return None;
+            }
             Command::Dropped { session, request } => {
                 let current = active.sender.borrow();
                 let arm = current.as_ref().filter(|arm| {

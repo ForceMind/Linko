@@ -151,6 +151,7 @@ mod native {
     const LAYOUT_POLL: Duration = Duration::from_millis(500);
 
     pub(crate) struct EdgeCopy {
+        layout: Layout,
         link: Link,
         session: Option<u32>,
         request: u32,
@@ -162,6 +163,7 @@ mod native {
 
     impl EdgeCopy {
         pub(crate) fn begin(app: &mut App, sending: bool) -> Result<Self> {
+            let layout = peerglide_platform::read_display_layout()?;
             let request = next_request(app)?;
             let worker = app.worker_state.clone().context("键鼠会话已结束")?;
             ensure!(same_worker(app, &worker) && app.connected);
@@ -174,6 +176,7 @@ mod native {
             let link = Link { worker, epoch };
             link.send(app, Command::Inspect)?;
             Ok(Self {
+                layout,
                 link,
                 session: None,
                 request,
@@ -228,7 +231,20 @@ mod native {
                             let secs = if self.sending { 5 } else { 60 };
                             self.expires = Instant::now() + Duration::from_secs(secs);
                         }
-                        (_, State::CopyReleased) if self.ready && self.dropped == self.sending => {
+                        (false, State::CopyPending) if self.ready => {
+                            let layout = peerglide_platform::read_display_layout()?;
+                            ensure!(self.layout.same_configuration(&layout));
+                            self.link.send(
+                                app,
+                                Command::ExpectCopy {
+                                    session: event.session,
+                                    request: event.request,
+                                },
+                            )?;
+                            self.ready = false;
+                            return Ok(event.copy_id);
+                        }
+                        (true, State::CopyReleased) if self.ready && self.dropped => {
                             self.ready = false;
                             return Ok(event.copy_id);
                         }

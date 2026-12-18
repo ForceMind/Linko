@@ -84,9 +84,24 @@ impl Task {
                     tx.send(Event::armed(session, request, PORT)).await?;
                     let link = endpoint.accept().await.context("listener ended")?.await?;
                     ensure!(link.remote_address().ip() == peer.ip());
-                    drag_intent::await_drop(link, &input, &pin, hover, || {
-                        (current() && gate.idle()).then_some(hover)
-                    })
+                    let registration = &arm.release;
+                    let events = &tx;
+                    drag_intent::await_registered_drop(
+                        link,
+                        &input,
+                        &pin,
+                        hover,
+                        || (current() && gate.idle()).then_some(hover),
+                        |id| async move {
+                            let (signal, registered) = oneshot::channel();
+                            *registration.lock().ok().context("drag cancelled")? = Some(signal);
+                            let mut event = Event::new(session, request, State::CopyPending, None);
+                            event.copy_id = Some(id);
+                            events.send(event).await?;
+                            registered.await?;
+                            Ok(())
+                        },
+                    )
                     .await?
                 };
                 ensure!(current());

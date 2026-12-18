@@ -44,6 +44,13 @@ struct Channel {
 }
 
 impl Channel {
+    fn copy_id(&self) -> [u8; 16] {
+        let hash = blake3::keyed_hash(&self.key, b"copy offer");
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash.as_bytes()[..16]);
+        id
+    }
+
     fn new(link: Connection, input: &Connection, pin: &[u8], hover: Hover) -> Result<Self> {
         ensure!(hover.drag_generation != 0 && hover.layout_generation != 0);
         verify_sidecar(&link, pin)?;
@@ -107,8 +114,7 @@ pub struct Released {
 impl Released {
     pub fn correlation(&self, current: Hover) -> Result<[u8; 16]> {
         self.channel.check(current)?;
-        let hash = blake3::keyed_hash(&self.channel.key, b"copy offer");
-        Ok(hash.as_bytes()[..16].try_into()?)
+        Ok(self.channel.copy_id())
     }
 
     pub(crate) fn file_id(&self, current: Hover, pin: &[u8], source: bool) -> Result<[u8; 16]> {
@@ -208,6 +214,19 @@ pub async fn await_drop(
     expected: Hover,
     current: impl FnOnce() -> Option<Hover>,
 ) -> Result<Released> {
+    await_registered_drop(link, input, pin, expected, current, |_| async { Ok(()) }).await
+}
+
+/// The GUI must install its file correlation before the other machine can
+/// receive CONFIRMED and race a file offer against the local worker pipe.
+pub async fn await_registered_drop<F: std::future::Future<Output = Result<()>>>(
+    link: Connection,
+    input: &Connection,
+    pin: &[u8],
+    expected: Hover,
+    current: impl FnOnce() -> Option<Hover>,
+    register: impl FnOnce([u8; 16]) -> F,
+) -> Result<Released> {
     let channel = Channel::new(link, input, pin, expected)?;
     let exchange = async {
         let (mut tx, mut rx) = channel.link.accept_bi().await?;
@@ -216,6 +235,7 @@ pub async fn await_drop(
         tx.write_all(&channel.record(READY)).await?;
         channel.expect(&mut rx, RELEASE).await?;
         require_end(&mut rx).await?;
+        register(channel.copy_id()).await?;
         ensure!(current() == Some(expected), "drop target changed");
         channel.check(expected)?;
         tx.write_all(&channel.record(CONFIRMED)).await?;
@@ -322,8 +342,20 @@ mod tests {
                 let pending = announce(x, &input, &b.certificate, hover).await?;
                 pending.release(hover).await
             };
-            let receive = await_drop(y, &peer, &a.certificate, hover, || Some(hover));
+            let (register, registered) = oneshot::channel();
+            let receive = await_registered_drop(
+                y,
+                &peer,
+                &a.certificate,
+                hover,
+                || Some(hover),
+                |id| async move {
+                    register.send(id).unwrap();
+                    Ok(())
+                },
+            );
             let (sent, received) = tokio::try_join!(send, receive)?;
+            ensure!(registered.await? == sent.correlation(hover)?);
             ensure!(sent.correlation(hover)? == received.correlation(hover)?);
             ensure!(received.correlation(changed).is_err());
             ensure!(sent.file_id(hover, &a.certificate, true).is_err());
@@ -335,7 +367,7 @@ mod tests {
             drag_generation: 1,
             layout_generation: 2,
         };
-        for case in ["cancel", "source", "target", "format", "reconnect"] {
+        for case in ["cancel", "source", "target", "format", "reconnect", "gui"] {
             let (x, y) = pair(&src, &dst).await?;
             let send = async {
                 let pending = announce(x, &input, &b.certificate, hover).await?;
@@ -354,9 +386,17 @@ mod tests {
                 target.format = Format::Png;
             }
             let current = if case == "reconnect" { &stale } else { &peer };
-            let receive = await_drop(y, current, &a.certificate, target, || {
-                (case != "target").then_some(target)
-            });
+            let receive = await_registered_drop(
+                y,
+                current,
+                &a.certificate,
+                target,
+                || (case != "target").then_some(target),
+                |_| async {
+                    ensure!(case != "gui");
+                    Ok(())
+                },
+            );
             let (sent, received) = tokio::join!(send, receive);
             ensure!(received.is_err() && !matches!(sent, Ok(Some(_))));
         }
