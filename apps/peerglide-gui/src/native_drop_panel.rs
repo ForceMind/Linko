@@ -94,6 +94,25 @@ impl HandoffRegion {
         reservation: &Reservation,
         label: &str,
     ) -> Result<bool> {
+        self.ui_state(
+            app,
+            ui,
+            layout,
+            reservation.target_position_frozen(),
+            reservation.target_down(),
+            label,
+        )
+    }
+
+    pub(super) fn ui_state(
+        &mut self,
+        app: &App,
+        ui: &mut egui::Ui,
+        layout: &Layout,
+        frozen: bool,
+        target_down: bool,
+        label: &str,
+    ) -> Result<bool> {
         let region = ui.add(egui::Label::new(label).sense(egui::Sense::hover()));
         let rect = region.rect;
         let fully_visible = ui.clip_rect().contains_rect(rect);
@@ -116,7 +135,7 @@ impl HandoffRegion {
             ui.label("请将拖放起点完整显示在接收屏幕上。");
         }
         if self.entry != entry || self.rect != Some(rect) {
-            ensure!(!reservation.target_position_frozen(), "拖放起点已移动");
+            ensure!(!frozen, "拖放起点已移动");
             self.entry = entry;
             self.rect = Some(rect);
             self.pressed = false;
@@ -139,7 +158,7 @@ impl HandoffRegion {
                 self.press = None;
             }
         }
-        if reservation.target_down() && self.pressed && entry.is_some() {
+        if target_down && self.pressed && entry.is_some() {
             let local_cursor = peerglide_platform::cursor_position()
                 .and_then(|point| {
                     super::cursor_overlay::points(
