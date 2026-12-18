@@ -1,5 +1,24 @@
 # Validation record
 
+### 虚拟麦克风和跨应用拖放候选
+
+2026-12-18，独立草稿 #488–492。编译和测试只在 GitHub Actions 运行。
+
+| 范围 | 证据 | 未覆盖 |
+| --- | --- | --- |
+| Windows AVStream 和 Mac HAL | [端点构建与合成音频](https://github.com/ForceMind/Linko/actions/runs/50197114990)验证队列独占、错代、重放、过期静音。Mac 在进程内调用属性和读取方法，Windows 编译驱动并测试共用队列 | 未在操作系统中安装或注册端点 |
+| 普通 App 的独立音频候选 | [固定宿主构建](https://github.com/ForceMind/Linko/actions/runs/50197458332)验证端点缺失时拒绝使用，合成宿主验证已认证音频、本机停止和远端断开 | 常规安装包不带独立宿主。未验证真实录音客户端、安装凭据或系统设备移除 |
+| 原生拖放 | [Windows](https://github.com/ForceMind/Linko/actions/runs/50200978892/job/154821948229)和 [Mac](https://github.com/ForceMind/Linko/actions/runs/50200978892/job/154821948181)验证同次左键、提前松手、接收登记、失联换代及目标释放确认 | 两端分别回环，Finder、Explorer 和跨系统目标应用待验 |
+| 常规包 2026.12.18-0925 | [Windows 升级和卸载](https://github.com/ForceMind/Linko/actions/runs/50200978892/job/154838915690)保留设置。拒绝篡改后回退 0918 的记录见 [Windows](https://github.com/ForceMind/Linko/actions/runs/50200978892/job/154840958174)、[Mac](https://github.com/ForceMind/Linko/actions/runs/50200978892/job/154841816319)、[Linux](https://github.com/ForceMind/Linko/actions/runs/50200978892/job/154840352635) | 不代表物理验收通过 |
+
+早期 #490 的 [Mac 换手作业](https://github.com/ForceMind/Linko/actions/runs/50198881817/job/154814857424)
+出现接收超时，记录为 `first_rx_to=11`，同提交重跑通过。未调整时限，根因未确认。
+
+双机验收时，在直接键鼠会话中先由接收方等待文件，源应用拖入一次性边沿窗口。
+分别检查提前放下、离开、对方拒绝和同意后的文件校验。接收方准备已验证的副本后，
+发送方在文件页再次按住并跨屏拖至目标。检查取消、断网及重连后无旧票据复用，
+目标只获得一份副本，源文件保留。物理验收仍归 #3/C06。
+
 ### 文件和剪贴板任务的配对撤销
 
 普通 App 启动数据工作器时，将本次已确认的两端证书绑定到本机身份目录和登记文件。
