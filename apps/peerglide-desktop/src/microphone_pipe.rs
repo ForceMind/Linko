@@ -34,6 +34,26 @@ fn host() -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// Probe the pinned host without opening a microphone session.
+pub async fn probe() -> Result<()> {
+    let mut command = Command::new(host()?);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let status = timeout(
+        Duration::from_secs(3),
+        command
+            .arg("--probe")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
+    ensure!(status.success(), "virtual microphone unavailable");
+    Ok(())
+}
+
 /// The owner supplies a new generation after local virtual output approval.
 /// Revocation, peer loss or cancellation drops the child, including pending I/O.
 pub async fn after_consent(
@@ -42,7 +62,10 @@ pub async fn after_consent(
     stop: impl Future<Output = std::io::Result<()>>,
 ) -> Result<u64> {
     session.check_microphone_playback()?;
-    let mut child = Command::new(host()?)
+    let mut command = Command::new(host()?);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -91,10 +114,14 @@ pub async fn after_consent(
         }
         anyhow::bail!("microphone queue closed")
     };
-    tokio::select! {
+    let outcome = tokio::select! {
         biased;
         result = route => result.map(|()| receipts.load(Ordering::Relaxed)),
         _ = child.wait() => anyhow::bail!("microphone host removed"),
         result = pump => result,
-    }
+    };
+    // EOF lets the host revoke its generation, even when there is no next frame.
+    drop(tx);
+    timeout(DEADLINE, child.wait()).await??;
+    outcome
 }

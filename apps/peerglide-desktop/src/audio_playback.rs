@@ -46,6 +46,7 @@ fn print_device(id: &str, name: &str) {
 enum Source {
     System,
     Microphone,
+    VirtualMicrophone,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -75,17 +76,24 @@ pub(super) async fn play_microphone(
     identity: &Path,
     peer_certificate: &Path,
     bind: SocketAddr,
-    device: Option<&str>,
-    volume: u8,
+    output: (Option<&str>, u8),
+    virtual_microphone: bool,
     duration: Duration,
     supervisor: &super::audio_stop::Options,
 ) -> Result<()> {
+    let source = if virtual_microphone {
+        anyhow::ensure!(supervisor.managed && output == (None, 100) && duration.as_secs() <= 600);
+        peerglide_desktop::microphone_pipe::probe().await?;
+        Source::VirtualMicrophone
+    } else {
+        Source::Microphone
+    };
     play(
-        Source::Microphone,
+        source,
         identity,
         peer_certificate,
         bind,
-        (device, volume),
+        output,
         duration,
         Some(supervisor),
     )
@@ -111,7 +119,9 @@ async fn play(
     }
     let endpoint = match source {
         Source::System => audio::endpoint(bind, &identity, &pin)?,
-        Source::Microphone => audio::microphone::endpoint(bind, &identity, &pin)?,
+        Source::Microphone | Source::VirtualMicrophone => {
+            audio::microphone::endpoint(bind, &identity, &pin)?
+        }
     };
     println!(
         "Waiting for the authenticated audio source on {}.",
@@ -147,7 +157,9 @@ async fn play(
         result = async {
             match source {
                 Source::System => audio::accept(&connection, &pin, audio::Direction::Playback, duration).await,
-                Source::Microphone => audio::microphone::accept(&connection, &pin, duration).await,
+                Source::Microphone | Source::VirtualMicrophone => {
+                    audio::microphone::accept(&connection, &pin, duration).await
+                }
             }
         } => result?,
     };
@@ -158,6 +170,12 @@ async fn play(
         result = pins.check() => result?,
     }
     session.check_playback()?;
+    if matches!(source, Source::VirtualMicrophone) {
+        let generation = audio::microphone::output_generation();
+        return peerglide_desktop::microphone_pipe::after_consent(session, generation, stop)
+            .await
+            .map(|_| ());
+    }
     let mut player = open_player(device)?;
     let result = drive(&session, &mut stop, |samples| {
         player.submit(samples, volume)

@@ -78,6 +78,9 @@ fn output_devices() -> Result<Vec<OutputDevice>> {
 }
 
 pub(super) struct Panel {
+    virtual_output: bool,
+    probe: Option<mpsc::Receiver<bool>>,
+    available: Option<(Instant, bool)>,
     job: Option<Job>,
     source: Source,
     system_address: String,
@@ -93,6 +96,9 @@ pub(super) struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            virtual_output: false,
+            probe: None,
+            available: None,
             job: None,
             source: Source::System,
             system_address: String::new(),
@@ -108,6 +114,52 @@ impl Default for Panel {
 }
 
 impl Panel {
+    pub(super) fn microphone_available(&mut self, ctx: &egui::Context) -> bool {
+        if option_env!("LINKO_MIC_HOST_SHA256").is_none() {
+            return false;
+        }
+        if let Some((stamp, ready)) = self.available {
+            if stamp.elapsed() < Duration::from_secs(5) {
+                return ready;
+            }
+        }
+        if let Some(probe) = &self.probe {
+            let ready = match probe.try_recv() {
+                Ok(ready) => ready,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => false,
+            };
+            self.available = Some((Instant::now(), ready));
+            self.probe = None;
+            return ready;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.probe = Some(rx);
+        std::thread::spawn(move || {
+            let ready = std::env::current_exe()
+                .and_then(|exe| {
+                    let worker = format!("peerglide{}", std::env::consts::EXE_SUFFIX);
+                    let mut command = Command::new(exe.with_file_name(worker));
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        command.creation_flags(0x08000000);
+                    }
+                    command
+                        .arg("probe-microphone-output")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                })
+                .is_ok_and(|s| s.success());
+            let _ = tx.send(ready);
+            ctx.request_repaint();
+        });
+        false
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.job.is_some()
     }
@@ -273,9 +325,14 @@ impl Panel {
             Mode::Playback => {
                 let bind = self.playback_bind(app);
                 command.arg("--bind").arg(bind.to_string());
-                command.args(["--volume", &self.volume.to_string()]);
-                if let Some(device) = self.selected_output()? {
-                    command.args(["--device", device]);
+                if self.virtual_output {
+                    ensure!(self.source == Source::Microphone);
+                    command.arg("--virtual-microphone");
+                } else {
+                    command.args(["--volume", &self.volume.to_string()]);
+                    if let Some(device) = self.selected_output()? {
+                        command.args(["--device", device]);
+                    }
                 }
                 match self.source {
                     Source::System => "系统音频接收任务运行中",
@@ -320,9 +377,10 @@ impl Panel {
         Ok(())
     }
 
-    pub(super) fn select_microphone(&mut self) {
+    pub(super) fn select_microphone(&mut self, virtual_output: bool) {
         if !self.is_active() {
             self.source = Source::Microphone;
+            self.virtual_output = virtual_output;
         }
     }
 
@@ -335,6 +393,9 @@ impl Panel {
                 ui.selectable_value(&mut self.source, Source::Microphone, "麦克风");
             });
         });
+        if self.source == Source::System {
+            self.virtual_output = false;
+        }
         super::visual_assets::handoff_art(ui, super::icons::Icon::Audio);
         ui.label(self.status);
         if running {
@@ -342,7 +403,7 @@ impl Panel {
                 .job
                 .as_ref()
                 .is_some_and(|job| matches!(job.mode, Mode::Playback));
-            if playback {
+            if playback && !self.virtual_output {
                 let ratio = f32::from(self.volume) / 100.0;
                 let meter =
                     egui::ProgressBar::new(ratio).text(format!("播放音量 {}%", self.volume));
@@ -355,6 +416,15 @@ impl Panel {
         }
         if !paired {
             ui.label("完成配对后可开启音频共享。");
+            return;
+        }
+        if self.virtual_output {
+            ui.strong("屏跃麦克风");
+            ui.label("本机录音应用可接收另一台的麦克风 · 最长 10 分钟");
+            if ui.button("同意接入屏跃麦克风").clicked() {
+                let result = self.start(app, Mode::Playback);
+                app.feedback(result, "已请求接入屏跃麦克风。");
+            }
             return;
         }
         ui.strong("本机播放");
@@ -452,6 +522,16 @@ mod tests {
         assert_eq!(panel.share_address(&app)?, "192.0.2.7:9000".parse()?);
         drop(app);
         fixture.close()
+    }
+
+    #[test]
+    fn selecting_virtual_output_never_starts_a_session() {
+        let mut panel = Panel::default();
+        panel.select_microphone(true);
+        assert!(panel.virtual_output && panel.source == Source::Microphone);
+        assert!(!panel.is_active());
+        panel.select_microphone(false);
+        assert!(!panel.virtual_output && !panel.is_active());
     }
 
     #[test]
