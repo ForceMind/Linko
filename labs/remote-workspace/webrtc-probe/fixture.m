@@ -66,10 +66,16 @@ int main(int argc, const char **argv) {
         window.title = [NSString stringWithUTF8String:argv[1]];
         window.contentView = [[MotionView alloc] initWithFrame:window.contentView.bounds];
         [window orderFrontRegardless];
-        [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *timer) {
-            [window.contentView setNeedsDisplay:YES];
-        }];
+        // Drawing through setNeedsDisplay can coalesce to ~13 Hz on a hosted Mac.
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
+            DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
+        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, 0);
+        dispatch_source_set_event_handler(timer, ^{
+            [window.contentView display];
+        });
+        dispatch_resume(timer);
         [NSApp run];
+        dispatch_source_cancel(timer);
     }
     return 0;
 }

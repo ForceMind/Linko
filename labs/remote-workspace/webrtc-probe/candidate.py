@@ -123,7 +123,10 @@ def motion_rates(result, source):
         first, last = rows[1], rows[-1]
         seconds = (last["ms"] - first["ms"]) / 1000
         rates = {k: round((last[k] - first[k]) / seconds, 2)
-                 for k in first if k not in ("ms", "pollms", "paintms")}
+                 for k in first if not k.endswith("ms")}
+        if stage == "capture":
+            print("Motion capture conversion ms per fresh frame:",
+                  round((last["convertms"] - first["convertms"]) / max(1, last["fresh"] - first["fresh"]), 2))
         if stage == "display":
             print("Motion UI poll ms per drawn frame:",
                   round((last["pollms"] - first["pollms"]) / max(1, last["drawn"] - first["drawn"]), 2))

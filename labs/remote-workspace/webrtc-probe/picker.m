@@ -107,14 +107,20 @@ static int pick(void) {
     double deadline = uptime() + 8;
     double next = uptime();
     const BOOL measure = hd && getenv("LINKO_MOTION_COUNTS") != NULL;
-    double report = 0;
+    double report = 0, conversion = 0;
     unsigned fresh = 0, submitted = 0;
     while (!sink.ended && uptime() < deadline && CGPreflightScreenCaptureAccess() &&
            sourceExists(source.windowID, owner)) {
         @autoreleasepool {
-            double delay = next - uptime();
-            if (delay > 0) [NSThread sleepForTimeInterval:delay];
-            next = MAX(next + 1.0 / fps, uptime());
+            // ScreenCaptureKit already paces HD at 30 Hz. Once an image exists,
+            // latestAfter waits for its successor or the repeat deadline. A second
+            // sleep here used to let newer samples replace the pending one.
+            BOOL pacedBySample = hd && previous != nil;
+            if (!pacedBySample) {
+                double delay = next - uptime();
+                if (delay > 0) [NSThread sleepForTimeInterval:delay];
+                next = MAX(next + 1.0 / fps, uptime());
+            }
             NSImage *image = hd ? [sink latestAfter:previous interval:1.0 / fps]
                                 : [sink currentAt:uptime()];
             if (!image) {
@@ -123,14 +129,18 @@ static int pick(void) {
             }
             // Idle samples retain the same immutable image only while the source is valid.
             if (!hd || image != previous) {
+                double started = measure ? uptime() : 0;
                 CGImageRef pixels = [image CGImageForProposedRect:NULL context:nil hints:nil];
                 if (!pixels) break;
                 double w = CGImageGetWidth(pixels), h = CGImageGetHeight(pixels);
-                double scale = MIN(width / w, height / h);
+                CGRect dest = CGRectMake(0, 0, width, height);
                 if (w * height != h * width) {
+                    double scale = MIN(width / w, height / h);
+                    dest = CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale);
                     CGContextClearRect(canvas, CGRectMake(0, 0, width, height));
                 }
-                CGContextDrawImage(canvas, CGRectMake((width-w*scale)/2, (height-h*scale)/2, w*scale, h*scale), pixels);
+                CGContextDrawImage(canvas, dest, pixels);
+                if (measure) conversion += uptime() - started;
                 if (hd) {
                     size_t n = compression_encode_buffer(packed.mutableBytes, data.length - 1,
                         data.bytes, data.length, scratch.mutableBytes, COMPRESSION_LZ4);
@@ -139,6 +149,17 @@ static int pick(void) {
                     ++fresh;
                 }
             }
+            // Bound bursts when a callback follows a repeat immediately. Do the
+            // image work first so that its cost fits inside the frame period.
+            if (pacedBySample) {
+                double remaining = next - uptime();
+                if (remaining > 0) [NSThread sleepForTimeInterval:remaining];
+                next = MAX(next + 1.0 / fps, uptime());
+            }
+            if (hd && ![sink currentAt:uptime()]) {
+                previous = nil;
+                continue;
+            }
             if (sink.ended || !CGPreflightScreenCaptureAccess() ||
                 !sourceExists(source.windowID, owner)) break;
             if (hd && fwrite(&length, sizeof(length), 1, stdout) != 1) break;
@@ -146,8 +167,9 @@ static int pick(void) {
             if (fwrite(block, 1, length, stdout) != length || fflush(stdout)) break;
             ++submitted;
             if (measure && uptime() >= report) {
-                fprintf(stderr, "Motion capture ms=%.0f published=%u fresh=%u submitted=%u\n",
-                        NSDate.date.timeIntervalSince1970 * 1000, sink.published, fresh, submitted);
+                fprintf(stderr, "Motion capture ms=%.0f published=%u fresh=%u submitted=%u convertms=%.0f\n",
+                        NSDate.date.timeIntervalSince1970 * 1000, sink.published, fresh, submitted,
+                        conversion * 1000);
                 report = uptime() + 1;
             }
             deadline = uptime() + 2;
