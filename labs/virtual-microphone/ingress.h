@@ -7,14 +7,14 @@ typedef unsigned long long MicWord;
 enum { MicKeyBytes = 32, MicSlots = 4, MicFreshMs = 25, MicLeaseMs = 500 };
 typedef struct {
     unsigned char key[MicKeyBytes];
-    MicWord generation, sequence;
+    MicWord generation, sequence, opened;
     short samples[LinkoPeriod * LinkoChannels];
 } MicPacket;
 
 #ifndef LINKO_WRITER
 // Access serialized by the platform adapter. The callback never waits for a writer.
 typedef struct {
-    MicWord writer, generation, sequence, last, retired;
+    MicWord writer, generation, sequence, last, retired, opened;
     unsigned first, count, offset;
     struct {
         MicWord stamp;
@@ -24,8 +24,11 @@ typedef struct {
 
 static void MicRetire(MicQueue *q) {
     MicWord previous = q->writer ? q->generation : q->retired;
+    // Retain the latest accepted start even across multiple closes or idle resets.
+    MicWord opened = q->opened;
     memset(q, 0, sizeof(*q));
     q->retired = previous;
+    q->opened = opened;
 }
 
 static int MicSubmit(MicQueue *q, const unsigned char *key, MicWord writer,
@@ -39,10 +42,12 @@ static int MicSubmit(MicQueue *q, const unsigned char *key, MicWord writer,
     if (q->writer && now - q->last >= MicLeaseMs) MicRetire(q);
     if (!q->writer) {
         if (p->generation == q->retired || p->sequence != 1) return 0;
+        if (p->opened <= q->opened || p->opened > now || now - p->opened >= MicFreshMs) return 0;
         q->writer = writer;
         q->generation = p->generation;
+        q->opened = p->opened;
     }
-    if (writer != q->writer || p->generation != q->generation) return 0;
+    if (writer != q->writer || p->generation != q->generation || p->opened != q->opened) return 0;
     if (!p->sequence) {
         MicRetire(q);
         return 1;

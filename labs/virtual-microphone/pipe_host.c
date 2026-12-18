@@ -7,9 +7,29 @@
 #endif
 #include "ingress.h"
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "OneCore.lib") // QueryInterruptTime
+#endif
 #include <io.h>
 #include <fcntl.h>
+#else
+#include <time.h>
 #endif
+
+// Use the endpoint's local clock. No start time is supplied by the peer.
+static MicWord endpointMillis(void) {
+#ifdef _WIN32
+    ULONGLONG ticks;
+    QueryInterruptTime(&ticks);
+    return ticks / 10000;
+#else
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000;
+#endif
+}
 
 static uint64_t owner;
 static MicPacket packet;
@@ -22,7 +42,7 @@ static AudioObjectPropertyAddress propertyAddress = {MIC_SELECTOR, kAudioObjectP
 static unsigned char credential[MicKeyBytes];
 static MicQueue queue;
 static int sendPacket(void) {
-    return MicSubmit(&queue, credential, 1, &packet, 0);
+    return MicSubmit(&queue, credential, 1, &packet, endpointMillis());
 }
 #endif
 static int openEndpoint(void) {
@@ -39,7 +59,7 @@ static int render(short *out) {
     return instance->DoIOOperation(&instance, Device, Stream, 1,
         kAudioServerPlugInIOOperationReadInput, LinkoPeriod, &cycle, out, NULL) == 0;
 #else
-    MicPull(&queue, out, LinkoPeriod, 0);
+    MicPull(&queue, out, LinkoPeriod, endpointMillis());
     return 1;
 #endif
 }
@@ -82,6 +102,7 @@ static int streamFrames(void) {
             !readAll(&seq, 8) || !seq || seq != ++next ||
             !readAll(packet.samples, sizeof(packet.samples))) return 3;
         packet.sequence = seq;
+        if (seq == 1) packet.opened = endpointMillis();
         if (!sendPacket()) return 4;
         memset(packet.samples, 0, sizeof(packet.samples));
 #ifdef LINKO_SYNTHETIC_CHECK
