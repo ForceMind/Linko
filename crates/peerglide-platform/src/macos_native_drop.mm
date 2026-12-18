@@ -1,4 +1,4 @@
-// A copy-only AppKit drag from prepared local content.
+// Copy-only AppKit drags from prepared content or an independent file promise.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 
@@ -14,7 +14,9 @@ using WritePromise = bool (*)(void*, const char*, void*, CanWritePromise);
 using DropContext = void (*)(void*);
 using CheckContent = bool (*)(void*);
 using CheckDeferredDrop = bool (*)(void*, uint8_t);
-enum DeferredPhase : uint8_t { Start, Held, Released, Accepted, Live, Started };
+enum DeferredPhase : uint8_t {
+    DeferredStart, DeferredHeld, DeferredReleased, DeferredAccepted, DeferredLive, DeferredStarted
+};
 
 @interface LinkoNativeCopySource
     : NSObject <NSDraggingSource, NSPasteboardItemDataProvider, NSFilePromiseProviderDelegate> {
@@ -61,7 +63,7 @@ static bool can_write_promise(void* owner) {
     if (!source->check_deferred) {
         return outcome <= 1;
     }
-    return outcome == 1 && source->check_deferred(source->promise_context, Live)
+    return outcome == 1 && source->check_deferred(source->promise_context, DeferredLive)
         && [source offerAvailable];
 }
 
@@ -75,7 +77,8 @@ static bool admit_deferred_promise(LinkoNativeCopySource* source) {
         return false;
     }
     auto live = [&] {
-        return [source offerAvailable] && source->check_deferred(source->promise_context, Live);
+        return [source offerAvailable]
+            && source->check_deferred(source->promise_context, DeferredLive);
     };
     while (live() && source->deferred_operation.load(std::memory_order_acquire) == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -85,8 +88,8 @@ static bool admit_deferred_promise(LinkoNativeCopySource* source) {
     }
     const auto release_deadline = Clock::now() + std::chrono::milliseconds(350);
     while (live() && Clock::now() < release_deadline) {
-        if (source->check_deferred(source->promise_context, Released)) {
-            if (!live() || !source->check_deferred(source->promise_context, Accepted)) {
+        if (source->check_deferred(source->promise_context, DeferredReleased)) {
+            if (!live() || !source->check_deferred(source->promise_context, DeferredAccepted)) {
                 return false;
             }
             source->outcome.store(1, std::memory_order_release);
@@ -179,9 +182,9 @@ static void record_deferred_operation(LinkoNativeCopySource* source, NSDragOpera
     (void)session;
     (void)context;
     if (check_deferred && deferred_operation.load(std::memory_order_acquire) == 0
-        && (!check_deferred(promise_context, Live)
+        && (!check_deferred(promise_context, DeferredLive)
             || (([NSEvent pressedMouseButtons] & 1) != 0
-                && !check_deferred(promise_context, Held)))) {
+                && !check_deferred(promise_context, DeferredHeld)))) {
         allowed.store(false, std::memory_order_release);
     }
     return [self offerAvailable] ? NSDragOperationCopy : NSDragOperationNone;
@@ -190,7 +193,7 @@ static void record_deferred_operation(LinkoNativeCopySource* source, NSDragOpera
 - (void)draggingSession:(NSDraggingSession*)session willBeginAtPoint:(NSPoint)point {
     (void)session;
     (void)point;
-    if (check_deferred && !check_deferred(promise_context, Started)) {
+    if (check_deferred && !check_deferred(promise_context, DeferredStarted)) {
         allowed.store(false, std::memory_order_release);
         return;
     }
@@ -309,7 +312,7 @@ static int32_t start_drag(id<NSPasteboardWriting> data, LinkoNativeCopySource* s
     if (source->check_deferred
         && (!origin || !event.CGEvent
             || CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUserData) != 0x50474c44
-            || !source->check_deferred(source->promise_context, Start))) {
+            || !source->check_deferred(source->promise_context, DeferredStart))) {
         return -3;
     }
     source->allowed.store(true, std::memory_order_release);
@@ -515,10 +518,10 @@ extern "C" int32_t linko_macos_deferred_copy_regression() {
             source->started.store(true, std::memory_order_release);
             source->check_deferred = [](void* context, uint8_t phase) {
                 auto* fixture = static_cast<Fixture*>(context);
-                if (phase == Released) {
+                if (phase == DeferredReleased) {
                     return fixture->released;
                 }
-                if (phase == Accepted) {
+                if (phase == DeferredAccepted) {
                     ++fixture->accepted;
                 }
                 return fixture->live;
@@ -623,7 +626,8 @@ extern "C" int32_t linko_macos_copy_drag_outcome(void* owner) {
     } else if (operation != 0 || !source->check_deferred) {
         return operation;
     }
-    if (![source offerAvailable] || !source->check_deferred(source->promise_context, Live)) {
+    if (![source offerAvailable]
+        || !source->check_deferred(source->promise_context, DeferredLive)) {
         return source->deferred_operation.load(std::memory_order_acquire) == 1 ? 3 : 2;
     }
     return 0;

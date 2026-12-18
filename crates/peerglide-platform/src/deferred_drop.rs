@@ -305,10 +305,13 @@ mod tests {
         let context = Arc::new(AtomicBool::new(true));
         let allowed = context.clone();
         let up = release.clone();
-        let ticket =
-            DeferredDrop::new(Duration::from_secs(1), Duration::from_secs(1), move |phase| {
+        let ticket = DeferredDrop::new(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            move |phase| {
                 allowed.load(Ordering::Acquire) && (phase != 2 || up.load(Ordering::Acquire))
-            })?;
+            },
+        )?;
         #[cfg(windows)]
         let submit = || {
             ticket.complete(4, |_, output| {
