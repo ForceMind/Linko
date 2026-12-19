@@ -1667,6 +1667,8 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
                 submit_pointer(&self.gate, point, motion, || {
                     let control = self.gate.0.receive.get();
                     stale = now_ms() >= expires
+                        || !self.source_available()
+                        || native::suppressed_modifiers_held()
                         || self.gate.receiving_epoch() != Some(epoch)
                         || control.is_none_or(|c| c.snapshot(epoch) != ReceiveSnapshot::Active);
                     !stale

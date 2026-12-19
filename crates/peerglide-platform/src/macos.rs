@@ -1550,10 +1550,28 @@ mod tests {
         ensure!(probe.query_waiting.load(Ordering::Acquire));
         ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 0);
         let elapsed = started.elapsed();
+        // Hold the same reader through one queued and one backpressured
+        // command. Neither may inherit the prior result or poison recovery.
+        for _ in 0..2 {
+            let waiting = driver.begin().await?;
+            let result = driver.pointer(waiting, point).await;
+            ensure!(matches!(
+                result,
+                Err(ReceiveError::Stale | ReceiveError::Timeout)
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while driver.snapshot(waiting) != ReceiveSnapshot::Retired {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await?;
+            ensure!(probe.query_waiting.load(Ordering::Acquire));
+            ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 0);
+        }
         probe.hold_query.store(false, Ordering::Release);
         std::io::Write::write_all(
             &mut std::io::stdout().lock(),
-            format!("macOS retired while query blocked: {elapsed:?}, posts=0\n").as_bytes(),
+            format!("macOS blocked query: retired={elapsed:?} expired=2 posts=0\n").as_bytes(),
         )?;
         let fresh = driver.begin().await?;
         ensure!(fresh != epoch);
