@@ -463,14 +463,15 @@ pub(super) fn capture_receiving(
         move |stop| unsafe {
             let receive_gate = gate.clone();
             let mut source_health = SourceHealth::new();
+            let display_watch = gate
+                .0
+                .receive_display
+                .get()
+                .and_then(|selection| DisplayWatch::register(selection.target.display().id));
             let mut backend = NativeReceiveBackend {
                 gate: gate.clone(),
                 observation: source_health.observation,
-                display_watch: gate
-                    .0
-                    .receive_display
-                    .get()
-                    .and_then(|selection| DisplayWatch::register(selection.target.display().id)),
+                display_watch,
             };
             let mask = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
                 .iter()

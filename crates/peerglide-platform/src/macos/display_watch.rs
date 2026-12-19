@@ -63,8 +63,8 @@ impl Sample {
         if revision & CHANGING != 0 {
             return Err(NativeFailure::TargetLost);
         }
-        let hit = previous
-            .filter(|old| old.id == id && old.epoch == epoch && old.fresh(revision, now));
+        let hit =
+            previous.filter(|old| old.id == id && old.epoch == epoch && old.fresh(revision, now));
         Ok(Self {
             id,
             epoch,
@@ -119,7 +119,11 @@ impl DisplayWatch {
         self.previous.set(None);
     }
 
-    pub(super) fn begin(&self, id: DisplayId, epoch: CaptureEpoch) -> Result<Sample, NativeFailure> {
+    pub(super) fn begin(
+        &self,
+        id: DisplayId,
+        epoch: CaptureEpoch,
+    ) -> Result<Sample, NativeFailure> {
         let previous = self.previous.take();
         if self.id != id {
             return Err(NativeFailure::TargetLost);
@@ -166,6 +170,8 @@ mod tests {
         let later = now + Duration::from_millis(31);
         let hit = Sample::select(Some(first), ID, OWNER, 0, later).unwrap();
         assert!(hit.reused);
+        assert!(!hit.fresh(advance(0, false, BEGIN), later));
+        assert!(!hit.fresh(0, now + LIMIT));
         let next = CaptureEpoch {
             generation: 3,
             ..OWNER
