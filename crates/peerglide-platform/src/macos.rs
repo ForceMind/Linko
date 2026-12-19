@@ -889,6 +889,11 @@ fn timed_display_call<T>(index: usize, call: impl FnOnce() -> T) -> T {
     probe.display_max_us[index].fetch_max(us, Ordering::Relaxed);
     if index == 2 {
         probe.display_checks.fetch_add(1, Ordering::Relaxed);
+        // Outside all three timers. Replay the previous aggregate delay without
+        // attributing it to any one system call.
+        if probe.replay_slow_display.swap(false, Ordering::AcqRel) {
+            std::thread::sleep(std::time::Duration::from_millis(398));
+        }
     }
     value
 }
@@ -1000,6 +1005,7 @@ fn receive_global_pointer(
                 let Some(probe) = gate.and_then(|g| g.0.mouse_handoff_probe.get()) else {
                     return;
                 };
+                probe.pointer_posts.fetch_add(1, Ordering::Relaxed);
                 for (index, pair) in times.windows(2).enumerate() {
                     let elapsed = pair[1].duration_since(pair[0]).as_micros() as u64;
                     probe.pointer_max_us[index].fetch_max(elapsed, Ordering::Relaxed);
@@ -1445,6 +1451,48 @@ mod tests {
                 .await
                 .with_context(|| format!("macOS handoff mapped={mapped}"))?;
         }
+        replay_slow_display().await
+    }
+
+    async fn replay_slow_display() -> Result<()> {
+        let gate = CaptureGate::default();
+        let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
+        gate.0.pointer_stop.store(true, Ordering::Relaxed);
+        assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
+        let (events, _received) = capture_event_channel();
+        let mut session = capture_with_gate(
+            events,
+            input_capabilities(),
+            None,
+            Some(Arc::new(ReceiveDisplay::select((0.0, 0.0))?)),
+            gate,
+        )?;
+        let mut driver = session.take_receive_driver()?.context("missing driver")?;
+        let epoch = driver.begin().await?;
+        let point = ReceivePoint { x: 0.5, y: 0.5 };
+        probe.replay_slow_display.store(true, Ordering::Release);
+        let result = driver.pointer(epoch, point).await;
+        ensure!(result == Err(ReceiveError::Timeout), "replay: {result:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+        })
+        .await?;
+        ensure!(!probe.replay_slow_display.load(Ordering::Acquire));
+        let posts = probe.pointer_posts.load(Ordering::Relaxed);
+        ensure!(posts == 0, "398ms replay: late pointer posts={posts}");
+        let fresh = driver.begin().await?;
+        ensure!(fresh != epoch);
+        ensure!(driver.pointer(fresh, point).await? == ReceiveAck::Submitted);
+        driver.stop_pointer(fresh).await?;
+        ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 1);
+        driver.release(fresh, None).await?;
+        session.shutdown()?;
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            b"macOS 398ms replay: timeout, no late post, retired, fresh tap receipt passed\n",
+        )?;
         Ok(())
     }
 
