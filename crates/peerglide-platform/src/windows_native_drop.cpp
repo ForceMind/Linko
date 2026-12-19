@@ -4,11 +4,13 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <wrl/client.h>
 
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <initializer_list>
 #include <new>
 
@@ -24,15 +26,193 @@ bool expired(ULONGLONG deadline) {
 
 namespace {
 using CheckDrag = bool (*)(const void*, uint8_t);
+using VerifiedSize = bool (*)(void*, uint64_t*);
 
-class DataObject final : public IDataObject {
+// Created on a dedicated OLE STA, including the post-drop message pump.
+// The borrowed input check ends with accept_copy. The remaining checks use
+// only the separately revocable delivery ticket held by owner_.
+class DeferredFile final {
+public:
+    DeferredFile(ULONGLONG gesture_deadline, uint32_t delivery_millis, void* owner,
+                 CheckDrag check, VerifiedSize size, ReadDropFile read, ReleaseDropFile release)
+        : gesture_deadline_(gesture_deadline), delivery_millis_(delivery_millis),
+          owner_(owner), check_(check), size_(size), read_(read), release_(release) {}
+
+    ULONG AddRef() { return static_cast<ULONG>(InterlockedIncrement(&refs_)); }
+    ULONG Release() {
+        const auto remaining = InterlockedDecrement(&refs_);
+        if (remaining == 0) delete this;
+        return static_cast<ULONG>(remaining);
+    }
+
+    bool offering() const {
+        return owner_ && !expired(accepted_ ? delivery_deadline_ : gesture_deadline_);
+    }
+
+    bool starting() const { return offering() && check_(owner_, 0); }
+
+    HRESULT query_continue(BOOL escape, DWORD keys) {
+        const bool held = (keys & MK_LBUTTON) != 0;
+        if (!offering() || escape || accepted_ || released_) {
+            finish(false);
+            return DRAGDROP_S_CANCEL;
+        }
+        if (held) {
+            if (!check_(owner_, 1)) {
+                finish(false);
+                return DRAGDROP_S_CANCEL;
+            }
+            if (!dragging_) {
+                if (!check_(owner_, 5)) {
+                    finish(false);
+                    return DRAGDROP_S_CANCEL;
+                }
+                dragging_ = true;
+            }
+            return S_OK;
+        }
+        if (!dragging_) {
+            finish(false);
+            return DRAGDROP_S_CANCEL;
+        }
+        // SendInput can deliver the original Up before the input worker's
+        // release receipt reaches the GUI. Only this dedicated STA waits
+        // briefly for that receipt; the ticket and gesture must remain live.
+        const auto receipt_deadline = GetTickCount64() + 350;
+        while (!check_(owner_, 2)) {
+            if (!offering() || !check_(owner_, 4) || expired(receipt_deadline)) {
+                finish(false);
+                return DRAGDROP_S_CANCEL;
+            }
+            Sleep(1);
+        }
+        if (!offering() || !check_(owner_, 4)) {
+            finish(false);
+            return DRAGDROP_S_CANCEL;
+        }
+        released_ = true;
+        return DRAGDROP_S_DROP;
+    }
+
+    HRESULT set_async_mode(BOOL enabled) {
+        if (!offering() || started_ || released_) return E_UNEXPECTED;
+        async_ = enabled != FALSE;
+        return S_OK;
+    }
+
+    BOOL async_mode() const { return async_ ? TRUE : FALSE; }
+    BOOL in_operation() const { return owner_ && started_ ? TRUE : FALSE; }
+
+    HRESULT start_operation() {
+        if (!offering() || !async_ || !released_ || started_ || accepted_) {
+            return E_UNEXPECTED;
+        }
+        started_ = true;
+        return S_OK;
+    }
+
+    bool accept_copy(HRESULT result, DWORD effect) {
+        if (!offering() || result != DRAGDROP_S_DROP || effect != DROPEFFECT_COPY ||
+            !released_ || !started_ || accepted_) {
+            finish(false);
+            return false;
+        }
+        delivery_deadline_ = GetTickCount64() + delivery_millis_;
+        accepted_ = true;
+        if (!check_(owner_, 3)) {
+            finish(false);
+            return false;
+        }
+        return true;
+    }
+
+    bool delivery_live() const {
+        return accepted_ && offering() && check_(owner_, 4);
+    }
+
+    HRESULT content(STGMEDIUM* medium) {
+        // A synchronous target cannot make the source wait inside Drop.
+        // Only an asynchronous operation retained after DoDragDrop can ask
+        // for the verified file. This callback runs on the dedicated STA.
+        if (!delivery_live() || stream_requested_) return STG_E_ACCESSDENIED;
+        stream_requested_ = true;
+        uint64_t bytes = 0;
+        if (!size_(owner_, &bytes) || !delivery_live()) {
+            finish(false);
+            return STG_E_ACCESSDENIED;
+        }
+        file_.Attach(new (std::nothrow) VirtualFile(
+            bytes, delivery_deadline_, this, read_piece, [](void*) {}));
+        if (!file_) {
+            finish(false);
+            return E_OUTOFMEMORY;
+        }
+        file_->admit_drop();
+        ComPtr<IStream> stream;
+        stream.Attach(new (std::nothrow) VerifiedFileStream(file_.Get()));
+        if (!stream || !file_->open_stream()) {
+            finish(false);
+            return E_FAIL;
+        }
+        *medium = {};
+        medium->tymed = TYMED_ISTREAM;
+        medium->pstm = stream.Detach();
+        return S_OK;
+    }
+
+    HRESULT end_operation(HRESULT result, DWORD effect) {
+        if (!owner_ || !started_) return E_UNEXPECTED;
+        const bool success = delivery_live() && result == S_OK && effect == DROPEFFECT_COPY;
+        finish(success);
+        return outcome_ == 1 ? S_OK : E_FAIL;
+    }
+
+    void finish(bool success) {
+        if (!owner_) return;
+        const bool fully_read = file_ && file_->close();
+        outcome_ = success && fully_read ? 1 : 2;
+        release_(std::exchange(owner_, nullptr));
+    }
+
+    int32_t outcome() const { return outcome_; }
+
+private:
+    ~DeferredFile() { finish(false); }
+
+    static bool read_piece(void* context, uint64_t offset, uint8_t* output, size_t count) {
+        auto* self = static_cast<DeferredFile*>(context);
+        return self->delivery_live() && self->read_(self->owner_, offset, output, count) &&
+               self->delivery_live();
+    }
+
+    volatile LONG refs_ = 1;
+    const ULONGLONG gesture_deadline_;
+    const uint32_t delivery_millis_;
+    ULONGLONG delivery_deadline_ = 0;
+    void* owner_;
+    const CheckDrag check_;
+    const VerifiedSize size_;
+    const ReadDropFile read_;
+    const ReleaseDropFile release_;
+    ComPtr<VirtualFile> file_;
+    bool async_ = true;
+    bool dragging_ = false;
+    bool released_ = false;
+    bool started_ = false;
+    bool accepted_ = false;
+    bool stream_requested_ = false;
+    int32_t outcome_ = 0;
+};
+
+class DataObject final : public IDataObject, public IDataObjectAsyncCapability {
 public:
     DataObject(HGLOBAL data, CLIPFORMAT format, ULONGLONG deadline,
                VirtualFile* file = nullptr, CLIPFORMAT stream_format = 0,
-               const void* control = nullptr, CheckDrag check = nullptr)
+               const void* control = nullptr, CheckDrag check = nullptr,
+               DeferredFile* deferred = nullptr)
         : data_(data), format_(format), deadline_(deadline), file_(file),
           stream_format_(stream_format), access_(check ? Access::Held : Access::Local),
-          control_(control), check_(check) {}
+          control_(control), check_(check), deferred_(deferred) {}
 
     void admit_content() {
         auto expected = Access::Held;
@@ -49,10 +229,13 @@ public:
             return E_POINTER;
         }
         *result = nullptr;
-        if (id != __uuidof(IUnknown) && id != __uuidof(IDataObject)) {
+        if (id == __uuidof(IDataObjectAsyncCapability) && deferred_) {
+            *result = static_cast<IDataObjectAsyncCapability*>(this);
+        } else if (id == __uuidof(IUnknown) || id == __uuidof(IDataObject)) {
+            *result = static_cast<IDataObject*>(this);
+        } else {
             return E_NOINTERFACE;
         }
-        *result = static_cast<IDataObject*>(this);
         AddRef();
         return S_OK;
     }
@@ -78,6 +261,9 @@ public:
             return result;
         }
         if (stream_request(request)) {
+            if (deferred_) {
+                return deferred_->content(medium);
+            }
             ComPtr<IStream> stream;
             stream.Attach(new (std::nothrow) VerifiedFileStream(file_.Get()));
             if (!stream) {
@@ -118,7 +304,8 @@ public:
             return E_POINTER;
         }
         const bool stream = stream_request(request);
-        if (expired(deadline_) || access_.load() == Access::Closed || (file_ && !file_->offering()) ||
+        if ((!deferred_ && expired(deadline_)) || (deferred_ && !deferred_->offering()) ||
+            access_.load() == Access::Closed || (file_ && !file_->offering()) ||
             (!stream && request->cfFormat != format_)) {
             return DV_E_FORMATETC;
         }
@@ -143,7 +330,7 @@ public:
             {format_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
             {stream_format_, nullptr, DVASPECT_CONTENT, 0, TYMED_ISTREAM},
         };
-        return SHCreateStdEnumFmtEtc(file_ ? 2 : 1, formats, result);
+        return SHCreateStdEnumFmtEtc(file_ || deferred_ ? 2 : 1, formats, result);
     }
 
     HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
@@ -161,12 +348,32 @@ public:
     HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
 
+    HRESULT STDMETHODCALLTYPE SetAsyncMode(BOOL enabled) override {
+        return deferred_ ? deferred_->set_async_mode(enabled) : E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE GetAsyncMode(BOOL* enabled) override {
+        if (!enabled) return E_POINTER;
+        *enabled = deferred_ ? deferred_->async_mode() : FALSE;
+        return deferred_ ? S_OK : E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE StartOperation(IBindCtx*) override {
+        return deferred_ ? deferred_->start_operation() : E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE InOperation(BOOL* active) override {
+        if (!active) return E_POINTER;
+        *active = deferred_ ? deferred_->in_operation() : FALSE;
+        return deferred_ ? S_OK : E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE EndOperation(HRESULT result, IBindCtx*, DWORD effect) override {
+        return deferred_ ? deferred_->end_operation(result, effect) : E_NOINTERFACE;
+    }
+
 private:
     enum class Access { Local, Held, Admitted, Read, Closed };
 
     ~DataObject() { GlobalFree(data_); }
     bool stream_request(const FORMATETC* request) const {
-        return file_ && request->cfFormat == stream_format_;
+        return (file_ || deferred_) && request->cfFormat == stream_format_;
     }
     volatile LONG refs_ = 1;
     HGLOBAL data_;
@@ -178,14 +385,16 @@ private:
     const DWORD owner_thread_ = GetCurrentThreadId();
     const void* const control_;
     const CheckDrag check_;
+    ComPtr<DeferredFile> deferred_;
 };
 
 class DropSource final : public IDropSource {
 public:
     explicit DropSource(ULONGLONG deadline, VirtualFile* file = nullptr,
                         const void* control = nullptr, CheckDrag check = nullptr,
-                        DataObject* content = nullptr)
-        : deadline_(deadline), file_(file), control_(control), check_(check), content_(content) {}
+                        DataObject* content = nullptr, DeferredFile* deferred = nullptr)
+        : deadline_(deadline), file_(file), control_(control), check_(check), content_(content),
+          deferred_(deferred) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
         if (!result) {
@@ -213,6 +422,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
+        if (deferred_) return deferred_->query_continue(escape, keys);
         const bool held = (keys & MK_LBUTTON) != 0;
         if (escape || expired(deadline_) || (check_ && !check_(control_, held ? 1 : 2))) {
             if (file_) {
@@ -246,6 +456,7 @@ private:
     const void* control_;
     CheckDrag check_;
     ComPtr<DataObject> content_;
+    ComPtr<DeferredFile> deferred_;
 };
 
 struct OleScope {
@@ -322,7 +533,11 @@ int32_t start_content_drag(
     return start_drag(allocation, format, deadline, nullptr, 0, control, check);
 }
 
-HGLOBAL file_descriptor(const uint16_t* name, size_t units, uint64_t bytes) {
+HGLOBAL file_descriptor(const uint16_t* name, size_t units, uint64_t bytes, bool size_known = true) {
+    if (!name || !units || units >= MAX_PATH) return nullptr;
+    for (size_t i = 0; i < units; ++i) {
+        if (!name[i] || name[i] == '/' || name[i] == '\\' || name[i] == ':') return nullptr;
+    }
     HGLOBAL allocation = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(FILEGROUPDESCRIPTORW));
     if (!allocation) {
         return nullptr;
@@ -334,7 +549,7 @@ HGLOBAL file_descriptor(const uint16_t* name, size_t units, uint64_t bytes) {
     }
     group->cItems = 1;
     auto& descriptor = group->fgd[0];
-    descriptor.dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_UNICODE;
+    descriptor.dwFlags = FD_ATTRIBUTES | FD_UNICODE | (size_known ? FD_FILESIZE : 0);
     descriptor.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
     descriptor.nFileSizeHigh = static_cast<DWORD>(bytes >> 32);
     descriptor.nFileSizeLow = static_cast<DWORD>(bytes);
@@ -343,6 +558,77 @@ HGLOBAL file_descriptor(const uint16_t* name, size_t units, uint64_t bytes) {
     return allocation;
 }
 } // namespace
+
+extern "C" int32_t linko_windows_deferred_file_drag(
+    const uint16_t* name, size_t units,
+    uint32_t gesture_millis, uint32_t delivery_millis, void* owner, CheckDrag check,
+    VerifiedSize size, ReadDropFile read, ReleaseDropFile release) {
+    if (!gesture_millis || gesture_millis > 60'000 || !delivery_millis ||
+        delivery_millis > 60'000 || !owner || !check || !size || !read || !release) {
+        if (owner && release) release(owner);
+        return E_INVALIDARG;
+    }
+    const auto deadline = GetTickCount64() + gesture_millis;
+    OleScope ole;
+    if (FAILED(ole.result)) {
+        release(owner);
+        return ole.result;
+    }
+    ComPtr<DeferredFile> deferred;
+    deferred.Attach(new (std::nothrow) DeferredFile(
+        deadline, delivery_millis, owner, check, size, read, release));
+    if (!deferred) {
+        release(owner);
+        return E_OUTOFMEMORY;
+    }
+    const auto descriptor_format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileGroupDescriptorW"));
+    const auto stream_format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileContents"));
+    // The approved basename is known, but the real size is still private.
+    HGLOBAL descriptor = file_descriptor(name, units, 0, false);
+    if (!descriptor || !descriptor_format || !stream_format) {
+        if (descriptor) GlobalFree(descriptor);
+        return E_FAIL;
+    }
+    ComPtr<IDataObject> data;
+    data.Attach(new (std::nothrow) DataObject(descriptor, descriptor_format, deadline,
+        nullptr, stream_format, nullptr, nullptr, deferred.Get()));
+    if (!data) {
+        GlobalFree(descriptor);
+        return E_OUTOFMEMORY;
+    }
+    ComPtr<IDropSource> source;
+    source.Attach(new (std::nothrow) DropSource(
+        deadline, nullptr, nullptr, nullptr, nullptr, deferred.Get()));
+    if (!source) return E_OUTOFMEMORY;
+    if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000) || !deferred->starting()) return 0;
+
+    DWORD effect = DROPEFFECT_NONE;
+    const HRESULT result = DoDragDrop(data.Get(), source.Get(), DROPEFFECT_COPY, &effect);
+    if (!deferred->accept_copy(result, effect)) {
+        return result == DRAGDROP_S_CANCEL ? 0 : FAILED(result) ? result : 2;
+    }
+    // Keep this STA alive while the asynchronous target calls GetData,
+    // reads its stream and calls EndOperation. The input lease and the GUI
+    // thread have already recovered by the time the file is authorized.
+    while (deferred->delivery_live() && !deferred->outcome()) {
+        const DWORD wait = MsgWaitForMultipleObjectsEx(
+            0, nullptr, 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (wait == WAIT_FAILED) break;
+        MSG message;
+        bool quit = false;
+        while (deferred->delivery_live() && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) {
+                quit = true;
+                break;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if (quit) break;
+    }
+    deferred->finish(false);
+    return deferred->outcome();
+}
 
 extern "C" int32_t linko_windows_verified_file_drag(
     const uint16_t* name, size_t units, uint64_t bytes, uint32_t millis, void* owner,
@@ -478,6 +764,159 @@ extern "C" int32_t linko_windows_file_stream_regression() {
         stream->Read(output, 1, &copied) != STG_E_ACCESSDENIED || copied != 0 || fixture.reads != 2 ||
         SUCCEEDED(data->GetData(&content, &medium)) || SUCCEEDED(data->GetData(&metadata, &medium))) {
         return 12;
+    }
+    return 0;
+}
+
+// Test the same COM interfaces used by an asynchronous shell target,
+// including the admission boundary between Drop and EndOperation.
+extern "C" int32_t linko_windows_deferred_copy_regression() {
+    OleScope ole;
+    if (FAILED(ole.result)) return 1;
+    const uint16_t path[] = {'.', '.', '/', 'x'};
+    const uint16_t truncated[] = {'x', 0, '.', 'z'};
+    if (file_descriptor(path, 4, 0, false) || file_descriptor(truncated, 4, 0, false))
+        return 20;
+    const auto descriptor_format =
+        static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileGroupDescriptorW"));
+    const auto stream_format =
+        static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileContents"));
+    if (!descriptor_format || !stream_format) return 2;
+    struct Fixture {
+        bool released = false;
+        bool started = false;
+        bool accepted = false;
+        bool current = true;
+        bool verified = false;
+        unsigned size_calls = 0;
+        unsigned read_calls = 0;
+        unsigned closes = 0;
+        unsigned release_checks = 0;
+    };
+    const auto check = [](const void* context, uint8_t phase) {
+        auto* f = const_cast<Fixture*>(static_cast<const Fixture*>(context));
+        if (!f->current) return false;
+        switch (phase) {
+        case 0: case 1: return !f->released && !f->accepted;
+        case 2:
+            // The physical Up can precede the worker's receipt.
+            return f->released && f->started && ++f->release_checks >= 2;
+        case 3:
+            if (!f->released || f->accepted) return false;
+            f->accepted = true;
+            return true;
+        case 4: return true;
+        case 5:
+            f->started = true;
+            return true;
+        default: return false;
+        }
+    };
+    const auto size = [](void* context, uint64_t* bytes) {
+        auto* f = static_cast<Fixture*>(context);
+        ++f->size_calls;
+        if (!f->accepted || !f->verified || !f->current) return false;
+        *bytes = 3;
+        return true;
+    };
+    const auto read = [](void* context, uint64_t offset, uint8_t* output, size_t count) {
+        auto* f = static_cast<Fixture*>(context);
+        ++f->read_calls;
+        constexpr uint8_t bytes[] = {12, 73, 95};
+        if (!f->accepted || !f->verified || !f->current ||
+            offset > sizeof(bytes) || count > sizeof(bytes) - offset) return false;
+        std::memcpy(output, bytes + offset, count);
+        return true;
+    };
+    const auto release = [](void* context) { ++static_cast<Fixture*>(context)->closes; };
+    enum class Case { Copy, Synchronous, Denied, Revoked, Move, Incomplete, Recovery };
+    for (auto scenario : {Case::Copy, Case::Synchronous, Case::Denied, Case::Revoked,
+                          Case::Move, Case::Incomplete, Case::Recovery}) {
+        Fixture fixture;
+        const auto deadline = GetTickCount64() + 10'000;
+        ComPtr<DeferredFile> deferred;
+        deferred.Attach(new DeferredFile(deadline, 10'000, &fixture, check, size, read, release));
+        const uint16_t name[] = {0x62a5, 0x544a, 0xd83d, 0xde00, '.', 't', 'a', 'r', '.', 'g', 'z'};
+        HGLOBAL descriptor = file_descriptor(name, sizeof(name) / sizeof(name[0]), 0, false);
+        if (!descriptor) return 3;
+        ComPtr<IDataObject> data;
+        data.Attach(new DataObject(descriptor, descriptor_format, deadline, nullptr,
+                                  stream_format, nullptr, nullptr, deferred.Get()));
+        ComPtr<IDataObjectAsyncCapability> async;
+        if (FAILED(data.As(&async))) return 4;
+        BOOL active = FALSE;
+        if (FAILED(async->GetAsyncMode(&active)) || !active ||
+            SUCCEEDED(async->StartOperation(nullptr))) return 5;
+        ComPtr<IDropSource> source;
+        source.Attach(new DropSource(deadline, nullptr, nullptr, nullptr, nullptr, deferred.Get()));
+        FORMATETC metadata{descriptor_format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        FORMATETC content{stream_format, nullptr, DVASPECT_CONTENT, 0, TYMED_ISTREAM};
+        STGMEDIUM medium{};
+        if (!deferred->starting() || FAILED(data->GetData(&metadata, &medium))) return 6;
+        auto* group = static_cast<FILEGROUPDESCRIPTORW*>(GlobalLock(medium.hGlobal));
+        const bool described = group && group->cItems == 1 &&
+            !(group->fgd[0].dwFlags & FD_FILESIZE) &&
+            std::wcscmp(group->fgd[0].cFileName, L"\u62a5\u544a\U0001f600.tar.gz") == 0;
+        if (group) GlobalUnlock(medium.hGlobal);
+        ReleaseStgMedium(&medium);
+        if (!described || source->QueryContinueDrag(FALSE, MK_LBUTTON) != S_OK ||
+            !fixture.started || data->GetData(&content, &medium) != STG_E_ACCESSDENIED)
+            return 7;
+        if (scenario == Case::Recovery) {
+            fixture.current = false;
+            if (source->QueryContinueDrag(FALSE, 0) != DRAGDROP_S_CANCEL ||
+                deferred->outcome() != 2 || fixture.closes != 1) return 8;
+            continue;
+        }
+        fixture.released = true;
+        if (source->QueryContinueDrag(FALSE, 0) != DRAGDROP_S_DROP ||
+            fixture.release_checks != 2) return 9;
+        if (scenario != Case::Synchronous) {
+            if (FAILED(async->StartOperation(nullptr)) ||
+                SUCCEEDED(async->StartOperation(nullptr)) ||
+                FAILED(async->InOperation(&active)) || !active) return 10;
+        }
+        // Even a target claiming asynchronous support may not render
+        // contents while the synchronous Drop call is still in progress.
+        if (data->GetData(&content, &medium) != STG_E_ACCESSDENIED ||
+            fixture.size_calls || fixture.read_calls) return 11;
+        const bool accepted = deferred->accept_copy(
+            DRAGDROP_S_DROP, scenario == Case::Move ? DROPEFFECT_MOVE : DROPEFFECT_COPY);
+        if (scenario == Case::Synchronous || scenario == Case::Move) {
+            if (accepted || fixture.accepted || deferred->outcome() != 2 ||
+                fixture.closes != 1) return 12;
+            continue;
+        }
+        if (!accepted || !fixture.accepted || fixture.size_calls || fixture.read_calls) return 13;
+        if (scenario == Case::Revoked) fixture.current = false;
+        fixture.verified = scenario != Case::Denied;
+        if (scenario == Case::Denied || scenario == Case::Revoked) {
+            if (SUCCEEDED(data->GetData(&content, &medium)) || fixture.read_calls ||
+                (scenario == Case::Revoked && fixture.size_calls)) return 14;
+            deferred->finish(false);
+            if (deferred->outcome() != 2 || fixture.closes != 1) return 15;
+            continue;
+        }
+        if (FAILED(data->GetData(&content, &medium)) || fixture.size_calls != 1) return 16;
+        ComPtr<IStream> stream;
+        stream.Attach(medium.pstm);
+        if (data->GetData(&content, &medium) != STG_E_ACCESSDENIED || fixture.size_calls != 1)
+            return 17;
+        uint8_t output[3]{};
+        ULONG copied = 0;
+        const ULONG requested = scenario == Case::Copy ? 3 : 1;
+        if (stream->Read(output, requested, &copied) != S_OK || copied != requested ||
+            output[0] != 12 || fixture.read_calls != 1) return 18;
+        const auto result = async->EndOperation(S_OK, nullptr, DROPEFFECT_COPY);
+        if (scenario == Case::Copy) {
+            if (FAILED(result) || deferred->outcome() != 1 ||
+                output[1] != 73 || output[2] != 95) return 19;
+        } else if (SUCCEEDED(result) || deferred->outcome() != 2) return 20;
+        LARGE_INTEGER zero{};
+        if (fixture.closes != 1 || SUCCEEDED(async->EndOperation(S_OK, nullptr, DROPEFFECT_COPY)) ||
+            FAILED(stream->Seek(zero, STREAM_SEEK_SET, nullptr)) ||
+            stream->Read(output, 1, &copied) != STG_E_ACCESSDENIED ||
+            copied != 0 || fixture.read_calls != 1) return 21;
     }
     return 0;
 }

@@ -1,12 +1,16 @@
 //! Native OLE copy drag on the local UI owner, never an input callback.
 use crate::copy_drag::{drag_millis, validate_png, validate_text};
+use crate::deferred_drop::{DeferredDrop, DeferredOutcome};
 use anyhow::{ensure, Context, Result};
 use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        mpsc::{self, SyncSender},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -18,6 +22,17 @@ type CheckDrag = extern "C" fn(*const c_void, u8) -> bool;
 type DragControl<'a> = &'a dyn Fn(u8) -> bool;
 
 extern "C" {
+    fn linko_windows_deferred_file_drag(
+        name: *const u16,
+        units: usize,
+        gesture_millis: u32,
+        delivery_millis: u32,
+        context: *mut c_void,
+        check: CheckDrag,
+        size: extern "C" fn(*mut c_void, *mut u64) -> bool,
+        read: ReadDropFile,
+        destroy: ReleaseDropFile,
+    ) -> i32;
     fn linko_windows_copy_drag(path: *const u16, units: usize, millis: u32) -> i32;
     fn linko_windows_verified_file_drag(
         name: *const u16,
@@ -44,6 +59,129 @@ extern "C" {
         control: *const c_void,
         check: Option<CheckDrag>,
     ) -> i32;
+}
+
+/// The dedicated OLE apartment owns both the gesture and the later asynchronous
+/// copy. Its message loop and file wait cannot stop the application's UI or KVM.
+pub struct DeferredDrag {
+    ticket: DeferredDrop,
+    result: Arc<Mutex<Option<DeferredOutcome>>>,
+}
+
+impl DeferredDrag {
+    pub fn start(ticket: DeferredDrop, name: &str) -> Result<Self> {
+        ensure!(
+            peerglide_transfer::valid_name(name),
+            "invalid native drop name"
+        );
+        let units: Vec<_> = name.encode_utf16().collect();
+        let result = Arc::new(Mutex::new(None));
+        let reply = result.clone();
+        let worker_ticket = ticket.clone();
+        std::thread::Builder::new()
+            .name("linko-ole-deferred-file".into())
+            .spawn(move || {
+                let outcome = match worker_ticket.limits() {
+                    Ok((gesture, delivery)) => {
+                        let context = Box::into_raw(Box::new(worker_ticket)).cast();
+                        // SAFETY: the native STA owns this box until the
+                        // asynchronous operation ends, including failed startup.
+                        let native = unsafe {
+                            linko_windows_deferred_file_drag(
+                                units.as_ptr(),
+                                units.len(),
+                                gesture,
+                                delivery,
+                                context,
+                                deferred_check,
+                                deferred_size,
+                                deferred_read,
+                                deferred_destroy,
+                            )
+                        };
+                        match native {
+                            0 => DeferredOutcome::Cancelled,
+                            1 => DeferredOutcome::Copied,
+                            _ => DeferredOutcome::Unknown,
+                        }
+                    }
+                    Err(_) => DeferredOutcome::Cancelled,
+                };
+                if let Ok(mut reply) = reply.lock() {
+                    *reply = Some(outcome);
+                }
+            })?;
+        Ok(Self { ticket, result })
+    }
+
+    pub fn started(&self) -> bool {
+        self.ticket.started()
+    }
+
+    pub fn outcome(&self) -> Option<DeferredOutcome> {
+        *self.result.lock().ok()?
+    }
+}
+
+impl Drop for DeferredDrag {
+    fn drop(&mut self) {
+        self.ticket.cancel();
+    }
+}
+
+extern "C" fn deferred_check(context: *const c_void, phase: u8) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the native STA keeps the boxed ticket until the operation
+        // and all calls using the data object have finished.
+        unsafe { context.cast::<DeferredDrop>().as_ref() }
+            .is_some_and(|ticket| ticket.native_check(phase))
+    }))
+    .unwrap_or(false)
+}
+
+extern "C" fn deferred_size(context: *mut c_void, output: *mut u64) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ticket) = (unsafe { context.cast::<DeferredDrop>().as_ref() }) else {
+            return false;
+        };
+        let Some(output) = (unsafe { output.as_mut() }) else {
+            return false;
+        };
+        let Some(size) = ticket.size() else {
+            return false;
+        };
+        *output = size;
+        true
+    }))
+    .unwrap_or(false)
+}
+
+extern "C" fn deferred_read(
+    context: *mut c_void,
+    offset: u64,
+    output: *mut u8,
+    length: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if output.is_null() || length > READ_PIECE {
+            return false;
+        }
+        let Some(ticket) = (unsafe { context.cast::<DeferredDrop>().as_ref() }) else {
+            return false;
+        };
+        // SAFETY: the data object supplies a writable bounded buffer valid
+        // for this call, and serializes all use of shared native state.
+        let output = unsafe { std::slice::from_raw_parts_mut(output, length) };
+        ticket.read(offset, output)
+    }))
+    .unwrap_or(false)
+}
+
+extern "C" fn deferred_destroy(context: *mut c_void) {
+    // SAFETY: the native operation consumed its owned box exactly once.
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(context.cast::<DeferredDrop>()));
+    }));
 }
 
 struct ReadRequest {
@@ -290,8 +428,15 @@ mod tests {
     use super::*;
 
     extern "C" {
+        fn linko_windows_deferred_copy_regression() -> i32;
         fn linko_windows_file_stream_regression() -> i32;
         fn linko_windows_guarded_copy_regression() -> i32;
+    }
+
+    #[test]
+    fn deferred_ole_copy_requires_async_admission_and_retires_the_stream() {
+        // SAFETY: the fixture exercises the deferred source with in-memory data.
+        assert_eq!(unsafe { linko_windows_deferred_copy_regression() }, 0);
     }
 
     #[test]

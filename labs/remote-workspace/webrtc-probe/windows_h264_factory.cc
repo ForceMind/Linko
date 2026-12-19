@@ -32,7 +32,12 @@
 
 using Microsoft::WRL::ComPtr;
 namespace {
-#ifdef LINKO_LIVE_VIEW
+#ifdef LINKO_HD
+constexpr int kWidth = 1920;
+constexpr int kHeight = 1080;
+constexpr int kLevel = 40;
+constexpr auto kProfile = "42e028";
+#elif defined(LINKO_LIVE_VIEW)
 constexpr int kWidth = 640;
 constexpr int kHeight = 480;
 constexpr int kLevel = 31;
@@ -44,6 +49,7 @@ constexpr int kLevel = 13;
 constexpr auto kProfile = "42c00d";
 #endif
 constexpr DWORD kPixels = kWidth * kHeight * 3 / 2;
+constexpr DWORD kMaxAccessUnit = kWidth == 1920 ? 1024 * 1024 : 128 * 1024;
 constexpr LONGLONG kDuration = 10'000'000 / 30;
 std::atomic<unsigned> encodedFrames{0};
 std::atomic<unsigned> decodedFrames{0};
@@ -120,9 +126,9 @@ HRESULT CopyBytes(IMFSample* sample, std::vector<BYTE>& bytes, DWORD decodedSize
     BYTE* data{};
     DWORD size{};
     MF_TRY(buffer->Lock(&data, nullptr, &size));
-    // Only compressed access units have a 128 KiB limit. The decoder may
+    // Only compressed access units use the profile-specific limit. The decoder may
     // allocate trailing padding; copy just the validated NV12 planes.
-    if (decodedSize ? size >= decodedSize : (size > 0 && size <= 128 * 1024)) {
+    if (decodedSize ? size >= decodedSize : (size > 0 && size <= kMaxAccessUnit)) {
         const std::span<const BYTE> source(data, decodedSize ? decodedSize : size);
         bytes.assign(source.begin(), source.end());
     }
@@ -231,7 +237,7 @@ class MfEncoder final : public webrtc::VideoEncoder {
         MF_TRY(controls->SetValue(&CODECAPI_AVEncNumWorkerThreads, &value));
         ComPtr<IMFMediaType> output;
         MF_TRY(MediaType(MFVideoFormat_H264, output));
-        MF_TRY(output->SetUINT32(MF_MT_AVG_BITRATE, 500'000));
+        MF_TRY(output->SetUINT32(MF_MT_AVG_BITRATE, kWidth == 1920 ? 5'000'000 : 500'000));
         MF_TRY(output->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base));
         MF_TRY(output->SetUINT32(MF_MT_MPEG2_LEVEL, kLevel));
         MF_TRY(transform_->SetOutputType(0, output.Get(), 0));
@@ -343,7 +349,7 @@ class MfDecoder final : public webrtc::VideoDecoder {
     int32_t Decode(const webrtc::EncodedImage& image, int64_t) override {
         ComScope com;
         if (!com.valid() || !transform_ || !callback_) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-        if (!image.size() || image.size() > 128 * 1024 || pending_.size() >= 4)
+        if (!image.size() || image.size() > kMaxAccessUnit || pending_.size() >= 4)
             return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
         return SUCCEEDED(Submit(image)) ? WEBRTC_VIDEO_CODEC_OK : WEBRTC_VIDEO_CODEC_ERROR;
     }
@@ -403,15 +409,29 @@ class MfDecoder final : public webrtc::VideoDecoder {
             MF_TRY(transform_->GetOutputCurrentType(0, &type));
             UINT32 actualWidth{}, actualHeight{};
             MF_TRY(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &actualWidth, &actualHeight));
-            if (actualWidth != kWidth || actualHeight != kHeight) return E_INVALIDARG;
+            if (actualWidth != kWidth) return E_INVALIDARG;
+            if (actualHeight != kHeight) {
+                // Media Foundation can pad 1080 visible lines to 68 macroblock rows.
+                if (kHeight != 1080 || actualHeight != 1088) return E_INVALIDARG;
+                MFVideoArea area{};
+                UINT32 length{};
+                auto hr = type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                                        reinterpret_cast<UINT8*>(&area), sizeof(area), &length);
+                if (hr == MF_E_ATTRIBUTENOTFOUND)
+                    hr = type->GetBlob(MF_MT_GEOMETRIC_APERTURE,
+                                       reinterpret_cast<UINT8*>(&area), sizeof(area), &length);
+                if (FAILED(hr) || length != sizeof(area) || area.OffsetX.value ||
+                    area.OffsetX.fract || area.OffsetY.value || area.OffsetY.fract ||
+                    area.Area.cx != kWidth || area.Area.cy != kHeight) return E_INVALIDARG;
+            }
             const UINT32 stride = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, kWidth);
             if (stride < kWidth || stride > 4096 || stride % 2) return E_INVALIDARG;
             std::vector<BYTE> bytes;
-            MF_TRY(CopyBytes(output.Get(), bytes, stride * kHeight * 3 / 2));
+            MF_TRY(CopyBytes(output.Get(), bytes, stride * actualHeight * 3 / 2));
             const std::span<const BYTE> nv12(bytes);
             auto pixels = webrtc::I420Buffer::Create(kWidth, kHeight);
             if (libyuv::NV12ToI420(nv12.data(), stride,
-                  nv12.subspan(stride * kHeight).data(), stride, pixels->MutableDataY(),
+                  nv12.subspan(stride * actualHeight).data(), stride, pixels->MutableDataY(),
                   pixels->StrideY(), pixels->MutableDataU(), pixels->StrideU(),
                   pixels->MutableDataV(), pixels->StrideV(), kWidth, kHeight)) return E_FAIL;
             auto frame = webrtc::VideoFrame::Builder().set_video_frame_buffer(pixels)

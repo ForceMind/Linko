@@ -5,6 +5,9 @@ use anyhow::{ensure, Context};
 use input_diagnostics::ReceiveLoopPhase;
 use std::cell::Cell;
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut, sync::Mutex};
+mod display_query;
+mod display_watch;
+pub(super) use display_watch::DisplayWatch;
 type Ref = *mut c_void;
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -39,7 +42,6 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> Rect;
-    fn CGDisplayIsActive(display: u32) -> i32;
     fn CGGetActiveDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayRotation(display: u32) -> f64;
     fn CGDisplayCopyDisplayMode(display: u32) -> Ref;
@@ -101,8 +103,11 @@ extern "C" {
 const MAX_ACTIVE_DISPLAYS: usize = 64;
 
 fn active_display_ids() -> Result<Vec<u32>> {
+    Ok(active_ids_in(&mut [0; MAX_ACTIVE_DISPLAYS + 1])?.to_vec())
+}
+
+fn active_ids_in(ids: &mut [u32; MAX_ACTIVE_DISPLAYS + 1]) -> Result<&[u32]> {
     // One extra element detects a truncated list instead of accepting a partial desktop.
-    let mut ids = [0; MAX_ACTIVE_DISPLAYS + 1];
     let mut count = 0;
     // SAFETY: ids has room for the requested capacity and count is writable.
     let result = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
@@ -112,7 +117,7 @@ fn active_display_ids() -> Result<Vec<u32>> {
         (1..=MAX_ACTIVE_DISPLAYS).contains(&count),
         "macOS display count outside the snapshot limit"
     );
-    Ok(ids[..count].to_vec())
+    Ok(&ids[..count])
 }
 
 fn display_metrics(
@@ -461,9 +466,15 @@ pub(super) fn capture_receiving(
         move |stop| unsafe {
             let receive_gate = gate.clone();
             let mut source_health = SourceHealth::new();
+            let display_watch = gate
+                .0
+                .receive_display
+                .get()
+                .and_then(|selection| DisplayWatch::register(selection.target.display().id));
             let mut backend = NativeReceiveBackend {
                 gate: gate.clone(),
                 observation: source_health.observation,
+                display_watch,
             };
             let mask = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
                 .iter()
@@ -847,12 +858,13 @@ fn commit_created<T>(
     Ok(event)
 }
 pub fn pointer(x: f64, y: f64) -> Result<()> {
-    receive_pointer(x, y)
+    receive_pointer(x, y, || true)
         .map_err(|error| anyhow::anyhow!("native pointer request failed: {error:?}"))
 }
 pub(super) fn receive_pointer(
     x: f64,
     y: f64,
+    still_current: impl FnOnce() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
     if !(ReceivePoint { x, y }).valid() {
@@ -866,28 +878,96 @@ pub(super) fn receive_pointer(
             x: b.origin.x + x * (b.size.width - 1.0),
             y: b.origin.y + y * (b.size.height - 1.0),
         },
+        still_current,
         #[cfg(test)]
         started,
     )
+}
+
+#[cfg(test)]
+fn timed_display_call<T>(
+    probe: Option<&crate::mouse_handoff_probe::Probe>,
+    index: usize,
+    call: impl FnOnce() -> T,
+) -> T {
+    let Some(probe) = probe else {
+        return call();
+    };
+    probe
+        .display_call
+        .store(index as u64 + 1, Ordering::Release);
+    let start = std::time::Instant::now();
+    let value = call();
+    let us = start.elapsed().as_micros() as u64;
+    probe.display_call.store(0, Ordering::Release);
+    if index == 0 {
+        probe.active_queries.fetch_add(1, Ordering::Relaxed);
+    }
+    probe.display_last_us[index].store(us, Ordering::Relaxed);
+    probe.display_max_us[index].fetch_max(us, Ordering::Relaxed);
+    if index == 2 {
+        probe.display_checks.fetch_add(1, Ordering::Relaxed);
+    }
+    value
 }
 
 pub(super) fn receive_on_display(
     expected: display_layout::Display,
     _desktop: display_layout::Bounds,
     placement: display_layout::Placement,
+    isolated: bool,
+    motion: Option<(&DisplayWatch, CaptureEpoch)>,
+    mut still_current: impl FnMut() -> bool,
+) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
+    loop {
+        let sample = motion
+            .map(|(watch, epoch)| watch.begin(expected.id, epoch))
+            .transpose()?;
+        let mut expired = false;
+        let result = checked_display_post(expected, placement, sample, isolated, || {
+            expired = sample.is_some_and(|s| s.expired());
+            !expired && still_current()
+        });
+        if expired {
+            // The previous sample was consumed by begin. Retry once with a
+            // synchronous check, still against the original command deadline.
+            continue;
+        }
+        result?;
+        if let (Some((watch, _)), Some(sample)) = (motion, sample) {
+            watch.remember(sample);
+        }
+        return Ok(());
+    }
+}
+
+fn checked_display_post(
+    expected: display_layout::Display,
+    placement: display_layout::Placement,
+    sample: Option<display_watch::Sample>,
+    isolated: bool,
+    mut still_current: impl FnMut() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
     let id = u32::try_from(expected.id.0).map_err(|_| NativeFailure::TargetLost)?;
     #[cfg(test)]
     let started = std::time::Instant::now();
-    // SAFETY: CoreGraphics checks the scalar ID, and the pointer coordinates
-    // are only sent if the selected monitor still occupies that region.
-    let (rect, rotation) = unsafe {
-        if CGDisplayIsActive(id) == 0 {
-            return Err(NativeFailure::TargetLost);
-        }
-        (CGDisplayBounds(id), CGDisplayRotation(id))
+    let query = display_query::Query::new(id, sample.is_some_and(|s| s.reused));
+    let (rect, rotation) = if isolated {
+        query.wait(&mut still_current)?
+    } else {
+        // Local source return must never queue behind a stalled remote query.
+        query.read()?
     };
+    #[cfg(test)]
+    if STATE.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|s| s.gate.0.mouse_handoff_probe.get())
+            .is_some_and(|p| p.replay_slow_display.swap(false, Ordering::AcqRel))
+    }) {
+        // Keep the original after-query stall to exercise the final post guard.
+        std::thread::sleep(std::time::Duration::from_millis(398));
+    }
     let actual = display_layout::Bounds {
         left: rect.origin.x,
         top: rect.origin.y,
@@ -908,6 +988,7 @@ pub(super) fn receive_on_display(
             x: placement.desktop_x,
             y: placement.desktop_y,
         },
+        || sample.is_none_or(|s| s.unchanged()) && still_current(),
         #[cfg(test)]
         started,
     )
@@ -915,6 +996,7 @@ pub(super) fn receive_on_display(
 
 fn receive_global_pointer(
     point: Point,
+    still_current: impl FnOnce() -> bool,
     #[cfg(test)] started: std::time::Instant,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
@@ -937,6 +1019,11 @@ fn receive_global_pointer(
         let modifiers = MODIFIERS
             .lock()
             .map_err(|_| NativeFailure::BeforeSubmission)?;
+        // CoreGraphics can stall past cancellation. Do not publish a tap ordinal
+        // or post a late event even if the display itself still matches.
+        if !still_current() {
+            return Err(NativeFailure::BeforeSubmission);
+        }
         let tag = STATE.with_borrow(|state| {
             let Some(state) = state else {
                 return Ok(TAG);
@@ -964,6 +1051,7 @@ fn receive_global_pointer(
                 let Some(probe) = gate.and_then(|g| g.0.mouse_handoff_probe.get()) else {
                     return;
                 };
+                probe.pointer_posts.fetch_add(1, Ordering::Relaxed);
                 for (index, pair) in times.windows(2).enumerate() {
                     let elapsed = pair[1].duration_since(pair[0]).as_micros() as u64;
                     probe.pointer_max_us[index].fetch_max(elapsed, Ordering::Relaxed);
@@ -1409,6 +1497,96 @@ mod tests {
                 .await
                 .with_context(|| format!("macOS handoff mapped={mapped}"))?;
         }
+        replay_slow_display().await
+    }
+
+    async fn replay_slow_display() -> Result<()> {
+        let gate = CaptureGate::default();
+        let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
+        gate.0.pointer_stop.store(true, Ordering::Relaxed);
+        assert!(gate.0.mouse_handoff_probe.set(probe.clone()).is_ok());
+        let (events, _received) = capture_event_channel();
+        let mut session = capture_with_gate(
+            events,
+            input_capabilities(),
+            None,
+            Some(Arc::new(ReceiveDisplay::select((0.0, 0.0))?)),
+            gate,
+        )?;
+        let mut driver = session.take_receive_driver()?.context("missing driver")?;
+        let epoch = driver.begin().await?;
+        let point = ReceivePoint { x: 0.5, y: 0.5 };
+        probe.replay_slow_display.store(true, Ordering::Release);
+        let result = driver.pointer(epoch, point).await;
+        ensure!(result == Err(ReceiveError::Timeout), "replay: {result:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while driver.snapshot(epoch) != ReceiveSnapshot::Retired {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+        })
+        .await?;
+        ensure!(!probe.replay_slow_display.load(Ordering::Acquire));
+        let posts = probe.pointer_posts.load(Ordering::Relaxed);
+        ensure!(posts == 0, "398ms replay: late pointer posts={posts}");
+        let blocked = driver.begin().await?;
+        let control = driver.control();
+        probe.hold_query.store(true, Ordering::Release);
+        let started = std::time::Instant::now();
+        let cancel = async {
+            while !probe.query_waiting.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            control.request_recovery(blocked)
+        };
+        let (result, cancelled) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(driver.pointer(blocked, point), cancel)
+        })
+        .await?;
+        ensure!(cancelled && result == Err(ReceiveError::Stale));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while driver.snapshot(blocked) != ReceiveSnapshot::Retired {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        ensure!(probe.query_waiting.load(Ordering::Acquire));
+        ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 0);
+        let elapsed = started.elapsed();
+        // Hold the same reader through one queued and one backpressured
+        // command. Neither may inherit the prior result or poison recovery.
+        for _ in 0..2 {
+            let waiting = driver.begin().await?;
+            let result = driver.pointer(waiting, point).await;
+            ensure!(matches!(
+                result,
+                Err(ReceiveError::Stale | ReceiveError::Timeout)
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while driver.snapshot(waiting) != ReceiveSnapshot::Retired {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await?;
+            ensure!(probe.query_waiting.load(Ordering::Acquire));
+            ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 0);
+        }
+        probe.hold_query.store(false, Ordering::Release);
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            format!("macOS blocked query: retired={elapsed:?} expired=2 posts=0\n").as_bytes(),
+        )?;
+        let fresh = driver.begin().await?;
+        ensure!(fresh != epoch);
+        ensure!(fresh != blocked);
+        ensure!(driver.pointer(fresh, point).await? == ReceiveAck::Submitted);
+        driver.stop_pointer(fresh).await?;
+        ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 1);
+        driver.release(fresh, None).await?;
+        session.shutdown()?;
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            b"macOS 398ms replay: timeout, no late post, retired, fresh tap receipt passed\n",
+        )?;
         Ok(())
     }
 
@@ -1448,6 +1626,33 @@ mod tests {
             .await;
             result.with_context(|| format!("renewal round {round}"))?;
         }
+        Ok(())
+    }
+
+    async fn mapped_handoffs(driver: &mut ReceiveDriver, observer: &CaptureGate) -> Result<()> {
+        let epoch = driver.begin().await?;
+        let tap = observer.0.pointer_receipt.get().context("missing tap")?;
+        for round in 0..4 {
+            for step in 0..30 {
+                if step % 10 == 0 {
+                    ensure!(driver.heartbeat(epoch));
+                }
+                let x = if step % 2 == 0 { 0.51 } else { 0.49 };
+                let ack = driver
+                    .pointer(epoch, ReceivePoint { x, y: 0.5 })
+                    .await
+                    .with_context(|| format!("mapped burst {round} step {step}"))?;
+                ensure!(ack == ReceiveAck::Submitted);
+                tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+            }
+            let receipt = tap.latest(epoch).context("missing burst receipt")?;
+            driver.stop_pointer(epoch).await?;
+            ensure!(tap.observed(receipt));
+            ensure!(driver.heartbeat(epoch));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            driver.resume_pointer(epoch).await?;
+        }
+        ensure!(driver.release(epoch, None).await? != ReceiveAck::RecoveryRequired);
         Ok(())
     }
 
@@ -1533,7 +1738,7 @@ mod tests {
                 format!("macOS first move receipts: mapped={mapped} rounds=16\n").as_bytes(),
             )?;
             if mapped {
-                return Ok(());
+                return mapped_handoffs(&mut driver, &observer).await;
             }
             crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
                 unsafe {
@@ -1555,7 +1760,31 @@ mod tests {
             .await
         }
         .await;
+        let pending = probe.display_call.load(Ordering::Acquire);
         let shutdown = session.shutdown();
+        if mapped {
+            let peaks = probe.display_max_us.each_ref();
+            let max = peaks.map(|v| v.load(Ordering::Relaxed));
+            let stages = probe.display_last_us.each_ref();
+            let last = stages.map(|v| v.load(Ordering::Relaxed));
+            let calls = probe.display_checks.load(Ordering::Relaxed);
+            let active = probe.active_queries.load(Ordering::Relaxed);
+            let names = [
+                "none",
+                "CGGetActiveDisplayList",
+                "CGDisplayBounds",
+                "CGDisplayRotation",
+            ];
+            let pending = names[pending as usize];
+            std::io::Write::write_all(
+                &mut std::io::stdout().lock(),
+                format!("macOS display checks={calls} active_queries={active} pending={pending} list_bounds_rotation_max_us={max:?} last_us={last:?}\n").as_bytes(),
+            )?;
+            if result.is_ok() {
+                ensure!(calls >= 139, "missing mapped display checks");
+                ensure!(active >= 22 && active < calls, "mapped query reuse missing");
+            }
+        }
         if result.is_err() {
             let stages = probe.pointer_last_us.each_ref();
             let last = stages.map(|v| v.load(Ordering::Relaxed));

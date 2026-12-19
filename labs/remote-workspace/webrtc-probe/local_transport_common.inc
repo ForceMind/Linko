@@ -1,7 +1,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#if defined(__APPLE__) && defined(LINKO_HD)
+#include <array>
+#include <compression.h>
+#include <condition_variable>
+#endif
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -31,6 +37,10 @@
 #include "api/environment/environment_factory.h"
 #include "api/jsep.h"
 #include "api/make_ref_counted.h"
+#ifdef LINKO_HD
+#include "api/stats/rtc_stats_report.h"
+#include "api/stats/rtcstats_objects.h"
+#endif
 #include "api/media_stream_interface.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtp_receiver_interface.h"
@@ -62,8 +72,13 @@ using Clock = std::chrono::steady_clock;
 using Peer = webrtc::PeerConnectionInterface;
 
 #ifdef LINKO_LIVE_VIEW
+#ifdef LINKO_HD
+constexpr int kWidth = 1920;
+constexpr int kHeight = 1080;
+#else
 constexpr int kWidth = 640;
 constexpr int kHeight = 480;
+#endif
 // Set once via the inherited pipe before starting WebRTC threads.
 uint32_t local_address = 0x7f000001u;
 #else
@@ -140,8 +155,17 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
             if (retired_) {
                 return;
             }
+#if defined(__APPLE__) && defined(LINKO_HD)
+            // VideoToolbox can deliver several frames before the consumer wakes.
+            // Retain at most three references and evict the oldest on overload.
+            if (count_ == slots_.size()) Pop();
+            slots_[(head_ + count_++) % slots_.size()] =
+                {frame.video_frame_buffer(), Clock::now()};
+            ready_.notify_one();
+#else
             latest_ = frame.video_frame_buffer();
             arrived_ = Clock::now();
+#endif
             return;
         }
         auto pixels = frame.video_frame_buffer()->ToI420ForInspection();
@@ -159,15 +183,37 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
     void Retire() {
         std::lock_guard lock(mutex_);
         retired_ = true;
+#if defined(__APPLE__) && defined(LINKO_HD)
+        while (count_) Pop();
+        ready_.notify_all();
+#else
         latest_ = nullptr;
+#endif
     }
 
     bool HasPendingFrame() {
         std::lock_guard lock(mutex_);
+#if defined(__APPLE__) && defined(LINKO_HD)
+        return count_ != 0;
+#else
         return latest_ != nullptr;
+#endif
     }
 
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> Take(Clock::time_point& received_at) {
+#if defined(__APPLE__) && defined(LINKO_HD)
+        std::unique_lock lock(mutex_);
+        ready_.wait_for(lock, 30ms, [this] { return retired_ || count_; });
+        while (count_) {
+            auto item = std::move(slots_[head_]);
+            Pop();
+            if (Clock::now() - item.second < 100ms) {
+                received_at = item.second;
+                return std::move(item.first);
+            }
+        }
+        return nullptr;
+#else
         std::lock_guard lock(mutex_);
         if (latest_ && Clock::now() - arrived_ >= 2s) {
             latest_ = nullptr;
@@ -176,6 +222,7 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
             received_at = arrived_;
         }
         return std::exchange(latest_, nullptr);
+#endif
     }
 
  private:
@@ -183,8 +230,21 @@ class FrameSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
     bool keep_pixels_;
     std::atomic<unsigned> matches_{0};
     std::mutex mutex_;
+#if defined(__APPLE__) && defined(LINKO_HD)
+    std::condition_variable ready_;
+    using Slot = std::pair<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, Clock::time_point>;
+    std::array<Slot, 3> slots_{};
+    size_t head_ = 0;
+    size_t count_ = 0;
+    void Pop() {
+        slots_[head_] = Slot{};
+        head_ = (head_ + 1) % slots_.size();
+        --count_;
+    }
+#else
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_;
     Clock::time_point arrived_;
+#endif
     bool retired_ = false;
 };
 
@@ -340,7 +400,15 @@ std::optional<ViewingDescription> ReadViewingDescription(
                      })) {
         return std::nullopt;
     }
-#if defined(LINKO_RW04_MF_H264) && defined(LINKO_LIVE_VIEW)
+#ifdef LINKO_HD
+    if (!std::any_of(video->codecs().begin(), video->codecs().end(), [](const auto& codec) {
+            const auto profile = codec.params.find("profile-level-id");
+            const auto mode = codec.params.find("packetization-mode");
+            return codec.name == "H264" && codec.clockrate == 90000 &&
+                   profile != codec.params.end() && profile->second == "42e028" &&
+                   mode != codec.params.end() && mode->second == "1";
+        })) return std::nullopt;
+#elif defined(LINKO_RW04_MF_H264) && defined(LINKO_LIVE_VIEW)
     if (!std::any_of(video->codecs().begin(), video->codecs().end(), [](const auto& codec) {
             if (codec.name != "H264") return false;
             const auto profile = webrtc::ParseSdpForH264ProfileLevelId(codec.params);
@@ -690,12 +758,67 @@ std::string IceUser(const std::string& sdp) {
     return sdp.substr(start, sdp.find_first_of("\r\n", start) - start);
 }
 
+#ifdef LINKO_HD
+class FrameCounts : public webrtc::RTCStatsCollectorCallback {
+ public:
+    unsigned pipe_frames = 0;
+    void OnStatsDelivered(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& report) override {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        for (const auto* stats : report->GetStatsOfType<webrtc::RTCOutboundRtpStreamStats>()) {
+            if (pipe_frames) {
+                std::fprintf(stderr, "Motion tx ms=%lld input=%u encoded=%u sent=%u\n",
+                             static_cast<long long>(ms), pipe_frames,
+                             stats->frames_encoded.value_or(0), stats->frames_sent.value_or(0));
+                continue;
+            }
+            std::fprintf(stderr, "HD counts encoded=%u sent=%u encode_ms=%.1f\n",
+                         stats->frames_encoded.value_or(0), stats->frames_sent.value_or(0),
+                         stats->total_encode_time.value_or(0) * 1000);
+        }
+        for (const auto* stats : report->GetStatsOfType<webrtc::RTCInboundRtpStreamStats>()) {
+            if (pipe_frames) {
+                std::fprintf(stderr, "Motion rx ms=%lld received=%u decoded=%u dropped=%u output=%u\n",
+                             static_cast<long long>(ms), stats->frames_received.value_or(0),
+                             stats->frames_decoded.value_or(0), stats->frames_dropped.value_or(0), pipe_frames);
+                continue;
+            }
+            std::fprintf(stderr, "HD counts received=%u decoded=%u dropped=%u decode_ms=%.1f\n",
+                         stats->frames_received.value_or(0), stats->frames_decoded.value_or(0),
+                         stats->frames_dropped.value_or(0), stats->total_decode_time.value_or(0) * 1000);
+        }
+        done.set_value();
+    }
+    std::promise<void> done;
+};
+#endif
+
 #ifdef LINKO_LIVE_VIEW
 int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
     std::vector<uint8_t> frame(kWidth * kHeight * 4);
+#if defined(__APPLE__) && defined(LINKO_HD)
+    std::vector<uint8_t> packed(frame.size());
+    std::vector<uint8_t> scratch(source ? compression_decode_scratch_buffer_size(COMPRESSION_LZ4)
+                                        : compression_encode_scratch_buffer_size(COMPRESSION_LZ4));
+#endif
     auto deadline = Clock::now() + 8s;
+#if defined(__APPLE__) && defined(LINKO_HD)
+    const bool measure = std::getenv("LINKO_MOTION_COUNTS") != nullptr;
+    auto report_at = Clock::now();
+    unsigned transferred = 0;
+#endif
     while (!endpoint.observer.invalid() && Clock::now() < deadline) {
         if (source) {
+#if defined(__APPLE__) && defined(LINKO_HD)
+            uint32_t length = 0;
+            if (std::fread(&length, sizeof(length), 1, stdin) != 1) break;
+            if (!length || length > frame.size()) return 46;
+            if (length < frame.size()) {
+                if (std::fread(packed.data(), 1, length, stdin) != length ||
+                    compression_decode_buffer(frame.data(), frame.size(), packed.data(), length,
+                                              scratch.data(), COMPRESSION_LZ4) != frame.size()) return 47;
+            } else
+#endif
             if (std::fread(frame.data(), 1, frame.size(), stdin) != frame.size()) break;
             auto pixels = webrtc::I420Buffer::Create(kWidth, kHeight);
             if (libyuv::ARGBToI420(frame.data(), kWidth * 4,
@@ -712,15 +835,51 @@ int StreamWindow(Endpoint& endpoint, FixtureTrack* source) {
             }
             if (decoded->width() != kWidth || decoded->height() != kHeight ||
                 Clock::now() >= receipt + 2s) return 42;
-            auto pixels = decoded->ToI420ForInspection();
-            if (!pixels || libyuv::I420ToARGB(pixels->DataY(), pixels->StrideY(),
-                    pixels->DataU(), pixels->StrideU(), pixels->DataV(), pixels->StrideV(),
-                    frame.data(), kWidth * 4, kWidth, kHeight)) return 43;
-            if (std::fwrite(frame.data(), 1, frame.size(), stdout) != frame.size() ||
+#if defined(__APPLE__) && defined(LINKO_HD)
+            if (!LinkoCopyNativeFrame(decoded, frame.data()))
+#endif
+            {
+                auto pixels = decoded->ToI420ForInspection();
+                // Little-endian ABGR is opaque RGBA in the pinned App pipe.
+                if (!pixels || libyuv::I420ToABGR(pixels->DataY(), pixels->StrideY(),
+                        pixels->DataU(), pixels->StrideU(), pixels->DataV(), pixels->StrideV(),
+                        frame.data(), kWidth * 4, kWidth, kHeight)) return 43;
+            }
+            const auto* data = frame.data();
+            size_t size = frame.size();
+#if defined(__APPLE__) && defined(LINKO_HD)
+            // Local pipe only. A full-size block is raw, shorter blocks are independent LZ4.
+            const size_t bytes = compression_encode_buffer(packed.data(), packed.size() - 1,
+                frame.data(), frame.size(), scratch.data(), COMPRESSION_LZ4);
+            if (bytes) {
+                size = bytes;
+                data = packed.data();
+            }
+            const auto length = static_cast<uint32_t>(size);
+            if (std::fwrite(&length, sizeof(length), 1, stdout) != 1) break;
+#endif
+            if (std::fwrite(data, 1, size, stdout) != size ||
                 std::fflush(stdout)) break;
         }
+#if defined(__APPLE__) && defined(LINKO_HD)
+        ++transferred;
+        if (measure && Clock::now() >= report_at) {
+            auto stats = webrtc::make_ref_counted<FrameCounts>();
+            stats->pipe_frames = transferred;
+            endpoint.peer->GetStats(stats.get());
+            report_at = Clock::now() + 1s;
+        }
+#endif
         deadline = Clock::now() + 2s;
     }
+#ifdef LINKO_HD
+    if (std::getenv("LINKO_SYNTHETIC_FRAME_COUNTS")) {
+        auto stats = webrtc::make_ref_counted<FrameCounts>();
+        auto ready = stats->done.get_future();
+        endpoint.peer->GetStats(stats.get());
+        if (ready.wait_for(1s) != std::future_status::ready) return 45;
+    }
+#endif
     return endpoint.Close() ? 0 : 44;
 }
 #endif

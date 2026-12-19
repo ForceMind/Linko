@@ -17,6 +17,8 @@ pub mod clipboard;
 pub mod context;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 mod copy_drag;
+#[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+pub mod deferred_drop;
 pub mod display_layout;
 pub mod display_routes;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -138,6 +140,7 @@ pub struct CaptureCommitToken {
     epoch: CaptureEpoch,
     request: u64,
     primary: Option<HeldPrimary>,
+    external_drop: bool,
 }
 
 /// One uninterrupted local primary-button hold from the existing capture owner.
@@ -594,8 +597,21 @@ impl CaptureGate {
                 epoch: expected,
                 request,
                 primary,
+                external_drop: false,
             })
     }
+    /// The OS owns an active drag over the local edge window. Moving the
+    /// pointer or covering that window would redirect the original button-up.
+    pub fn prepare_external_drop(
+        &self,
+        expected: CaptureEpoch,
+        hold: HeldPrimary,
+    ) -> Option<CaptureCommitToken> {
+        let mut token = self.prepare_file_drop(expected, hold)?;
+        token.external_drop = true;
+        Some(token)
+    }
+
     pub fn commit_pending(&self, token: CaptureCommitToken) -> bool {
         let word = self.0.control.load(Ordering::Acquire);
         !self.0.return_pending.load(Ordering::Acquire)
@@ -1006,8 +1022,18 @@ impl RouteReturn {
         {
             #[cfg(windows)]
             let _dpi = windows_display::PhysicalContext::enter()?;
-            native::receive_on_display(self.target.display(), self.target.desktop(), self.placement)
-                .map_err(|error| anyhow::anyhow!("native source return failed: {error:?}"))
+            native::receive_on_display(
+                self.target.display(),
+                self.target.desktop(),
+                self.placement,
+                #[cfg(target_os = "macos")]
+                false,
+                #[cfg(target_os = "macos")]
+                None,
+                #[cfg(target_os = "macos")]
+                || true,
+            )
+            .map_err(|error| anyhow::anyhow!("native source return failed: {error:?}"))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -1202,8 +1228,10 @@ impl CaptureSession {
             return Ok(CaptureCommit::Cancelled);
         }
         #[cfg(target_os = "macos")]
-        if let Some(result) = macos_cursor_host::prepare(&self.gate, token, deadline)? {
-            return Ok(result);
+        if !token.external_drop {
+            if let Some(result) = macos_cursor_host::prepare(&self.gate, token, deadline)? {
+                return Ok(result);
+            }
         }
         if self.return_pending_claim_failed() {
             return Ok(CaptureCommit::Cancelled);
@@ -1233,6 +1261,12 @@ impl CaptureSession {
             return Ok(CaptureCommit::Cancelled);
         }
         let effect: Result<()> = (|| {
+            if token.external_drop {
+                // Keep the system's drag image on the actual receiving strip.
+                // Existing capture suppresses movement and passes the local Up.
+                freeze_source_cursor(&self.gate, epoch);
+                return Ok(());
+            }
             *self
                 .return_position
                 .lock()
@@ -1260,7 +1294,7 @@ impl CaptureSession {
         }
         effect?;
         #[cfg(windows)]
-        if !windows_cursor_host::acquire(&self.gate, epoch) {
+        if !token.external_drop && !windows_cursor_host::acquire(&self.gate, epoch) {
             // Reject this grant without ending a healthy authenticated session.
             // Unconfirmed recovery remains a hard error.
             self.restore_checked()?;
@@ -1373,6 +1407,8 @@ fn note_loop_gap(gate: &CaptureGate, last: &mut std::time::Instant) {
 fn submit_pointer(
     gate: &CaptureGate,
     point: ReceivePoint,
+    #[cfg(target_os = "macos")] motion: Option<(&native::DisplayWatch, CaptureEpoch)>,
+    #[cfg(target_os = "macos")] still_current: impl FnMut() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     let diagnostics = gate.0.diagnostics.get();
     #[cfg(windows)]
@@ -1390,10 +1426,21 @@ fn submit_pointer(
                     destination.target.display(),
                     destination.target.desktop(),
                     placement,
+                    #[cfg(target_os = "macos")]
+                    true,
+                    #[cfg(target_os = "macos")]
+                    motion,
+                    #[cfg(target_os = "macos")]
+                    still_current,
                 )
             })
     } else {
-        native::receive_pointer(point.x, point.y)
+        native::receive_pointer(
+            point.x,
+            point.y,
+            #[cfg(target_os = "macos")]
+            still_current,
+        )
     };
     note_slow_sdk(gate, started, input_diagnostics::Count::SlowPointer);
     if let Some(diagnostics) = diagnostics {
@@ -1463,6 +1510,8 @@ impl inject_thread::Sink for ReceiveSink {
 struct NativeReceiveBackend {
     gate: CaptureGate,
     observation: SourceObservation,
+    #[cfg(target_os = "macos")]
+    display_watch: Option<native::DisplayWatch>,
     /// Receiving capture only; owned and stopped by the Native loop.
     #[cfg(windows)]
     inject: Option<inject_thread::InjectThread>,
@@ -1586,15 +1635,51 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
     fn pointer(
         &mut self,
         point: ReceivePoint,
-    ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
+        expires: u64,
+        motion_only: bool,
+    ) -> std::result::Result<(), ReceiveError> {
+        use peerglide_actions::execution::NativeFailure;
         if !self.source_available() {
-            return Err(peerglide_actions::execution::NativeFailure::PermissionLost);
+            return Err(ReceiveError::Native(NativeFailure::PermissionLost));
         }
         #[cfg(windows)]
-        if let Some(result) = self.queue(inject_thread::Item::Pointer(point)) {
-            return result;
+        {
+            let _ = (expires, motion_only);
+            if let Some(result) = self.queue(inject_thread::Item::Pointer(point)) {
+                return result.map_err(ReceiveError::Native);
+            }
+            self.track_submission(|| submit_pointer(&self.gate, point))
+                .map_err(ReceiveError::Native)
         }
-        self.track_submission(|| submit_pointer(&self.gate, point))
+        #[cfg(target_os = "macos")]
+        {
+            let epoch = self.gate.receiving_epoch().ok_or(ReceiveError::Stale)?;
+            let motion = self.display_watch.as_ref().and_then(|watch| {
+                if motion_only {
+                    Some((watch, epoch))
+                } else {
+                    watch.clear();
+                    None
+                }
+            });
+            let mut stale = false;
+            let result = self.track_submission(|| {
+                submit_pointer(&self.gate, point, motion, || {
+                    let control = self.gate.0.receive.get();
+                    stale = now_ms() >= expires
+                        || !self.source_available()
+                        || native::suppressed_modifiers_held()
+                        || self.gate.receiving_epoch() != Some(epoch)
+                        || control.is_none_or(|c| c.snapshot(epoch) != ReceiveSnapshot::Active);
+                    !stale
+                })
+            });
+            if stale {
+                Err(ReceiveError::Stale)
+            } else {
+                result.map_err(ReceiveError::Native)
+            }
+        }
     }
     fn input(
         &mut self,
@@ -1663,6 +1748,9 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
         &self,
     ) -> std::result::Result<u64, peerglide_actions::execution::NativeFailure> {
         use peerglide_actions::execution::NativeFailure;
+        if let Some(watch) = &self.display_watch {
+            watch.clear();
+        }
         let epoch = self
             .gate
             .receiving_epoch()
@@ -2608,6 +2696,11 @@ mod hook_tests {
     }
     #[test]
     fn file_handoff_is_bound_to_one_physical_primary_pair() {
+        check_primary_pair(false);
+        check_primary_pair(true);
+    }
+
+    fn check_primary_pair(external: bool) {
         let (mut hook, mut input) = state(16);
         let gate = hook.gate.clone();
         let physical = |hook: &mut HookState, down| {
@@ -2622,13 +2715,19 @@ mod hook_tests {
         let original = gate.held_primary().unwrap();
         assert!(gate.prepare_commit(epoch).is_none());
         let abandoned = gate.prepare_file_drop(epoch, original).unwrap();
+        assert!(!abandoned.external_drop);
         assert!(!physical(&mut hook, false));
         assert!(!physical(&mut hook, true));
         assert!(!gate.commit_pending(abandoned));
         assert!(gate.prepare_file_drop(epoch, original).is_none());
 
         let hold = gate.held_primary().unwrap();
-        let token = gate.prepare_file_drop(epoch, hold).unwrap();
+        let token = if external {
+            gate.prepare_external_drop(epoch, hold).unwrap()
+        } else {
+            gate.prepare_file_drop(epoch, hold).unwrap()
+        };
+        assert_eq!(token.external_drop, external);
         let CaptureCommit::Committed(remote) = gate.commit_from(token, u64::MAX, now_ms()) else {
             panic!("expected the current hold to commit");
         };
@@ -3521,7 +3620,12 @@ mod fresh_escape_tests {
         fn transfer_shared_keys(&mut self, epoch: CaptureEpoch, retained: &shared_keyboard::Keys) {
             self.state.transfer_shared_keys(epoch, retained, false);
         }
-        fn pointer(&mut self, _point: ReceivePoint) -> Result<(), NativeFailure> {
+        fn pointer(
+            &mut self,
+            _point: ReceivePoint,
+            _expires: u64,
+            _motion_only: bool,
+        ) -> Result<(), ReceiveError> {
             Ok(())
         }
         fn input(&mut self, event: Input) -> Result<(), NativeFailure> {

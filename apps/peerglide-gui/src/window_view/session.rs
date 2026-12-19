@@ -14,7 +14,21 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
-const FRAME: usize = 640 * 480 * 4;
+pub(super) fn dimensions(hd: bool) -> [usize; 2] {
+    if hd {
+        [1920, 1080]
+    } else {
+        [640, 480]
+    }
+}
+
+pub(super) struct Frame {
+    pub stamp: Instant,
+    pub hd: bool,
+    pub pixels: Vec<u8>,
+}
+
+const HD: Option<&str> = option_env!("LINKO_WINDOW_HD_SHA256");
 const START: Duration = Duration::from_secs(10);
 const LIMIT: Duration = Duration::from_secs(600);
 const PICKER: Option<&str> = option_env!("LINKO_WINDOW_PICKER_SHA256");
@@ -50,12 +64,59 @@ fn spawn(name: &str, hash: Option<&str>, media: bool) -> Result<Child> {
     }
     #[cfg(windows)]
     command.creation_flags(0x08000000);
+    let diagnostics =
+        cfg!(all(test, target_os = "macos")) && std::env::var_os("LINKO_MOTION_COUNTS").is_some();
     Ok(command
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if diagnostics {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .spawn()?)
+}
+
+// Only the pinned Mac HD workers use local block framing. No peer-supplied sizes.
+#[cfg(target_os = "macos")]
+async fn read_hd_block(
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    frame: &mut [u8],
+) -> Result<()> {
+    #[link(name = "compression")]
+    unsafe extern "C" {
+        fn compression_decode_buffer(
+            dst: *mut u8,
+            capacity: usize,
+            src: *const u8,
+            length: usize,
+            scratch: *mut std::ffi::c_void,
+            algorithm: u32,
+        ) -> usize;
+    }
+    let length = output.read_u32_le().await? as usize;
+    ensure!((1..=frame.len()).contains(&length));
+    if length == frame.len() {
+        output.read_exact(frame).await?;
+    } else {
+        let mut packed = vec![0; length];
+        output.read_exact(&mut packed).await?;
+        const COMPRESSION_LZ4: u32 = 0x100;
+        // SAFETY: separate live slices bound both buffers. Null requests system scratch.
+        let written = unsafe {
+            compression_decode_buffer(
+                frame.as_mut_ptr(),
+                frame.len(),
+                packed.as_ptr(),
+                packed.len(),
+                std::ptr::null_mut(),
+                COMPRESSION_LZ4,
+            )
+        };
+        ensure!(written == frame.len());
+    }
+    Ok(())
 }
 
 struct Media {
@@ -64,9 +125,22 @@ struct Media {
     output: tokio::process::ChildStdout,
 }
 
+async fn read_frame(output: &mut tokio::process::ChildStdout, frame: &mut [u8]) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if frame.len() == 1920 * 1080 * 4 {
+        return read_hd_block(output, frame).await;
+    }
+    output.read_exact(frame).await?;
+    Ok(())
+}
+
 impl Media {
-    async fn start(ip: Ipv4Addr, sending: bool) -> Result<Self> {
-        let mut child = spawn("linko-window-live", MEDIA, true)?;
+    async fn start(ip: Ipv4Addr, sending: bool, hd: bool) -> Result<Self> {
+        let mut child = if hd {
+            spawn("linko-window-hd", HD, true)?
+        } else {
+            spawn("linko-window-live", MEDIA, true)?
+        };
         let mut input = child.stdin.take().context("missing control")?;
         let output = child.stdout.take().context("missing output")?;
         let role = if sending { 0x51575053 } else { 0x51575056 };
@@ -103,11 +177,21 @@ pub(super) struct Session {
     pub target: SocketAddr,
     pub controls: mpsc::Receiver<Control>,
     pub state: watch::Sender<State>,
-    pub frames: watch::Sender<Option<(Instant, Vec<u8>)>>,
+    pub frames: watch::Sender<Option<std::sync::Arc<Frame>>>,
+    pub repaint: Option<eframe::egui::Context>,
 }
 
 impl Session {
-    pub async fn run(mut self, sending: bool, retirement: &mut Option<Retirement>) -> Result<()> {
+    pub async fn run(self, sending: bool, retirement: &mut Option<Retirement>) -> Result<()> {
+        self.run_profile(sending, retirement, HD.is_some()).await
+    }
+
+    async fn run_profile(
+        mut self,
+        sending: bool,
+        retirement: &mut Option<Retirement>,
+        support_hd: bool,
+    ) -> Result<()> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.connect(self.target)?;
         let SocketAddr::V4(local) = socket.local_addr()? else {
@@ -116,7 +200,14 @@ impl Session {
         let ip = *local.ip();
         drop(socket);
         let port = if sending { 0 } else { self.target.port() };
-        let listener = Listener::bind((ip, port).into(), &self.identity, self.peer, LIMIT).await?;
+        let listener = Listener::bind_profiles(
+            (ip, port).into(),
+            &self.identity,
+            self.peer,
+            LIMIT,
+            support_hd,
+        )
+        .await?;
         *retirement = Some(listener.retirement());
         if sending {
             let mut picker = spawn("linko-window-picker", PICKER, false)?;
@@ -143,21 +234,40 @@ impl Session {
             };
             ensure!((index as usize) < count);
             self.state.send_replace(State::Waiting);
-            let mut media = Media::start(ip, true).await?;
+            let prepared = listener.prepare(self.target).await?;
+            let hd = prepared.hd();
+            let mut media = Media::start(ip, true, hd).await?;
             let offer = timeout(START, media.describe()).await??;
-            let (view, answer) = listener
-                .invite(self.target, Window::fresh(), &offer)
-                .await?;
+            let (view, answer) = prepared.send(Window::fresh(), &offer).await?;
             timeout(START, media.apply(&answer)).await??;
-            selection.write_u8(index).await?;
+            // The private picker lists at most 128 windows. Bit 7 selects its profile.
+            selection.write_u8(index | (u8::from(hd) << 7)).await?;
             selection.flush().await?;
             self.state.send_replace(State::Sharing);
+            let forward = async {
+                let [width, height] = dimensions(hd);
+                let mut frame = vec![0; width * height * 4];
+                loop {
+                    let length = if cfg!(target_os = "macos") && hd {
+                        let n = capture.read_u32_le().await? as usize;
+                        ensure!((1..=frame.len()).contains(&n));
+                        n
+                    } else {
+                        frame.len()
+                    };
+                    capture.read_exact(&mut frame[..length]).await?;
+                    if cfg!(target_os = "macos") && hd {
+                        media.input.write_u32_le(length as u32).await?;
+                    }
+                    media.input.write_all(&frame[..length]).await?;
+                }
+            };
             tokio::select! {
                 biased;
                 _ = view.ended() => Ok(()),
                 _ = picker.wait() => anyhow::bail!("window closed"),
                 _ = media.child.wait() => anyhow::bail!("media ended"),
-                _ = tokio::io::copy(&mut capture, &mut media.input) => anyhow::bail!("capture ended"),
+                result = forward => result,
             }
         } else {
             self.state.send_replace(State::Listening);
@@ -169,7 +279,9 @@ impl Session {
                 reply = self.controls.recv() => ensure!(matches!(reply, Some(Control::Accept))),
             }
             self.state.send_replace(State::Starting);
-            let mut media = Media::start(ip, false).await?;
+            let hd = request.hd();
+            let [width, height] = dimensions(hd);
+            let mut media = Media::start(ip, false, hd).await?;
             let decoder = &mut media;
             let view = request
                 .accept(|offer| async move {
@@ -178,19 +290,34 @@ impl Session {
                 })
                 .await?;
             let mut wait = START;
+            #[cfg(all(test, target_os = "macos"))]
+            let mut counts = (Instant::now(), 0_u64);
             loop {
-                let mut frame = vec![0; FRAME];
+                let mut frame = vec![0; width * height * 4];
                 tokio::select! {
                     biased;
                     _ = view.ended() => return Ok(()),
                     _ = media.child.wait() => anyhow::bail!("media ended"),
-                    result = timeout(wait, media.output.read_exact(&mut frame)) => {
+                    result = timeout(wait, read_frame(&mut media.output, &mut frame)) => {
                         result??;
-                        for pixel in frame.as_chunks_mut::<4>().0 {
-                            pixel.swap(0, 2);
-                            pixel[3] = 255;
+                        self.frames.send_replace(Some(std::sync::Arc::new(Frame {
+                            stamp: Instant::now(),
+                            hd,
+                            pixels: frame,
+                        })));
+                        if let Some(ctx) = &self.repaint {
+                            ctx.request_repaint();
                         }
-                        self.frames.send_replace(Some((Instant::now(), frame)));
+                        #[cfg(all(test, target_os = "macos"))]
+                        if hd && self.repaint.is_some() {
+                            counts.1 += 1;
+                            if counts.0.elapsed() >= Duration::from_secs(1) {
+                                use std::time::{SystemTime, UNIX_EPOCH};
+                                let ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+                                eprintln!("Motion app ms={ms} delivered={}", counts.1);
+                                counts.0 = Instant::now();
+                            }
+                        }
                         if wait == START {
                             self.state.send_replace(State::Watching);
                         }
@@ -206,26 +333,53 @@ impl Session {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn local_blocks_are_bounded_and_must_be_complete() -> Result<()> {
+        let mut frame = [0; 4];
+        let invalid: [&[u8]; 4] = [
+            &[0, 0, 0, 0],
+            &[5, 0, 0, 0],
+            &[4, 0, 0, 0, 1],
+            &[1, 0, 0, 0, 0],
+        ];
+        for mut bytes in invalid {
+            assert!(read_hd_block(&mut bytes, &mut frame).await.is_err());
+        }
+        let mut bytes = &[4, 0, 0, 0, 1, 2, 3, 4][..];
+        read_hd_block(&mut bytes, &mut frame).await?;
+        assert_eq!(frame, [1, 2, 3, 4]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn native_window_round_trip() -> Result<()> {
         if !available() {
             ensure!(verified("linko-window-picker", PICKER).is_err());
             return Ok(());
         }
-        timeout(Duration::from_secs(45), exercise()).await?
+        timeout(Duration::from_secs(45), async {
+            for (source, viewer) in [(true, true), (false, true), (true, false)] {
+                exercise(source, viewer).await?;
+            }
+            Ok(())
+        })
+        .await?
     }
 
-    async fn exercise() -> Result<()> {
+    async fn exercise(tx: bool, rx: bool) -> Result<()> {
         let title = std::env::var("LINKO_OWNED_TEST_WINDOW")?;
         let sender = Identity::generate()?;
         let receiver = Identity::generate()?;
         let source_pin = sender.certificate.clone().into();
         let target_pin = receiver.certificate.clone().into();
-        let target = "127.0.0.1:24879".parse()?;
+        let port = 24879 + u16::from(tx) + 3 * u16::from(rx);
+        let target = (Ipv4Addr::LOCALHOST, port).into();
         let (reply, controls) = mpsc::channel(1);
         let (state, mut status) = watch::channel(State::Starting);
         let (frames, mut pixels) = watch::channel(None);
         let viewer = Session {
+            repaint: None,
             identity: receiver,
             peer: source_pin,
             target,
@@ -233,11 +387,12 @@ mod tests {
             state,
             frames,
         };
-        let watching = tokio::spawn(async move { viewer.run(false, &mut None).await });
+        let watching = tokio::spawn(async move { viewer.run_profile(false, &mut None, rx).await });
         status.wait_for(|s| matches!(s, State::Listening)).await?;
         let (select, controls) = mpsc::channel(1);
         let (state, mut picker) = watch::channel(State::Starting);
         let source = Session {
+            repaint: None,
             identity: sender,
             peer: target_pin,
             target,
@@ -245,7 +400,7 @@ mod tests {
             state,
             frames: watch::channel(None).0,
         };
-        let sharing = tokio::spawn(async move { source.run(true, &mut None).await });
+        let sharing = tokio::spawn(async move { source.run_profile(true, &mut None, tx).await });
         let index = {
             let list = picker.wait_for(|s| matches!(s, State::Pick(_))).await?;
             let State::Pick(names) = &*list else {
@@ -258,11 +413,22 @@ mod tests {
         ensure!(pixels.borrow().is_none());
         reply.send(Control::Accept).await?;
         let mut colors = 0;
-        while colors != 3 {
+        let mut count = 0;
+        let mut started = Instant::now();
+        while colors != 3 || (tx && rx && started.elapsed() < Duration::from_secs(3)) {
             pixels.changed().await?;
+            if count == 0 {
+                started = Instant::now();
+            }
+            count += 1;
             let latest = pixels.borrow_and_update();
-            let (_, frame) = latest.as_ref().context("no pixels")?;
-            let at = (240 * 640 + 320) * 4;
+            let sample = latest.as_ref().context("no pixels")?;
+            ensure!(sample.hd == (tx && rx));
+            let [width, height] = dimensions(sample.hd);
+            let frame = &sample.pixels;
+            ensure!(frame.len() == width * height * 4);
+            let at = (height / 2 * width + width / 2) * 4;
+            ensure!(frame[at + 3] == 255);
             if frame[at] > 150 && frame[at + 2] < 100 {
                 colors |= 1;
             }
@@ -270,9 +436,15 @@ mod tests {
                 colors |= 2;
             }
         }
+        if tx && rx {
+            let fps = f64::from(count - 1) / started.elapsed().as_secs_f64();
+            println!("Native HD receive rate {fps:.2} fps");
+        }
         sharing.abort();
+        let _ = sharing.await;
         timeout(Duration::from_secs(6), watching).await???;
         ensure!(pixels.has_changed().is_err());
+        println!("Native profiles tx={tx} rx={rx} passed");
         println!("Selected native window, approved video, both colors and remote stop passed.");
         Ok(())
     }

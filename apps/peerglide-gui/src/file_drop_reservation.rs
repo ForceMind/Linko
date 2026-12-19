@@ -135,7 +135,9 @@ impl Inbox {
 
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 mod native {
-    use super::super::{data_access::Pin, App, SessionMode, WorkerSnapshot};
+    use super::super::{
+        data_access::Pin, native_drop_panel::HandoffRegion, App, SessionMode, WorkerSnapshot,
+    };
     use super::Reply;
     use anyhow::{ensure, Context, Result};
     use peerglide_platform::display_layout::Layout;
@@ -143,7 +145,10 @@ mod native {
     use std::{
         io::Write,
         net::SocketAddr,
-        sync::{atomic::Ordering, Arc},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
         time::{Duration, Instant},
     };
 
@@ -151,6 +156,7 @@ mod native {
     const LAYOUT_POLL: Duration = Duration::from_millis(500);
 
     pub(crate) struct EdgeCopy {
+        name: Option<String>,
         layout: Layout,
         link: Link,
         session: Option<u32>,
@@ -158,11 +164,16 @@ mod native {
         sending: bool,
         ready: bool,
         dropped: bool,
+        deferred: bool,
+        source_lease: Option<u64>,
+        source_released: bool,
+        drop_sent: bool,
+        target: Option<DeferredTarget>,
         expires: Instant,
     }
 
     impl EdgeCopy {
-        pub(crate) fn begin(app: &mut App, sending: bool) -> Result<Self> {
+        pub(crate) fn begin(app: &mut App, sending: bool, name: Option<String>) -> Result<Self> {
             let layout = peerglide_platform::read_display_layout()?;
             let request = next_request(app)?;
             let worker = app.worker_state.clone().context("键鼠会话已结束")?;
@@ -176,6 +187,7 @@ mod native {
             let link = Link { worker, epoch };
             link.send(app, Command::Inspect)?;
             Ok(Self {
+                name,
                 layout,
                 link,
                 session: None,
@@ -183,6 +195,11 @@ mod native {
                 sending,
                 ready: false,
                 dropped: false,
+                deferred: false,
+                source_lease: None,
+                source_released: false,
+                drop_sent: false,
+                target: None,
                 expires: Instant::now() + REPLY_TIMEOUT,
             })
         }
@@ -191,9 +208,31 @@ mod native {
             self.ready && !self.dropped
         }
 
+        pub(crate) fn deferred(&self) -> bool {
+            self.deferred
+        }
+
+        pub(crate) fn source_committed(&self) -> bool {
+            self.source_lease.is_some()
+        }
+
+        pub(crate) fn dragging_target(&self) -> bool {
+            self.target
+                .as_ref()
+                .is_some_and(|target| target.delivery.is_some())
+        }
+
         pub(crate) fn drop_file(&mut self, app: &mut App) -> Result<()> {
             ensure!(self.ready() && self.sending && Instant::now() < self.expires);
             self.dropped = true;
+            self.send_drop(app)
+        }
+
+        fn send_drop(&mut self, app: &mut App) -> Result<()> {
+            if self.drop_sent || !self.dropped || (self.deferred && !self.source_released) {
+                return Ok(());
+            }
+            self.drop_sent = true;
             self.link.send(
                 app,
                 Command::Dropped {
@@ -203,9 +242,14 @@ mod native {
             )
         }
 
-        pub(crate) fn poll(&mut self, app: &mut App) -> Result<Option<[u8; 16]>> {
+        pub(crate) fn poll(
+            &mut self,
+            app: &mut App,
+            pin: &Pin,
+            source: Option<(&AtomicBool, &AtomicBool)>,
+        ) -> Result<Option<[u8; 16]>> {
             ensure!(self.link.current(app) && Instant::now() < self.expires);
-            let (_, events) = self
+            let (fence, events) = self
                 .link
                 .worker
                 .7
@@ -213,23 +257,73 @@ mod native {
                 .ok()
                 .and_then(|mut inbox| inbox.take(self.link.epoch))
                 .context("拖放会话已变化")?;
-            for Reply { event, .. } in events {
+            for Reply { event, lease_fence } in events {
                 if self.session.is_none() && event.state == State::Session {
+                    // An inspection reply can arrive after the offer was withdrawn.
+                    // Recheck only at admission: a committed drag may leave the strip.
+                    pin.recheck(app)?;
+                    if self.sending {
+                        let (live, hovering) = source.context("边沿发送已取消")?;
+                        ensure!(
+                            live.load(Ordering::Acquire) && hovering.load(Ordering::Acquire),
+                            "已离开边沿，拖放取消"
+                        );
+                    }
+                    ensure!(Instant::now() < self.expires);
                     self.session = Some(event.session);
-                    self.link.send(
-                        app,
+                    let command = if let Some(name) = self.name.take() {
+                        ensure!(self.sending);
+                        Command::NamedHover {
+                            session: event.session,
+                            request: self.request,
+                            name,
+                        }
+                    } else {
                         Command::Hover {
                             session: event.session,
                             request: self.request,
                             sending: self.sending,
-                        },
-                    )?;
+                        }
+                    };
+                    self.link.send(app, command)?;
                 } else if Some(event.session) == self.session && event.request == self.request {
                     match (self.sending, event.state) {
                         (true, State::HoverReady) | (false, State::Armed) if !self.ready => {
                             self.ready = true;
                             let secs = if self.sending { 5 } else { 60 };
                             self.expires = Instant::now() + Duration::from_secs(secs);
+                        }
+                        (true, State::DeferredReady) if !self.ready => {
+                            self.ready = true;
+                            self.deferred = true;
+                            self.expires = Instant::now() + Duration::from_secs(5);
+                        }
+                        (true, State::SourceCommitted)
+                            if self.deferred && self.source_lease.is_none() =>
+                        {
+                            self.source_lease = Some(event.lease.context("没有拖放租约")?);
+                        }
+                        (true, State::SourceReleased)
+                            if self.deferred
+                                && self.source_lease.is_some()
+                                && event.lease == self.source_lease
+                                && !self.source_released =>
+                        {
+                            self.source_released = true;
+                            self.send_drop(app)?;
+                        }
+                        (false, State::DeferredPending) if self.ready && self.target.is_none() => {
+                            let id = event.copy_id.context("没有拖放编号")?;
+                            ensure!(id != [0; 16]);
+                            self.deferred = true;
+                            let name = event.name.context("未收到文件名")?.0;
+                            ensure!(crate::transport::drag_intent::deferred::valid_name(&name));
+                            self.target = Some(DeferredTarget::new(id, name, Instant::now()));
+                            self.expires = Instant::now() + Duration::from_secs(5);
+                        }
+                        (false, _) if self.target.is_some() => {
+                            let target = self.target.as_mut().expect("target pending");
+                            target.event(event, lease_fence, fence)?;
                         }
                         (false, State::CopyPending) if self.ready => {
                             let layout = peerglide_platform::read_display_layout()?;
@@ -244,7 +338,11 @@ mod native {
                             self.ready = false;
                             return Ok(event.copy_id);
                         }
-                        (true, State::CopyReleased) if self.ready && self.dropped => {
+                        (true, State::CopyReleased)
+                            if self.ready
+                                && self.drop_sent
+                                && (!self.deferred || self.source_released) =>
+                        {
                             self.ready = false;
                             return Ok(event.copy_id);
                         }
@@ -252,7 +350,45 @@ mod native {
                     }
                 }
             }
+            if let Some(target) = &mut self.target {
+                let session = self.session.context("没有拖放会话")?;
+                let request = self.request;
+                let context = TargetContext {
+                    link: &self.link,
+                    layout: &self.layout,
+                    session,
+                    request,
+                    expires: self.expires,
+                };
+                target.tick(app, context, fence)?;
+                if target.copy_pending && target.native_accepted() {
+                    let actual = peerglide_platform::read_display_layout()?;
+                    ensure!(self.layout.same_configuration(&actual));
+                    self.link
+                        .send(app, Command::ExpectCopy { session, request })?;
+                    self.ready = false;
+                    return Ok(Some(target.file.id));
+                }
+            }
             Ok(None)
+        }
+
+        pub(crate) fn target_ui(&mut self, app: &mut App, ui: &mut eframe::egui::Ui) -> Result<()> {
+            if let Some(target) = &mut self.target {
+                let context = TargetContext {
+                    link: &self.link,
+                    layout: &self.layout,
+                    session: self.session.context("没有拖放会话")?,
+                    request: self.request,
+                    expires: self.expires,
+                };
+                target.ui(app, ui, context)?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn take_delivery(&mut self) -> Option<DeferredDelivery> {
+            self.target.as_mut()?.delivery.take()
         }
 
         pub(crate) fn cancel(self, app: &mut App) {
@@ -265,6 +401,397 @@ mod native {
                     },
                 );
             }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DeferredPhase {
+        Preparing,
+        Armed,
+        Matched,
+        AwaitingClaim,
+        Claimed,
+        Down,
+        Dragging,
+        Drop,
+        Releasing,
+        Released,
+    }
+
+    struct DeferredTarget {
+        file: PromisedFile,
+        phase: DeferredPhase,
+        lease: Option<u64>,
+        fence: u64,
+        region: HandoffRegion,
+        layout_poll: LayoutPoll,
+        copy_pending: bool,
+        delivery: Option<DeferredDelivery>,
+    }
+
+    struct TargetContext<'a> {
+        link: &'a Link,
+        layout: &'a Layout,
+        session: u32,
+        request: u32,
+        expires: Instant,
+    }
+
+    impl DeferredTarget {
+        fn new(id: [u8; 16], name: String, now: Instant) -> Self {
+            Self {
+                file: PromisedFile { name, id },
+                phase: DeferredPhase::Preparing,
+                lease: None,
+                fence: 0,
+                region: HandoffRegion::default(),
+                layout_poll: LayoutPoll::new(now),
+                copy_pending: false,
+                delivery: None,
+            }
+        }
+
+        fn event(
+            &mut self,
+            event: peerglide_protocol::file_drop_ipc::Event,
+            fence: u64,
+            current: u64,
+        ) -> Result<()> {
+            use DeferredPhase::*;
+            if self.phase == Armed && event.state == State::Matched {
+                self.lease = Some(event.lease.context("没有拖放租约")?);
+                ensure!(fence == current);
+                self.fence = fence;
+                self.phase = Matched;
+                return Ok(());
+            }
+            if self.phase == Released && event.state == State::CopyPending {
+                ensure!(!self.copy_pending && event.copy_id == Some(self.file.id));
+                self.copy_pending = true;
+                return Ok(());
+            }
+            ensure!(event.lease == self.lease && self.lease.is_some() && fence == self.fence);
+            self.phase = match (self.phase, event.state) {
+                (AwaitingClaim, State::Claimed) => Claimed,
+                (Claimed, State::TargetDown) => Down,
+                (Dragging, State::TargetDrop) => Drop,
+                (Releasing, State::TargetReleased) => {
+                    self.delivery
+                        .as_ref()
+                        .context("没有原生拖放")?
+                        .released
+                        .store(true, Ordering::Release);
+                    Released
+                }
+                _ => anyhow::bail!("跨机拖放已结束"),
+            };
+            Ok(())
+        }
+
+        fn tick(&mut self, app: &mut App, context: TargetContext<'_>, fence: u64) -> Result<()> {
+            use DeferredPhase::*;
+            let TargetContext {
+                link,
+                layout,
+                session,
+                request,
+                ..
+            } = context;
+            self.layout_poll.check(layout, Instant::now())?;
+            if let Some(delivery) = &self.delivery {
+                ensure!(
+                    delivery.guard.valid()
+                        && delivery.pin.matches(app)
+                        && delivery.drag.outcome().is_none(),
+                    "目标应用已取消拖放"
+                );
+            }
+            if self.lease.is_some() && self.phase != Released && self.phase != Releasing {
+                ensure!(self.fence == fence, "拖放租约已失效");
+            }
+            let Some(lease) = self.lease else {
+                return Ok(());
+            };
+            match self.phase {
+                Matched => {
+                    let entry = self.region.entry.context("目标拖放起点已变化")?;
+                    let actual = peerglide_platform::read_display_layout()?;
+                    ensure!(layout.same_configuration(&actual));
+                    link.send(
+                        app,
+                        Command::PrepareTarget {
+                            session,
+                            request,
+                            lease,
+                            entry,
+                        },
+                    )?;
+                    self.phase = AwaitingClaim;
+                }
+                Down if self.delivery.as_ref().is_some_and(|d| d.drag.started()) => {
+                    link.send(
+                        app,
+                        Command::TargetStarted {
+                            session,
+                            request,
+                            lease,
+                        },
+                    )?;
+                    self.phase = Dragging;
+                }
+                Drop => {
+                    let actual = peerglide_platform::read_display_layout()?;
+                    ensure!(
+                        layout.same_configuration(&actual)
+                            && link.drop_current(session, request, self.fence)
+                    );
+                    link.send(
+                        app,
+                        Command::TargetDropReady {
+                            session,
+                            request,
+                            lease,
+                        },
+                    )?;
+                    self.phase = Releasing;
+                }
+                Releasing => ensure!(self.fence == fence, "没有对应的释放回执"),
+                _ => (),
+            }
+            Ok(())
+        }
+
+        fn ui(
+            &mut self,
+            app: &mut App,
+            ui: &mut eframe::egui::Ui,
+            context: TargetContext<'_>,
+        ) -> Result<()> {
+            let TargetContext {
+                link,
+                layout,
+                session,
+                request,
+                expires,
+            } = context;
+            if self.delivery.is_some() {
+                return Ok(());
+            }
+            let was_preparing = self.phase == DeferredPhase::Preparing;
+            let pressed = self.region.ui_state(
+                app,
+                ui,
+                layout,
+                !was_preparing,
+                self.phase == DeferredPhase::Down,
+                "跨机文件拖放起点",
+            )?;
+            if was_preparing && self.region.entry.is_some() {
+                link.send(app, Command::PrepareCopy { session, request })?;
+                self.phase = DeferredPhase::Armed;
+            }
+            if pressed {
+                let inbox = link.worker.7.lock().ok().context("工作进程已退出")?;
+                ensure!(
+                    inbox.authenticated
+                        && inbox.epoch == link.epoch
+                        && inbox.lease_fence == self.fence
+                );
+                let guard = DeliveryGuard {
+                    worker: link.worker.clone(),
+                    live: inbox.delivery.clone(),
+                    expires: expires + Duration::from_secs(60),
+                };
+                drop(inbox);
+                let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ticket = peerglide_platform::deferred_drop::DeferredDrop::new(
+                    expires.saturating_duration_since(Instant::now()),
+                    Duration::from_secs(60),
+                    {
+                        let guard = guard.clone();
+                        let released = released.clone();
+                        let fence = self.fence;
+                        let epoch = link.epoch;
+                        move |phase| {
+                            guard.valid()
+                                && match phase {
+                                    0 | 1 => {
+                                        !released.load(Ordering::Acquire)
+                                            && guard.worker.7.lock().is_ok_and(|inbox| {
+                                                inbox.authenticated
+                                                    && inbox.epoch == epoch
+                                                    && inbox.lease_fence == fence
+                                            })
+                                    }
+                                    2 => released.load(Ordering::Acquire),
+                                    4 => true,
+                                    _ => false,
+                                }
+                        }
+                    },
+                )?;
+                #[cfg(target_os = "macos")]
+                let drag = DeferredDrag::start(
+                    ticket.clone(),
+                    &self.file.name,
+                    self.region.press.take().context("没有对应的鼠标按下")?,
+                )?;
+                #[cfg(all(windows, target_env = "msvc"))]
+                let drag = DeferredDrag::start(ticket.clone(), &self.file.name)?;
+                self.delivery = Some(DeferredDelivery {
+                    file: self.file.clone(),
+                    pin: Pin::load(app)?.0,
+                    link: link.clone(),
+                    guard,
+                    released,
+                    ticket,
+                    drag,
+                    layout: Layout::new(layout.primary(), layout.displays().to_vec())
+                        .map_err(|_| anyhow::anyhow!("显示器布局不可用"))?,
+                    layout_poll: LayoutPoll::new(Instant::now()),
+                    accepted: false,
+                    submitted: false,
+                });
+            }
+            Ok(())
+        }
+
+        fn native_accepted(&self) -> bool {
+            self.phase == DeferredPhase::Released
+                && self
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.ticket.native_accepted())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    use peerglide_platform::macos_native_drop::DeferredDrag;
+    #[cfg(all(windows, target_env = "msvc"))]
+    use peerglide_platform::windows_native_drop::DeferredDrag;
+
+    #[derive(Clone)]
+    struct PromisedFile {
+        name: String,
+        id: [u8; 16],
+    }
+
+    impl PromisedFile {
+        fn matches(&self, id: [u8; 16], name: &str) -> bool {
+            self.id == id && self.name == name
+        }
+    }
+
+    pub(crate) struct DeferredDelivery {
+        file: PromisedFile,
+        pin: Pin,
+        link: Link,
+        guard: DeliveryGuard,
+        released: Arc<std::sync::atomic::AtomicBool>,
+        ticket: peerglide_platform::deferred_drop::DeferredDrop,
+        drag: DeferredDrag,
+        layout: Layout,
+        layout_poll: LayoutPoll,
+        accepted: bool,
+        submitted: bool,
+    }
+
+    impl DeferredDelivery {
+        pub(crate) fn matches_offer(&self, id: [u8; 16], name: &str) -> bool {
+            self.file.matches(id, name)
+        }
+
+        pub(crate) fn submitted(&self) -> bool {
+            self.submitted
+        }
+
+        pub(crate) fn tick(
+            &mut self,
+            app: &App,
+        ) -> Result<Option<peerglide_platform::deferred_drop::DeferredOutcome>> {
+            ensure!(
+                self.guard.valid() && self.link.current(app) && self.pin.matches(app),
+                "拖放会话已变化"
+            );
+            self.layout_poll.check(&self.layout, Instant::now())?;
+            Ok(self.drag.outcome())
+        }
+
+        pub(crate) fn approve(&mut self) -> Result<()> {
+            ensure!(
+                self.guard.valid()
+                    && self.released.load(Ordering::Acquire)
+                    && self.ticket.native_accepted()
+                    && !self.accepted
+                    && !self.submitted
+            );
+            self.accepted = true;
+            Ok(())
+        }
+
+        pub(crate) fn submit(
+            &mut self,
+            pin: &Pin,
+            file: crate::transport::file_transfer::ReceivedFile,
+        ) -> Result<()> {
+            ensure!(
+                self.guard.valid()
+                    && self.accepted
+                    && !self.submitted
+                    && self.released.load(Ordering::Acquire)
+                    && self.ticket.native_accepted()
+                    && *pin == self.pin
+                    && pin.authenticates(file.drop_origin())
+                    && self.matches_offer(file.drop_origin().transfer(), file.name())
+            );
+            self.submitted = true;
+            let ticket = self.ticket.clone();
+            let guard = self.guard.clone();
+            std::thread::Builder::new()
+                .name("linko-deferred-copy".into())
+                .spawn(move || {
+                    let result = (|| -> Result<()> {
+                        let path = file.prepare_drop(|| {
+                            if guard.valid() {
+                                Ok(())
+                            } else {
+                                Err(std::io::ErrorKind::Interrupted.into())
+                            }
+                        })?;
+                        ensure!(guard.valid());
+                        #[cfg(all(windows, target_env = "msvc"))]
+                        {
+                            let mut reader = path.into_verified_reader();
+                            ticket.complete(reader.size(), move |offset, output| {
+                                ensure!(guard.valid());
+                                reader.read_at(offset, output)?;
+                                ensure!(guard.valid());
+                                Ok(())
+                            })
+                        }
+                        #[cfg(target_os = "macos")]
+                        ticket.complete(move |destination, allowed| {
+                            path.copy_to_drop_destination(destination, || {
+                                if allowed() && guard.valid() {
+                                    Ok(())
+                                } else {
+                                    Err(std::io::ErrorKind::Interrupted.into())
+                                }
+                            })
+                        })
+                    })();
+                    if result.is_err() {
+                        ticket.cancel();
+                    }
+                })?;
+            Ok(())
+        }
+    }
+
+    impl Drop for DeferredDelivery {
+        fn drop(&mut self) {
+            self.guard.live.store(false, Ordering::Release);
+            self.ticket.cancel();
         }
     }
 
@@ -1147,6 +1674,47 @@ mod native {
         };
 
         #[test]
+        fn a_renamed_or_replayed_offer_cannot_fulfil_a_promise() {
+            let file = PromisedFile {
+                name: "报告 😀.tar.gz".into(),
+                id: [7; 16],
+            };
+            assert!(file.matches([7; 16], "报告 😀.tar.gz"));
+            assert!(!file.matches([8; 16], "报告 😀.tar.gz"));
+            assert!(!file.matches([7; 16], "报告 😀.tar.GZ"));
+            assert!(!file.matches([7; 16], "报告 😀.tar.gz.exe"));
+            assert!(!file.matches([7; 16], "报告 😀"));
+        }
+
+        #[test]
+        fn deferred_copy_requires_the_original_release_and_correlation() -> Result<()> {
+            let id = [1; 16];
+            let mut target = DeferredTarget::new(id, "报告 😀.tar.gz".into(), Instant::now());
+            let mut pending = Event::new(1, 2, State::CopyPending, None);
+            pending.copy_id = Some(id);
+            assert!(target.event(pending.clone(), 0, 0).is_err());
+            target.phase = DeferredPhase::Armed;
+            target.event(Event::new(1, 2, State::Matched, Some(7)), 1, 1)?;
+            target.phase = DeferredPhase::Releasing;
+            assert!(target
+                .event(Event::new(1, 2, State::TargetReleased, Some(8)), 1, 1)
+                .is_err());
+            assert!(target
+                .event(Event::new(1, 2, State::TargetReleased, Some(7)), 2, 2)
+                .is_err());
+            assert!(target.event(pending.clone(), 1, 2).is_err());
+            assert!(!target.copy_pending);
+            target.phase = DeferredPhase::Released;
+            pending.copy_id = Some([2; 16]);
+            assert!(target.event(pending.clone(), 1, 2).is_err());
+            pending.copy_id = Some(id);
+            target.event(pending.clone(), 1, 2)?;
+            assert!(target.copy_pending && !target.native_accepted());
+            assert!(target.event(pending, 1, 2).is_err());
+            Ok(())
+        }
+
+        #[test]
         fn echo_private_commands() -> Result<()> {
             if std::env::var_os("LINKO_GUI_FILE_DROP_PIPE_TEST").is_some() {
                 for line in std::io::stdin().lock().lines() {
@@ -1241,7 +1809,7 @@ mod native {
             Ok(commands)
         }
 
-        fn exercise_approval(fault: Option<DropFault>) -> Result<()> {
+        fn drag_fixture() -> Result<(crate::tests::Fixture, App, Pin, Arc<WorkerSnapshot>)> {
             let fixture = crate::tests::Fixture::new()?;
             let mut app = App::load(fixture.path.clone());
             Identity::create(&app.identity_dir())?;
@@ -1271,6 +1839,45 @@ mod native {
                 .unwrap()
                 .connection(WorkerState::Authenticated);
             app.worker_state = Some(worker.clone());
+            Ok((fixture, app, pin, worker))
+        }
+
+        #[test]
+        fn delayed_inspection_cannot_disclose_a_withdrawn_basename() -> Result<()> {
+            let (fixture, mut app, pin, worker) = drag_fixture()?;
+            for (live, over, revoked) in [
+                (true, true, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let mut ticket = EdgeCopy::begin(&mut app, true, Some("sample.tar.gz".into()))?;
+                worker
+                    .7
+                    .lock()
+                    .unwrap()
+                    .publish(Event::new(3, 0, State::Session, None));
+                if revoked {
+                    std::fs::remove_file(app.dir.join("trusted-peer.crt.der"))?;
+                }
+                let active = AtomicBool::new(live);
+                let hovering = AtomicBool::new(over);
+                let result = ticket.poll(&mut app, &pin, Some((&active, &hovering)));
+                assert_eq!(result.is_ok(), live && over && !revoked);
+                ticket.cancel(&mut app);
+            }
+            let output = app.child.take().unwrap().wait_with_output()?;
+            assert!(output.status.success());
+            let commands = String::from_utf8(output.stdout)?;
+            assert_eq!(commands.matches("fixture fd inspect").count(), 4);
+            assert_eq!(commands.matches("fixture fd named ").count(), 1);
+            assert_eq!(commands.matches("sample.tar.gz").count(), 1);
+            drop(app);
+            fixture.close()
+        }
+
+        fn exercise_approval(fault: Option<DropFault>) -> Result<()> {
+            let (fixture, mut app, pin, worker) = drag_fixture()?;
 
             let now = Instant::now();
             let mut reservation = Reservation::new(
@@ -1604,7 +2211,9 @@ mod native {
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
 pub(super) use native::NativeDelivery;
 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-pub(super) use native::{next_request, EdgeCopy, LayoutPoll, Link, Reservation, Status};
+pub(super) use native::{
+    next_request, DeferredDelivery, EdgeCopy, LayoutPoll, Link, Reservation, Status,
+};
 
 #[cfg(test)]
 mod tests {

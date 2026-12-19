@@ -29,6 +29,11 @@ impl EntryPoint {
 // diagnostics. The worker receives it only through the bounded private stdin.
 pub enum Command {
     Inspect,
+    NamedHover {
+        session: u32,
+        request: u32,
+        name: String,
+    },
     Hover {
         session: u32,
         request: u32,
@@ -39,6 +44,10 @@ pub enum Command {
         request: u32,
     },
     ExpectCopy {
+        session: u32,
+        request: u32,
+    },
+    PrepareCopy {
         session: u32,
         request: u32,
     },
@@ -85,6 +94,18 @@ pub enum Command {
 
 impl Command {
     pub fn parse(line: &str) -> Option<Self> {
+        if let Some(body) = line.strip_prefix("fd named ") {
+            let body = body.strip_suffix('\n').unwrap_or(body);
+            let mut fields = body.splitn(3, ' ');
+            let session = identifier(fields.next()?)?;
+            let request = identifier(fields.next()?)?;
+            let name = fields.next()?;
+            return (line.len() <= 256 && bounded_name(name)).then(|| Self::NamedHover {
+                session,
+                request,
+                name: name.to_owned(),
+            });
+        }
         if line.len() > 256 || !line.is_ascii() {
             return None;
         }
@@ -104,6 +125,10 @@ impl Command {
                 request: identifier(fields.next()?)?,
             },
             "expect-copy" => Self::ExpectCopy {
+                session: identifier(fields.next()?)?,
+                request: identifier(fields.next()?)?,
+            },
+            "prepare-copy" => Self::PrepareCopy {
                 session: identifier(fields.next()?)?,
                 request: identifier(fields.next()?)?,
             },
@@ -182,6 +207,11 @@ impl Command {
     pub fn line(&self) -> String {
         match self {
             Self::Inspect => "fd inspect".into(),
+            Self::NamedHover {
+                session,
+                request,
+                name,
+            } => format!("fd named {session:x} {request:x} {name}"),
             Self::Hover {
                 session,
                 request,
@@ -193,6 +223,9 @@ impl Command {
             Self::Dropped { session, request } => format!("fd dropped {session:x} {request:x}"),
             Self::ExpectCopy { session, request } => {
                 format!("fd expect-copy {session:x} {request:x}")
+            }
+            Self::PrepareCopy { session, request } => {
+                format!("fd prepare-copy {session:x} {request:x}")
             }
             Self::Arm {
                 session,
@@ -264,6 +297,8 @@ fn hex_id(field: &str, limit: usize) -> Option<u64> {
 pub enum State {
     Session,
     HoverReady,
+    DeferredReady,
+    DeferredPending,
     CopyPending,
     CopyReleased,
     Armed,
@@ -279,9 +314,28 @@ pub enum State {
     TargetReleased,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn bounded_name(name: &str) -> bool {
+    (1..=200).contains(&name.len())
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PrivateName(pub String);
+
+impl std::fmt::Debug for PrivateName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[private]")
+    }
+}
+
+pub const NAME_PREFIX: &str = "fd-name ";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
+    #[serde(skip)]
+    pub name: Option<PrivateName>,
     version: u8,
     kind: Kind,
     pub session: u32,
@@ -304,6 +358,7 @@ enum Kind {
 impl Event {
     pub fn new(session: u32, request: u32, state: State, lease: Option<u64>) -> Self {
         Self {
+            name: None,
             version: 1,
             kind: Kind::FileDrop,
             session,
@@ -323,13 +378,29 @@ impl Event {
     }
 
     pub fn parse(line: &str) -> Option<Self> {
+        let (line, name) = if let Some(record) = line.strip_prefix(NAME_PREFIX) {
+            let (json, name) = record.split_once(' ')?;
+            if !bounded_name(name) {
+                return None;
+            }
+            (json, Some(PrivateName(name.to_owned())))
+        } else {
+            (line, None)
+        };
         if line.len() > 256 {
             return None;
         }
-        serde_json::from_str::<Self>(line).ok().filter(|event| {
+        let mut parsed = serde_json::from_str::<Self>(line).ok()?;
+        if (parsed.state == State::DeferredPending) != name.is_some() {
+            return None;
+        }
+        parsed.name = name;
+        Some(parsed).filter(|event| {
             event.version == 1
-                && matches!(event.state, State::CopyPending | State::CopyReleased)
-                    == event.copy_id.is_some()
+                && matches!(
+                    event.state,
+                    State::CopyPending | State::CopyReleased | State::DeferredPending
+                ) == event.copy_id.is_some()
                 && event.session != 0
                 && (event.request == 0) == (event.state == State::Session)
                 && match event.state {
@@ -350,14 +421,46 @@ impl Event {
         })
     }
 
-    pub fn line(self) -> String {
-        serde_json::to_string(&self).expect("finite file reservation event")
+    pub fn line(&self) -> String {
+        let json = serde_json::to_string(self).expect("finite file reservation event");
+        match &self.name {
+            Some(name) => format!("{NAME_PREFIX}{json} {}", name.0),
+            None => json,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_basename_round_trip_preserves_spaces_and_rejects_paths() {
+        for name in ["报告  😀.tar.gz", "README", "a.b.CSV", &"x".repeat(200)] {
+            let command = Command::NamedHover {
+                session: u32::MAX,
+                request: u32::MAX,
+                name: name.to_owned(),
+            };
+            let line = command.line();
+            assert!(line.len() < 256);
+            assert_eq!(Command::parse(&format!("{line}\n")).unwrap().line(), line);
+            let mut event = Event::new(u32::MAX, u32::MAX, State::DeferredPending, None);
+            event.name = Some(PrivateName(name.to_owned()));
+            event.copy_id = Some([255; 16]);
+            assert!(!format!("{event:?}").contains(name));
+            assert_eq!(Event::parse(&event.line()), Some(event));
+        }
+        for bad in [
+            "../b",
+            "C:\\temp",
+            "x\rstop",
+            "two\nlines",
+            &"x".repeat(201),
+        ] {
+            assert!(Command::parse(&format!("fd named 1 2 {bad}")).is_none());
+        }
+    }
 
     #[test]
     fn hover_commands_never_include_a_path_or_a_transfer_id() {
@@ -368,7 +471,7 @@ mod tests {
         let mut event = Event::new(1, 2, State::CopyReleased, None);
         assert!(Event::parse(&event.line()).is_none());
         event.copy_id = Some([255; 16]);
-        assert_eq!(Event::parse(&event.line()), Some(event));
+        assert_eq!(Event::parse(&event.line()), Some(event.clone()));
         event.state = State::HoverReady;
         assert!(Event::parse(&event.line()).is_none());
     }
@@ -436,7 +539,7 @@ mod tests {
     #[test]
     fn only_lease_events_carry_a_lease_and_never_a_proof() {
         let event = Event::new(1, 2, State::Claimed, Some(7));
-        assert_eq!(Event::parse(&event.line()), Some(event));
+        assert_eq!(Event::parse(&event.line()), Some(event.clone()));
         assert!(!event.line().contains("proof"));
         let committed = Event::new(1, 2, State::SourceCommitted, Some(7));
         assert_eq!(Event::parse(&committed.line()), Some(committed));

@@ -644,7 +644,12 @@ mod implementation {
         /// The native loop is outside callbacks. It has drained physical client
         /// transitions and fenced earlier effects before handing held keys back.
         fn transfer_shared_keys(&mut self, _epoch: CaptureEpoch, _retained: &Keys) {}
-        fn pointer(&mut self, point: ReceivePoint) -> Result<(), NativeFailure>;
+        fn pointer(
+            &mut self,
+            point: ReceivePoint,
+            expires: u64,
+            motion_only: bool,
+        ) -> Result<(), ReceiveError>;
         fn pointer_cutoff(&self) -> Result<u64, NativeFailure> {
             Err(NativeFailure::BeforeSubmission)
         }
@@ -1016,10 +1021,11 @@ mod implementation {
                             && active.pointer_cutoff.is_none()
                         {
                             if let Some(point) = cursor {
-                                if self.data_guard(backend, epoch, request, expires, now)
-                                    && backend.pointer(point).is_err()
-                                {
-                                    self.fail();
+                                if self.data_guard(backend, epoch, request, expires, now) {
+                                    match backend.pointer(point, expires, false) {
+                                        Ok(()) | Err(ReceiveError::Stale) => {}
+                                        Err(_) => self.fail(),
+                                    }
                                 }
                             }
                         }
@@ -1225,10 +1231,14 @@ mod implementation {
                 self.submit_input(backend, key, false)?;
                 return Ok(Reply::Ack(ReceiveAck::Submitted));
             }
-            if let Err(error) = backend.pointer(cursor) {
-                self.fail();
+            if let Err(error) = backend.pointer(cursor, expires, event.is_none()) {
+                // A cancelled command rejected before the SDK has no uncertain
+                // effect. Drain the epoch without poisoning the next admission.
+                if error != ReceiveError::Stale {
+                    self.fail();
+                }
                 self.retire();
-                return Err(ReceiveError::Native(error));
+                return Err(error);
             }
             if let Some(event) = event {
                 let late = backend.now_ms().max(now);
@@ -1662,10 +1672,15 @@ mod implementation {
                 assert!(!self.pending && self.physical.is_empty());
                 self.retained = Some(*retained);
             }
-            fn pointer(&mut self, _point: ReceivePoint) -> Result<(), NativeFailure> {
+            fn pointer(
+                &mut self,
+                _point: ReceivePoint,
+                _expires: u64,
+                _motion_only: bool,
+            ) -> Result<(), ReceiveError> {
                 self.effects.push(Effect::Pointer);
                 if self.fail_pointer {
-                    return Err(NativeFailure::BeforeSubmission);
+                    return Err(ReceiveError::Native(NativeFailure::BeforeSubmission));
                 }
                 self.clock = self.clock.saturating_add(self.advance_pointer);
                 if let (Some(control), Some(epoch)) = (&self.recover_in_pointer, self.epoch) {

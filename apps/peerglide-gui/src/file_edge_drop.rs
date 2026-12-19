@@ -46,7 +46,9 @@ pub(super) enum Event {
 pub(super) struct Offer {
     native: bool,
     hovering: Arc<AtomicBool>,
+    basename: Arc<std::sync::OnceLock<String>>,
     ready: Arc<AtomicBool>,
+    crossing: Arc<AtomicBool>,
     ticket: Option<EdgeCopy>,
     pending: Option<PathBuf>,
     pub(super) pin: Pin,
@@ -95,7 +97,9 @@ impl Offer {
         Ok(Self {
             native: false,
             hovering: Arc::default(),
+            basename: Arc::default(),
             ready: Arc::default(),
+            crossing: Arc::default(),
             ticket: None,
             pending: None,
             pin,
@@ -156,6 +160,10 @@ impl Offer {
         }
     }
 
+    pub(super) fn deferred(&self) -> bool {
+        self.ticket.as_ref().is_some_and(EdgeCopy::deferred)
+    }
+
     pub(super) fn advance(&mut self, app: &mut App) -> Result<Option<CopyFile>> {
         if self.native {
             let peer = app.worker_state.as_ref().and_then(|w| w.peer_address());
@@ -177,24 +185,36 @@ impl Offer {
                 return Ok(Some((path, None)));
             }
             let ticket = self.ticket.as_mut().context("松手过早")?;
+            if let Some(name) = self.basename.get() {
+                ensure!(drop_name(&path) == Some(name.as_str()), "拖放文件名已变化");
+            }
             ticket.drop_file(app)?;
             self.pending = Some(path);
         }
-        if self.native && self.pending.is_none() {
-            if self.hovering.load(Ordering::Acquire) {
-                if self.ticket.is_none() {
-                    self.ticket = Some(EdgeCopy::begin(app, true)?);
-                }
-            } else if self.ticket.is_some() {
-                anyhow::bail!("已离开边沿，拖放取消");
-            }
+        if self.native
+            && self.pending.is_none()
+            && self.hovering.load(Ordering::Acquire)
+            && self.ticket.is_none()
+        {
+            self.ticket = Some(EdgeCopy::begin(app, true, self.basename.get().cloned())?);
         }
         if let Some(ticket) = &mut self.ticket {
-            if let Some(id) = ticket.poll(app)? {
+            let source = Some((self.live.as_ref(), self.hovering.as_ref()));
+            if let Some(id) = ticket.poll(app, &self.pin, source)? {
                 self.validate_drop(app, Instant::now())?;
                 return Ok(Some((self.pending.take().context("未收到文件")?, Some(id))));
             }
-            self.ready.store(ticket.ready(), Ordering::Release);
+            if self.pending.is_none()
+                && !self.hovering.load(Ordering::Acquire)
+                && !ticket.source_committed()
+            {
+                anyhow::bail!("已离开边沿，拖放取消");
+            }
+            self.crossing.store(ticket.deferred(), Ordering::Release);
+            self.ready.store(
+                ticket.ready() && (!ticket.deferred() || ticket.source_committed()),
+                Ordering::Release,
+            );
             self.parent.request_repaint_after(Duration::from_millis(20));
             self.parent.request_repaint_of(self.id);
         }
@@ -226,7 +246,9 @@ impl Offer {
         let live = self.live.clone();
         let native = self.native;
         let hovering = self.hovering.clone();
+        let basename = self.basename.clone();
         let ready = self.ready.clone();
+        let crossing = self.crossing.clone();
         let attempts = self.attempts.clone();
         let sender = self.sender.clone();
         let placement = self.placement;
@@ -262,7 +284,16 @@ impl Offer {
                 return;
             }
             if native {
-                let over = aligned && ui.input(|i| i.raw.hovered_files.len() == 1);
+                let over = aligned
+                    && ui.input(|i| {
+                        let [file] = i.raw.hovered_files.as_slice() else {
+                            return false;
+                        };
+                        let Some(name) = file.path.as_deref().and_then(drop_name) else {
+                            return basename.get().is_none();
+                        };
+                        basename.get_or_init(|| name.to_owned()) == name
+                    });
                 if hovering.swap(over, Ordering::AcqRel) != over {
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
@@ -284,12 +315,20 @@ impl Offer {
             }
             ui.painter()
                 .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
-            let label = if armed {
+            let label = if crossing.load(Ordering::Acquire) {
+                if armed {
+                    "拖到另一台的目标位置松开"
+                } else {
+                    "按住并继续移动"
+                }
+            } else if armed {
                 "松开发送"
             } else if hovering.load(Ordering::Acquire) {
                 "等待另一台就绪"
+            } else if !native {
+                "拖入一个文件，松开发送"
             } else {
-                "拖入单个文件发送"
+                "拖入后向另一台预告文件名"
             };
             ui.centered_and_justified(|ui| ui.strong(label));
         });
@@ -341,6 +380,12 @@ fn aligned(rect: egui::Rect, expected: egui::Pos2) -> bool {
             .abs()
             .max_elem()
             <= ALIGNMENT
+}
+
+fn drop_name(path: &std::path::Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    (path.is_absolute() && crate::transport::drag_intent::deferred::valid_name(name))
+        .then_some(name)
 }
 
 fn drop_event(files: &[egui::DroppedFileHandle], aligned: bool) -> Option<Event> {
@@ -496,6 +541,16 @@ mod tests {
         let mirrored = display(3, [-1200.0, -200.0, 0.0, 700.0]);
         let layout = Layout::new(primary.id, vec![primary, mirrored]).unwrap();
         assert!(placement(&layout, Edge::Left, 1.0).is_err());
+    }
+
+    #[test]
+    fn only_the_exact_portable_basename_is_disclosed() {
+        let root = std::env::temp_dir().join("private-folder");
+        for name in ["报告 😀.tar.gz", "a.b.CSV", "README"] {
+            assert_eq!(drop_name(&root.join(name)), Some(name));
+        }
+        assert_eq!(drop_name(&root.join("CON.txt")), None);
+        assert_eq!(drop_name(std::path::Path::new("relative.txt")), None);
     }
 
     #[test]

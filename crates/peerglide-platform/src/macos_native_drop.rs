@@ -1,5 +1,6 @@
 //! Copy-only AppKit drag from a real local mouse-down event on the UI thread.
 use crate::copy_drag::{drag_millis, validate_png, validate_text};
+use crate::deferred_drop::{DeferredDrop, DeferredOutcome};
 use anyhow::{ensure, Context, Result};
 use std::{
     ffi::{c_char, c_void, CStr, OsStr},
@@ -17,6 +18,18 @@ type NativePromiseWriter =
     extern "C" fn(*mut c_void, *const c_char, *mut c_void, PromiseAdmission) -> bool;
 
 extern "C" {
+    fn linko_macos_deferred_file_start(
+        name: *const u8,
+        bytes: usize,
+        gesture_millis: u32,
+        delivery_millis: u32,
+        context: *mut c_void,
+        write: NativePromiseWriter,
+        check: extern "C" fn(*mut c_void, u8) -> bool,
+        destroy: extern "C" fn(*mut c_void),
+        owner: *mut *mut c_void,
+        origin: *mut c_void,
+    ) -> i32;
     fn linko_macos_copy_drag_start(
         path: *const u8,
         bytes: usize,
@@ -50,6 +63,101 @@ extern "C" {
     fn linko_macos_copy_drag_started(owner: *mut c_void) -> bool;
     fn linko_macos_copy_drag_cancel(owner: *mut c_void);
     fn linko_macos_copy_drag_release(owner: *mut c_void);
+}
+
+/// Owns the native gesture on AppKit's main thread. File consent and
+/// verification are awaited only on the native promise operation queue.
+pub struct DeferredDrag {
+    ticket: DeferredDrop,
+    drag: Drag,
+}
+
+impl DeferredDrag {
+    pub fn start(ticket: DeferredDrop, name: &str, press: HandoffPress) -> Result<Self> {
+        ensure!(
+            peerglide_transfer::valid_name(name),
+            "invalid native drop name"
+        );
+        let (gesture, delivery) = ticket.limits()?;
+        let context = Box::into_raw(Box::new(ticket.clone())).cast();
+        let drag = Drag::start(|owner| {
+            // SAFETY: AppKit takes ownership of the box and retains its
+            // source until all promise calls finish. The tagged press stays
+            // live through the start call.
+            unsafe {
+                linko_macos_deferred_file_start(
+                    name.as_ptr(),
+                    name.len(),
+                    gesture,
+                    delivery,
+                    context,
+                    deferred_write,
+                    deferred_check,
+                    deferred_destroy,
+                    owner,
+                    press.0,
+                )
+            }
+        })?;
+        Ok(Self { ticket, drag })
+    }
+
+    pub fn started(&self) -> bool {
+        self.ticket.started() && self.drag.started()
+    }
+
+    pub fn outcome(&self) -> Option<DeferredOutcome> {
+        self.drag.outcome().map(|outcome| match outcome {
+            Outcome::Copied => DeferredOutcome::Copied,
+            Outcome::Cancelled => DeferredOutcome::Cancelled,
+            Outcome::Unknown => DeferredOutcome::Unknown,
+        })
+    }
+}
+
+impl Drop for DeferredDrag {
+    fn drop(&mut self) {
+        self.ticket.cancel();
+        self.drag.request_cancel();
+    }
+}
+
+extern "C" fn deferred_check(context: *mut c_void, phase: u8) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the promise source retains its context during this call.
+        unsafe { context.cast::<DeferredDrop>().as_ref() }
+            .is_some_and(|ticket| ticket.native_check(phase))
+    }))
+    .unwrap_or(false)
+}
+
+extern "C" fn deferred_write(
+    context: *mut c_void,
+    destination: *const c_char,
+    owner: *mut c_void,
+    can_write: PromiseAdmission,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ticket) = (unsafe { context.cast::<DeferredDrop>().as_ref() }) else {
+            return false;
+        };
+        if destination.is_null() {
+            return false;
+        }
+        // SAFETY: AppKit's copied destination C string and source remain
+        // alive until the synchronous promise-operation callback returns.
+        let destination = unsafe { CStr::from_ptr(destination) };
+        let path = Path::new(OsStr::from_bytes(destination.to_bytes()));
+        ticket.write(path, &|| unsafe { can_write(owner) })
+    }))
+    .unwrap_or(false)
+}
+
+extern "C" fn deferred_destroy(context: *mut c_void) {
+    // SAFETY: the native provider transfers the boxed ticket back exactly once.
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(context.cast::<DeferredDrop>()));
+    }));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,7 +425,14 @@ mod tests {
     use super::*;
 
     extern "C" {
+        fn linko_macos_deferred_copy_regression() -> i32;
         fn linko_macos_guarded_copy_regression() -> i32;
+    }
+
+    #[test]
+    fn deferred_appkit_copy_requires_release_and_a_single_promise_target() {
+        // SAFETY: the fixture exercises in-memory native admission state.
+        assert_eq!(unsafe { linko_macos_deferred_copy_regression() }, 0);
     }
 
     #[test]

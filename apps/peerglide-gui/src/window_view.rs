@@ -12,6 +12,15 @@ enum Control {
     Accept,
 }
 
+fn preview_image(size: [usize; 2], rgba: &[u8]) -> egui::ColorImage {
+    // The worker already returns premultiplied RGBA. Color32 requires 4-byte
+    // alignment, which a byte buffer does not guarantee.
+    match bytemuck::try_cast_slice::<u8, egui::Color32>(rgba) {
+        Ok(pixels) => egui::ColorImage::new(size, pixels.to_vec()),
+        Err(_) => egui::ColorImage::from_rgba_premultiplied(size, rgba),
+    }
+}
+
 enum State {
     Starting,
     Pick(Vec<String>),
@@ -26,17 +35,19 @@ struct Job {
     pin: data_access::Pin,
     controls: mpsc::Sender<Control>,
     state: watch::Receiver<State>,
-    frames: watch::Receiver<Option<(Instant, Vec<u8>)>>,
+    frames: watch::Receiver<Option<std::sync::Arc<session::Frame>>>,
     _cancel: oneshot::Sender<()>,
     result: oneshot::Receiver<bool>,
     started: Instant,
-    connected: bool,
+    observed_connection: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
     job: Option<Job>,
     image: Option<(Instant, egui::TextureHandle)>,
+    #[cfg(all(test, target_os = "macos"))]
+    stripe: Option<usize>,
     failed: bool,
 }
 
@@ -58,24 +69,30 @@ impl Panel {
         }
         let width = ui.available_width().min(640.0);
         ui.vertical_centered(|ui| {
-            ui.image((texture.id(), egui::vec2(width, width * 0.75)));
+            let size = egui::vec2(width, width / texture.aspect_ratio());
+            ui.image((texture.id(), size));
         });
         true
     }
 }
 
 impl App {
-    fn begin_view(&mut self, sending: bool) -> Result<()> {
+    fn begin_view(&mut self, sending: bool, ctx: &egui::Context) -> Result<()> {
         let target = data_access::default_target(self, 24879)
             .filter(|addr| match addr.ip() {
                 std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
                 _ => false,
             })
             .context("请先连接局域网设备")?;
-        self.start_window_job(sending, target)
+        self.start_window_job(sending, target, ctx)
     }
 
-    fn start_window_job(&mut self, sending: bool, target: std::net::SocketAddr) -> Result<()> {
+    fn start_window_job(
+        &mut self,
+        sending: bool,
+        target: std::net::SocketAddr,
+        ctx: &egui::Context,
+    ) -> Result<()> {
         anyhow::ensure!(session::available() && self.window_view.job.is_none());
         let (pin, identity, cert) = data_access::Pin::load(self)?;
         let (controls, commands) = mpsc::channel(1);
@@ -90,6 +107,7 @@ impl App {
             controls: commands,
             state,
             frames,
+            repaint: Some(ctx.clone()),
         };
         std::thread::Builder::new()
             .name("window-view".into())
@@ -123,7 +141,7 @@ impl App {
             _cancel: cancel,
             result,
             started: Instant::now(),
-            connected: self.connected,
+            observed_connection: self.connected,
         });
         Ok(())
     }
@@ -136,7 +154,7 @@ impl App {
             || self.page != Page::Sharing
             || self.window_hidden
             || self.stopping.is_some()
-            || (job.connected && !self.connected)
+            || (job.observed_connection && !self.connected)
             || job.started.elapsed() >= Duration::from_secs(600)
         {
             self.window_view.stop();
@@ -146,7 +164,10 @@ impl App {
         let Some(job) = &mut panel.job else {
             return;
         };
-        ctx.request_repaint_after(Duration::from_millis(40));
+        // Viewing can start independently while the input worker is still connecting.
+        job.observed_connection |= self.connected;
+        let interval = if panel.image.is_some() { 16 } else { 40 };
+        ctx.request_repaint_after(Duration::from_millis(interval));
         match job.result.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
             outcome => {
@@ -156,10 +177,24 @@ impl App {
             }
         }
         if job.frames.has_changed().unwrap_or(false) {
-            if let Some((stamp, data)) = job.frames.borrow_and_update().as_ref() {
-                let image = egui::ColorImage::from_rgba_unmultiplied([640, 480], data);
-                let texture = ctx.load_texture("window-view", image, egui::TextureOptions::LINEAR);
-                panel.image = Some((*stamp, texture));
+            // Release the watch guard before converting 1080p pixels. Otherwise
+            // send_replace stalls the receiver's single-threaded runtime.
+            let latest = job.frames.borrow_and_update().clone();
+            if let Some(frame) = latest {
+                #[cfg(all(test, target_os = "macos"))]
+                if frame.hd && std::env::var_os("LINKO_MOTION_COUNTS").is_some() {
+                    let row = &frame.pixels[540 * 1920 * 4..541 * 1920 * 4];
+                    panel.stripe = row.as_chunks::<4>().0.iter().position(|p| p[1] > 180);
+                }
+                let image = preview_image(session::dimensions(frame.hd), &frame.pixels);
+                let options = egui::TextureOptions::LINEAR;
+                if let Some((stamp, texture)) = &mut panel.image {
+                    texture.set(image, options);
+                    *stamp = frame.stamp;
+                } else {
+                    let texture = ctx.load_texture("window-view", image, options);
+                    panel.image = Some((frame.stamp, texture));
+                }
             }
         }
         if panel
@@ -237,7 +272,7 @@ impl App {
                 .add_enabled(enabled, egui::Button::new("接收邀请"))
                 .clicked();
             if select || receive {
-                if self.begin_view(select).is_err() {
+                if self.begin_view(select, ui.ctx()).is_err() {
                     self.window_view.failed = true;
                 }
                 ui.ctx().request_repaint();
@@ -260,6 +295,17 @@ mod tests {
     use super::*;
     use crate::Identity;
 
+    #[test]
+    fn preview_preserves_rgba_at_every_byte_alignment() {
+        let mut bytes = [0; 11];
+        for offset in 0..4 {
+            let rgba = &mut bytes[offset..offset + 8];
+            rgba.copy_from_slice(&[35, 7, 4, 128, 0, 64, 255, 255]);
+            let reference = egui::ColorImage::from_rgba_premultiplied([2, 1], rgba);
+            assert_eq!(preview_image([2, 1], rgba).pixels, reference.pixels);
+        }
+    }
+
     fn wait_for_panel(
         app: &mut App,
         ctx: &egui::Context,
@@ -275,6 +321,68 @@ mod tests {
             anyhow::ensure!(Instant::now() < deadline, "window panel timeout");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn measure_motion(viewer: &mut App, ctx: &egui::Context) -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let start = Instant::now();
+        let mut last = None;
+        let mut drawn = 0;
+        let mut next = 0;
+        let mut changes = 0;
+        let mut stripe = None;
+        let (wake, events) = std::sync::mpsc::sync_channel(1);
+        ctx.set_request_repaint_callback(move |request| {
+            if request.delay.is_zero() {
+                let _ = wake.try_send(());
+            }
+        });
+        let mut poll = Duration::ZERO;
+        let mut paint = Duration::ZERO;
+        let mut ticks = 0;
+        while start.elapsed() < Duration::from_secs(12) {
+            let tick = Instant::now();
+            viewer.poll_window_view(ctx);
+            let prepared = Instant::now();
+            poll += prepared.duration_since(tick);
+            let panel = &viewer.window_view;
+            let (stamp, texture) = panel.image.as_ref().context("lost preview")?;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(panel.preview(ui));
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            let meshes = ctx.tessellate(shapes, output.pixels_per_point);
+            // This headless backend consumes meshes but has no GPU texture store.
+            output.drop_without_applying_deltas();
+            paint += prepared.elapsed();
+            ticks += 1;
+            let visible = meshes.iter().any(|item| match &item.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh.texture_id == texture.id(),
+                _ => false,
+            });
+            if visible && last != Some(*stamp) {
+                drawn += 1;
+                last = Some(*stamp);
+                if panel.stripe.is_some() && panel.stripe != stripe {
+                    changes += 1;
+                }
+                stripe = panel.stripe;
+            }
+            if start.elapsed().as_secs() >= next {
+                let ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+                let pollms = poll.as_millis();
+                let paintms = paint.as_millis();
+                eprintln!(
+                    "Motion display ms={ms} drawn={drawn} changes={changes} ticks={ticks} pollms={pollms} paintms={paintms}"
+                );
+                next += 1;
+            }
+            let _ = events.recv_timeout(Duration::from_millis(16).saturating_sub(tick.elapsed()));
+        }
+        anyhow::ensure!(changes > 1, "moving stripe not observed");
+        Ok(())
     }
 
     #[test]
@@ -295,15 +403,17 @@ mod tests {
             app.page = Page::Sharing;
         }
         let ctx = egui::Context::default();
+        #[cfg(target_os = "macos")]
+        eprintln!("Motion begin");
         let target = "127.0.0.1:24880".parse()?;
-        viewer.start_window_job(false, target)?;
+        viewer.start_window_job(false, target, &ctx)?;
         wait_for_panel(&mut viewer, &ctx, |panel| {
             panel
                 .job
                 .as_ref()
                 .is_some_and(|job| matches!(*job.state.borrow(), State::Listening))
         })?;
-        source.start_window_job(true, target)?;
+        source.start_window_job(true, target, &ctx)?;
         wait_for_panel(&mut source, &ctx, |panel| {
             panel
                 .job
@@ -329,6 +439,12 @@ mod tests {
         let job = viewer.window_view.job.as_ref().context("missing invite")?;
         anyhow::ensure!(job.controls.try_send(Control::Accept).is_ok());
         wait_for_panel(&mut viewer, &ctx, |panel| panel.image.is_some())?;
+        let texture = &viewer.window_view.image.as_ref().unwrap().1;
+        assert_eq!(texture.size(), [1920, 1080]);
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("LINKO_MOTION_COUNTS").is_some() {
+            measure_motion(&mut viewer, &ctx)?;
+        }
         assert!(source.window_view.active());
         let stopped = Instant::now();
         viewer.window_view.stop();
@@ -353,8 +469,9 @@ mod tests {
         std::fs::write(app.dir.join("trusted-peer.crt.der"), &peer.certificate)?;
         app.config.fingerprint = Some(peer.fingerprint());
         let ctx = egui::Context::default();
-        for mode in 0..5 {
+        for mode in 0..7 {
             app.page = Page::Sharing;
+            app.connected = mode == 4;
             let (pin, _, _) = data_access::Pin::load(&app)?;
             let (controls, _commands) = mpsc::channel(1);
             let (_state, state) = watch::channel(State::Watching);
@@ -369,9 +486,17 @@ mod tests {
                 _cancel: cancel,
                 result,
                 started: Instant::now(),
-                connected: false,
+                observed_connection: app.connected,
             });
-            pixels.send_replace(Some((Instant::now(), vec![255; 640 * 480 * 4])));
+            let [width, height] = session::dimensions(mode == 5);
+            let frame = |value| {
+                std::sync::Arc::new(session::Frame {
+                    stamp: Instant::now(),
+                    hd: mode == 5,
+                    pixels: vec![value; width * height * 4],
+                })
+            };
+            pixels.send_replace(Some(frame(255)));
             app.poll_window_view(&ctx);
             assert!(app.window_view.image.is_some());
             match mode {
@@ -379,6 +504,14 @@ mod tests {
                 1 => finish.send(false).unwrap(),
                 2 => app.page = Page::Displays,
                 3 => app.window_view.job.as_mut().unwrap().started -= Duration::from_secs(601),
+                4 => app.connected = false,
+                5 => {
+                    app.connected = true;
+                    app.poll_window_view(&ctx);
+                    assert!(app.window_view.image.is_some());
+                    app.connected = false;
+                    pixels.send_replace(Some(frame(0)));
+                }
                 _ => app.stop(),
             }
             app.poll_window_view(&ctx);

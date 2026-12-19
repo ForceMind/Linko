@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "ingress.h"
 static void checkIngress(void) {
@@ -7,7 +8,8 @@ static void checkIngress(void) {
     unsigned char key[MicKeyBytes] = {0};
     MicPacket p = {0};
     short out[LinkoLimit * 2];
-    assert(sizeof(p) == 1008);
+    assert(sizeof(p) == 1016);
+    p.opened = 1;
     p.sequence = p.generation = 1;
     p.samples[0] = 36;
     assert(!MicSubmit(&q, key, 1, &p, 1));
@@ -41,6 +43,7 @@ static void checkIngress(void) {
     MicPull(&q, out, 1, 534);
     assert(!out[0] && !q.writer);
     p.sequence = 1;
+    p.opened = 535;
     assert(!MicSubmit(&q, key, 1, &p, 535));
     ++p.generation;
     assert(MicSubmit(&q, key, 2, &p, 536));
@@ -49,6 +52,39 @@ static void checkIngress(void) {
     assert(MicSubmit(&q, key, 2, &p, 537));
     MicPull(&q, out, 1, 538);
     assert(!out[0] && !q.writer);
+    MicQueue replay = {0};
+    p.opened = 540;
+    p.sequence = p.generation = 1;
+    assert(MicSubmit(&replay, key, 1, &p, 540));
+    MicPacket first = p;
+    p.sequence = 0;
+    assert(MicSubmit(&replay, key, 1, &p, 541));
+    ++p.generation;
+    p.sequence = 1;
+    p.opened = 542;
+    assert(MicSubmit(&replay, key, 1, &p, 542));
+    p.sequence = 0;
+    assert(MicSubmit(&replay, key, 1, &p, 543));
+    if (MicSubmit(&replay, key, 1, &first, 544)) {
+        fputs("Regression: retired first writer reactivated after second close\n", stderr);
+        exit(1);
+    }
+    assert(!replay.writer && !replay.count);
+    ++p.generation;
+    p.sequence = 1;
+    p.opened = 546;
+    assert(!MicSubmit(&replay, key, 1, &p, 545));
+    p.opened = 545;
+    assert(MicSubmit(&replay, key, 1, &p, 545));
+    p.sequence = 0;
+    p.opened = 540;
+    assert(!MicSubmit(&replay, key, 1, &p, 546));
+    p.opened = 545;
+    assert(MicSubmit(&replay, key, 1, &p, 546));
+    ++p.generation;
+    p.sequence = 1;
+    p.opened = 547;
+    assert(!MicSubmit(&replay, key, 1, &p, 547 + MicFreshMs));
     puts("Endpoint ownership, queue, expiry, replay and retirement passed");
 }
 int main(void) {

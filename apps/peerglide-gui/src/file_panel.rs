@@ -132,6 +132,8 @@ pub(super) struct Panel {
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     incoming_drag: Option<super::file_drop_reservation::EdgeCopy>,
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+    deferred_delivery: Option<super::file_drop_reservation::DeferredDelivery>,
+    #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     drop_id: Option<[u8; 16]>,
     source: String,
     destination: String,
@@ -148,7 +150,10 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn is_active(&self) -> bool {
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-        if self.export.active() || self.sending_handoff.is_some() {
+        if self.export.active()
+            || self.sending_handoff.is_some()
+            || self.deferred_delivery.is_some()
+        {
             return true;
         }
         self.active.is_some() || self.edge_active()
@@ -218,6 +223,7 @@ impl Panel {
         if let Some(ticket) = self.incoming_drag.take() {
             ticket.cancel(app);
         }
+        self.deferred_delivery = None;
         self.drop_id = None;
     }
 
@@ -241,16 +247,58 @@ impl Panel {
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         if _ctx.viewport_id() == egui::ViewportId::ROOT {
             self.tick_edge(app, _ctx);
+            if let Some(delivery) = &mut self.deferred_delivery {
+                let result = if receive_context(app, _ctx) {
+                    delivery.tick(app)
+                } else {
+                    Err(anyhow::anyhow!("文件拖放会话已变化"))
+                };
+                match result {
+                    Ok(None) => _ctx.request_repaint_after(std::time::Duration::from_millis(40)),
+                    Ok(Some(outcome)) => {
+                        use peerglide_platform::deferred_drop::DeferredOutcome;
+                        self.deferred_delivery = None;
+                        if let Some(active) = self
+                            .active
+                            .as_mut()
+                            .filter(|job| !job.stopping && outcome != DeferredOutcome::Copied)
+                        {
+                            active.job.stop();
+                            active.offer = None;
+                            active.stopping = true;
+                        }
+                        self.notice = match outcome {
+                            DeferredOutcome::Copied => "文件已交给目标应用。",
+                            DeferredOutcome::Cancelled => "目标应用已取消，本次拖放结束。",
+                            DeferredOutcome::Unknown => "请检查目标应用，结果未确认。",
+                        }
+                        .into();
+                    }
+                    Err(_) => {
+                        self.deferred_delivery = None;
+                        if let Some(active) = self.active.as_mut().filter(|job| !job.stopping) {
+                            active.job.stop();
+                            active.offer = None;
+                            active.stopping = true;
+                        }
+                        self.notice = "拖放许可已结束，已接收的文件保留。".into();
+                    }
+                }
+            }
             if let Some(ticket) = &mut self.incoming_drag {
                 let listening = self
                     .active
                     .as_ref()
-                    .is_some_and(|a| !a.stopping && a.pin.matches(app) && a.offer.is_none());
-                if !listening || !source_context(app, _ctx) {
-                    self.stop_edge(app);
+                    .filter(|a| !a.stopping && a.pin.matches(app) && a.offer.is_none());
+                let context = if ticket.dragging_target() {
+                    receive_context(app, _ctx)
                 } else {
-                    match ticket.poll(app) {
+                    source_context(app, _ctx)
+                };
+                if let Some(active) = listening.filter(|_| context) {
+                    match ticket.poll(app, &active.pin, None) {
                         Ok(Some(id)) => {
+                            self.deferred_delivery = ticket.take_delivery();
                             self.incoming_drag = None;
                             self.drop_id = Some(id);
                         }
@@ -259,6 +307,8 @@ impl Panel {
                         }
                         Err(_) => self.stop_edge(app),
                     }
+                } else {
+                    self.stop_edge(app);
                 }
             }
             self.tick_source_handoff(app, _ctx);
@@ -355,14 +405,23 @@ impl Panel {
                     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
                     if !active.stopping && active.pin.matches(app) {
                         if let Some(file) = result.file {
-                            let direct = active.direct.take().filter(|link| link.local(app));
-                            self.export.received(
-                                app,
-                                active.pin.clone(),
-                                file,
-                                Some(_bind),
-                                direct,
-                            );
+                            if let Some(delivery) = &mut self.deferred_delivery {
+                                if outcome != FileOutcome::Committed
+                                    || active.pin.recheck(app).is_err()
+                                    || delivery.submit(&active.pin, file).is_err()
+                                {
+                                    self.deferred_delivery = None;
+                                }
+                            } else {
+                                let direct = active.direct.take().filter(|link| link.local(app));
+                                self.export.received(
+                                    app,
+                                    active.pin.clone(),
+                                    file,
+                                    Some(_bind),
+                                    direct,
+                                );
+                            }
                         }
                     }
                     let local = outcome_label(outcome, true);
@@ -403,7 +462,13 @@ impl Panel {
                 }
                 Event::Offer(offer) => {
                     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-                    if self.drop_id.take().is_some_and(|id| id != offer.id) {
+                    if self.drop_id.take().is_some_and(|id| id != offer.id)
+                        || self
+                            .deferred_delivery
+                            .as_ref()
+                            .is_some_and(|delivery| !delivery.matches_offer(offer.id, &offer.name))
+                    {
+                        self.deferred_delivery = None;
                         active.job.stop();
                         active.stopping = true;
                         self.notice = "文件与本次拖放不匹配，已取消。".into();
@@ -422,7 +487,13 @@ impl Panel {
             }
             self.active = None;
             #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-            self.stop_edge(app);
+            if self
+                .deferred_delivery
+                .as_ref()
+                .is_none_or(|delivery| !delivery.submitted())
+            {
+                self.stop_edge(app);
+            }
         }
     }
 
@@ -461,6 +532,8 @@ impl Panel {
         anyhow::ensure!(self.active.is_none(), "请先结束当前文件任务");
         anyhow::ensure!(!self.edge_active(), "请先关闭边沿发送");
         anyhow::ensure!(!self.handoff_active(), "请先撤回本次文件预约");
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        anyhow::ensure!(self.deferred_delivery.is_none(), "请先结束目标应用的拖放");
         let (pin, identity, peer) = Pin::load(app)?;
         anyhow::ensure!(
             expected.is_none_or(|expected| *expected == pin),
@@ -522,7 +595,10 @@ impl Panel {
     #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
     fn arm_edge(&mut self, app: &App, ctx: &egui::Context) -> Result<()> {
         anyhow::ensure!(
-            self.active.is_none() && self.edge.is_none() && !self.export.active(),
+            self.active.is_none()
+                && self.edge.is_none()
+                && !self.export.active()
+                && self.deferred_delivery.is_none(),
             "请先结束当前文件或拖放任务"
         );
         let (pin, _, _) = Pin::load(app)?;
@@ -568,7 +644,7 @@ impl Panel {
             target: offer.target,
             source,
             resume_id,
-            prepare_handoff: resume_id.is_some(),
+            prepare_handoff: resume_id.is_some() && !offer.deferred(),
         };
         if let Err(error) = self.start_job(app, request, Some(&offer.pin)) {
             self.notice = error.to_string();
@@ -696,7 +772,28 @@ impl Panel {
             },
             Approval::Decline => Decision::Decline,
         };
-        active.job.decide(decision).context("本次文件请求已结束")?;
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        if let Some(delivery) = &mut self.deferred_delivery {
+            if matches!(choice, Approval::Receive) {
+                anyhow::ensure!(
+                    active
+                        .offer
+                        .as_ref()
+                        .is_some_and(|offer| delivery.matches_offer(offer.id, &offer.name)),
+                    "文件与本次拖放不匹配"
+                );
+                delivery.approve()?;
+            } else {
+                self.deferred_delivery = None;
+            }
+        }
+        if active.job.decide(decision).is_err() {
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            {
+                self.deferred_delivery = None;
+            }
+            anyhow::bail!("本次文件请求已结束");
+        }
         active.offer = None;
         self.notice = "正在处理本次文件请求。".into();
         Ok(())
@@ -705,6 +802,8 @@ impl Panel {
     pub(super) fn ui(&mut self, app: &mut App, ui: &mut egui::Ui) {
         let paired = data_access::ready(app);
         let ready = paired && !self.handoff_active();
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        let ready = ready && self.deferred_delivery.is_none();
         if !paired {
             ui.vertical_centered(|ui| {
                 super::visual_assets::handoff_art(ui, super::icons::Icon::Folder);
@@ -814,7 +913,7 @@ impl Panel {
                 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
                 if result.is_ok() && super::file_edge_drop::native_session(app) {
                     self.incoming_drag =
-                        super::file_drop_reservation::EdgeCopy::begin(app, false).ok();
+                        super::file_drop_reservation::EdgeCopy::begin(app, false, None).ok();
                 }
                 if let Err(error) = result {
                     self.notice = error.to_string();
@@ -841,6 +940,14 @@ impl Panel {
         }
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         self.source_handoff_ui(app, ui);
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        if self.deferred_delivery.is_some() && self.active.is_none() {
+            ui.label("等待目标应用完成本次复制。");
+            if ui.button("取消目标交付").clicked() {
+                self.deferred_delivery = None;
+                self.notice = "目标交付已取消，已接收文件保留。".into();
+            }
+        }
         if let Some(paused) = self.paused.as_ref().filter(|_| self.active.is_none()) {
             let name = task_label(&paused.request).to_owned();
             let confirmed = paused.confirmed;
@@ -882,7 +989,11 @@ impl Panel {
             ui.label(&self.notice);
         }
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
-        if self.active.is_none() && !self.edge_active() && self.sending_handoff.is_none() {
+        if self.active.is_none()
+            && !self.edge_active()
+            && self.sending_handoff.is_none()
+            && self.deferred_delivery.is_none()
+        {
             self.export.ui(app, ui);
         }
         ui.collapsing("接收历史与配额", |ui| {
@@ -944,6 +1055,13 @@ impl Panel {
     }
 
     fn active_ui(&mut self, app: &mut App, ui: &mut egui::Ui) {
+        #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+        if let Some(ticket) = &mut self.incoming_drag {
+            if ticket.target_ui(app, ui).is_err() {
+                self.stop_edge(app);
+                self.notice = "目标拖放已取消。".into();
+            }
+        }
         let Some(active) = self.active.as_ref() else {
             return;
         };
@@ -959,6 +1077,10 @@ impl Panel {
         }
         if let Some(offer) = &active.offer {
             ui.separator();
+            #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+            if self.deferred_delivery.is_some() {
+                ui.weak("接收并校验后，目标应用将获得同名副本。恢复暂存文件会取消拖放。");
+            }
             ui.label(format!("{} 字节", offer.size));
             ui.label(format!("续传编号 {}", encode_id(offer.id)));
             ui.weak("每个接收目录累计配额 8 GiB。已存在的文件会保留。");
@@ -1091,6 +1213,24 @@ fn source_context(app: &App, ctx: &egui::Context) -> bool {
             input.focused
                 && !input.viewport().close_requested()
                 && !input.viewport().minimized.unwrap_or(false)
+        })
+}
+
+// The OS copy can move to another foreground application. The independent
+// file permission and worker must remain valid until delivery completes.
+#[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
+fn receive_context(app: &App, ctx: &egui::Context) -> bool {
+    data_access::ready(app)
+        && app.config.allow
+        && app.page == super::Page::Transfers
+        && app.active_mode == Some(super::SessionMode::Native)
+        && !app.routed_active
+        && !app.window_hidden
+        && !app.recovery_blocked
+        && !app.input_terminal
+        && app.stopping.is_none()
+        && ctx.input(|input| {
+            !input.viewport().close_requested() && !input.viewport().minimized.unwrap_or(false)
         })
 }
 
