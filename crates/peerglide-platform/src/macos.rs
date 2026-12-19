@@ -871,6 +871,26 @@ pub(super) fn receive_pointer(
     )
 }
 
+#[cfg(test)]
+fn timed_display_call<T>(index: usize, call: impl FnOnce() -> T) -> T {
+    // Never borrow the event tap state across a CoreGraphics call.
+    let probe = STATE.with_borrow(|s| s.as_ref()?.gate.0.mouse_handoff_probe.get().cloned());
+    let Some(probe) = probe else {
+        return call();
+    };
+    probe.display_call.store(index as u64 + 1, Ordering::Release);
+    let start = std::time::Instant::now();
+    let value = call();
+    let us = start.elapsed().as_micros() as u64;
+    probe.display_call.store(0, Ordering::Release);
+    probe.display_last_us[index].store(us, Ordering::Relaxed);
+    probe.display_max_us[index].fetch_max(us, Ordering::Relaxed);
+    if index == 2 {
+        probe.display_checks.fetch_add(1, Ordering::Relaxed);
+    }
+    value
+}
+
 pub(super) fn receive_on_display(
     expected: display_layout::Display,
     _desktop: display_layout::Bounds,
@@ -883,10 +903,24 @@ pub(super) fn receive_on_display(
     // SAFETY: CoreGraphics checks the scalar ID, and the pointer coordinates
     // are only sent if the selected monitor still occupies that region.
     let (rect, rotation) = unsafe {
-        if CGDisplayIsActive(id) == 0 {
+        #[cfg(test)]
+        let active = timed_display_call(0, || CGDisplayIsActive(id));
+        #[cfg(not(test))]
+        let active = CGDisplayIsActive(id);
+        if active == 0 {
             return Err(NativeFailure::TargetLost);
         }
-        (CGDisplayBounds(id), CGDisplayRotation(id))
+        #[cfg(test)]
+        {
+            (
+                timed_display_call(1, || CGDisplayBounds(id)),
+                timed_display_call(2, || CGDisplayRotation(id)),
+            )
+        }
+        #[cfg(not(test))]
+        {
+            (CGDisplayBounds(id), CGDisplayRotation(id))
+        }
     };
     let actual = display_layout::Bounds {
         left: rect.origin.x,
@@ -1451,6 +1485,33 @@ mod tests {
         Ok(())
     }
 
+    async fn mapped_handoffs(driver: &mut ReceiveDriver, observer: &CaptureGate) -> Result<()> {
+        let epoch = driver.begin().await?;
+        let tap = observer.0.pointer_receipt.get().context("missing tap")?;
+        for round in 0..4 {
+            for step in 0..30 {
+                if step % 10 == 0 {
+                    ensure!(driver.heartbeat(epoch));
+                }
+                let x = if step % 2 == 0 { 0.51 } else { 0.49 };
+                let ack = driver
+                    .pointer(epoch, ReceivePoint { x, y: 0.5 })
+                    .await
+                    .with_context(|| format!("mapped burst {round} step {step}"))?;
+                ensure!(ack == ReceiveAck::Submitted);
+                tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+            }
+            let receipt = tap.latest(epoch).context("missing burst receipt")?;
+            driver.stop_pointer(epoch).await?;
+            ensure!(tap.observed(receipt));
+            ensure!(driver.heartbeat(epoch));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            driver.resume_pointer(epoch).await?;
+        }
+        ensure!(driver.release(epoch, None).await? != ReceiveAck::RecoveryRequired);
+        Ok(())
+    }
+
     async fn hosted_pointer_probes(mapped: bool) -> Result<()> {
         let gate = CaptureGate::default();
         let probe = Arc::new(crate::mouse_handoff_probe::Probe::default());
@@ -1533,7 +1594,7 @@ mod tests {
                 format!("macOS first move receipts: mapped={mapped} rounds=16\n").as_bytes(),
             )?;
             if mapped {
-                return Ok(());
+                return mapped_handoffs(&mut driver, &observer).await;
             }
             crate::mouse_handoff_probe::exercise(&mut driver, &probe, async || {
                 unsafe {
@@ -1555,7 +1616,29 @@ mod tests {
             .await
         }
         .await;
+        let pending = probe.display_call.load(Ordering::Acquire);
         let shutdown = session.shutdown();
+        if mapped {
+            let peaks = probe.display_max_us.each_ref();
+            let max = peaks.map(|v| v.load(Ordering::Relaxed));
+            let stages = probe.display_last_us.each_ref();
+            let last = stages.map(|v| v.load(Ordering::Relaxed));
+            let calls = probe.display_checks.load(Ordering::Relaxed);
+            let names = [
+                "none",
+                "CGDisplayIsActive",
+                "CGDisplayBounds",
+                "CGDisplayRotation",
+            ];
+            let pending = names[pending as usize];
+            std::io::Write::write_all(
+                &mut std::io::stdout().lock(),
+                format!("macOS display checks={calls} pending={pending} active_bounds_rotation_max_us={max:?} last_us={last:?}\n").as_bytes(),
+            )?;
+            if result.is_ok() {
+                ensure!(calls >= 139, "missing mapped display checks");
+            }
+        }
         if result.is_err() {
             let stages = probe.pointer_last_us.each_ref();
             let last = stages.map(|v| v.load(Ordering::Relaxed));

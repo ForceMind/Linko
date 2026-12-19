@@ -3,6 +3,14 @@
 这是既有 Rust 工程的延续，不是重建项目。仓库 ForceMind/Linko（原名PeerGlide），main，MIT。
 先重新读取 GitHub 当前 main/PR/Issues/CI，不把本文件中的历史 SHA 当作最新状态。
 
+### Mac 换手超时
+
+#509 两次 mapped=true 慢样本（155436590608、155449427665）分别在恢复移动和初始移动，
+显示器校验合计 531406、398007 微秒。原生换手测试的 macOS display checks 行按
+CGDisplayIsActive、CGDisplayBounds、CGDisplayRotation 顺序给出各自最大值和最近值。
+pending 取自关闭捕获前，表示当时在途调用，不能单凭峰值认定某次超时的根因。
+探针复用现有事件 tap，保留 250 毫秒命令期限。真机换手仍由 #3/C06 验收。
+
 ### 窗口观看与同源候选
 
 Mac 持续运动基线见 #509 的 dc8e00b，Actions 作业 155169227122。
