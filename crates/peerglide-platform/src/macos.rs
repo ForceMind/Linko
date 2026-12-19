@@ -42,7 +42,6 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> Rect;
-    fn CGDisplayIsActive(display: u32) -> i32;
     fn CGGetActiveDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayRotation(display: u32) -> f64;
     fn CGDisplayCopyDisplayMode(display: u32) -> Ref;
@@ -104,8 +103,11 @@ extern "C" {
 const MAX_ACTIVE_DISPLAYS: usize = 64;
 
 fn active_display_ids() -> Result<Vec<u32>> {
+    Ok(active_ids_in(&mut [0; MAX_ACTIVE_DISPLAYS + 1])?.to_vec())
+}
+
+fn active_ids_in(ids: &mut [u32; MAX_ACTIVE_DISPLAYS + 1]) -> Result<&[u32]> {
     // One extra element detects a truncated list instead of accepting a partial desktop.
-    let mut ids = [0; MAX_ACTIVE_DISPLAYS + 1];
     let mut count = 0;
     // SAFETY: ids has room for the requested capacity and count is writable.
     let result = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
@@ -115,7 +117,7 @@ fn active_display_ids() -> Result<Vec<u32>> {
         (1..=MAX_ACTIVE_DISPLAYS).contains(&count),
         "macOS display count outside the snapshot limit"
     );
-    Ok(ids[..count].to_vec())
+    Ok(&ids[..count])
 }
 
 fn display_metrics(
@@ -1769,14 +1771,14 @@ mod tests {
             let active = probe.active_queries.load(Ordering::Relaxed);
             let names = [
                 "none",
-                "CGDisplayIsActive",
+                "CGGetActiveDisplayList",
                 "CGDisplayBounds",
                 "CGDisplayRotation",
             ];
             let pending = names[pending as usize];
             std::io::Write::write_all(
                 &mut std::io::stdout().lock(),
-                format!("macOS display checks={calls} active_queries={active} pending={pending} active_bounds_rotation_max_us={max:?} last_us={last:?}\n").as_bytes(),
+                format!("macOS display checks={calls} active_queries={active} pending={pending} list_bounds_rotation_max_us={max:?} last_us={last:?}\n").as_bytes(),
             )?;
             if result.is_ok() {
                 ensure!(calls >= 139, "missing mapped display checks");

@@ -1,5 +1,5 @@
 //! A blocked WindowServer query must not own the event tap or a post permit.
-use super::{CGDisplayBounds, CGDisplayIsActive, CGDisplayRotation, Rect};
+use super::{active_ids_in, CGDisplayBounds, CGDisplayRotation, Rect, MAX_ACTIVE_DISPLAYS};
 use peerglide_actions::execution::NativeFailure;
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -11,6 +11,16 @@ type Job = (Query, Weak<Reply>);
 // One reader for the process, even if capture restarts while a call is stuck.
 // Only one successor can wait, and its unique reply slot dies with the caller.
 static READER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+
+#[test]
+fn absent_display_cannot_fall_back_to_the_main_monitor() {
+    let active = super::active_display_ids().unwrap();
+    let absent = (1..=u32::MAX).find(|id| !active.contains(id)).unwrap();
+    assert!(matches!(
+        Query::new(absent, false).read(),
+        Err(NativeFailure::TargetLost)
+    ));
+}
 
 fn start() -> Option<mpsc::SyncSender<Job>> {
     let (tx, rx) = mpsc::sync_channel::<Job>(1);
@@ -66,18 +76,19 @@ impl Query {
                 p.query_waiting.store(false, Ordering::Release);
             }
         }
+        if !self.reuse_active {
+            let mut ids = [0; MAX_ACTIVE_DISPLAYS + 1];
+            #[cfg(test)]
+            let active = super::timed_display_call(probe, 0, || active_ids_in(&mut ids));
+            #[cfg(not(test))]
+            let active = active_ids_in(&mut ids);
+            if !active.is_ok_and(|list| self.id != 0 && list.contains(&self.id)) {
+                return Err(NativeFailure::TargetLost);
+            }
+        }
         // SAFETY: only scalar display IDs cross the thread boundary. These
         // queries neither create input events nor access the capture owner.
         unsafe {
-            if !self.reuse_active {
-                #[cfg(test)]
-                let active = super::timed_display_call(probe, 0, || CGDisplayIsActive(self.id));
-                #[cfg(not(test))]
-                let active = CGDisplayIsActive(self.id);
-                if active == 0 {
-                    return Err(NativeFailure::TargetLost);
-                }
-            }
             #[cfg(test)]
             let answer = (
                 super::timed_display_call(probe, 1, || CGDisplayBounds(self.id)),

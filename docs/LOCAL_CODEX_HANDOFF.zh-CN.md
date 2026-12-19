@@ -9,6 +9,11 @@
 后续统一候选以 #493 为验证基线，覆盖 #494 起的端点、拖放、媒体和输入变更。
 从同一个提交的检查列表取包，常规包用于升级回滚，独立媒体包用于选窗观看。
 
+#513 的 7c8db45 在 [Mac 作业](https://github.com/ForceMind/Linko/actions/runs/50484598401/job/155773813659)
+出现 initial post 1 Stale。采样时 CGDisplayIsActive 尚未返回。改用已有拓扑读取路径
+CGGetActiveDisplayList 核对目标屏 ID，拒绝枚举失败、空列表、超限或缺失的目标。
+下方旧日志中的第一项为 CGDisplayIsActive，新日志为 CGGetActiveDisplayList。
+
 从 #511 继续。指定屏的三项查询由进程内单个只读线程执行，最多排队一项。
 每个请求独占回执，接收线程每次等待最多 2ms 后处理原有事件源并复核原期限与控制权。
 查询本身无法取消，过期请求放弃回执。本机回程独立。托管探针保留 398ms 提交前回放，
