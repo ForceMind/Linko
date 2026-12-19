@@ -26,6 +26,8 @@ pub(super) struct Probe {
     #[cfg(target_os = "macos")]
     pub(super) display_checks: AtomicU64,
     #[cfg(target_os = "macos")]
+    pub(super) active_queries: AtomicU64,
+    #[cfg(target_os = "macos")]
     pub(super) replay_slow_display: AtomicBool,
     #[cfg(target_os = "macos")]
     pub(super) pointer_posts: AtomicU64,
