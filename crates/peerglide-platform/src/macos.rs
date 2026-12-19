@@ -5,6 +5,7 @@ use anyhow::{ensure, Context};
 use input_diagnostics::ReceiveLoopPhase;
 use std::cell::Cell;
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut, sync::Mutex};
+mod display_query;
 mod display_watch;
 pub(super) use display_watch::DisplayWatch;
 type Ref = *mut c_void;
@@ -882,9 +883,11 @@ pub(super) fn receive_pointer(
 }
 
 #[cfg(test)]
-fn timed_display_call<T>(index: usize, call: impl FnOnce() -> T) -> T {
-    // Never borrow the event tap state across a CoreGraphics call.
-    let probe = STATE.with_borrow(|s| s.as_ref()?.gate.0.mouse_handoff_probe.get().cloned());
+fn timed_display_call<T>(
+    probe: Option<&crate::mouse_handoff_probe::Probe>,
+    index: usize,
+    call: impl FnOnce() -> T,
+) -> T {
     let Some(probe) = probe else {
         return call();
     };
@@ -902,11 +905,6 @@ fn timed_display_call<T>(index: usize, call: impl FnOnce() -> T) -> T {
     probe.display_max_us[index].fetch_max(us, Ordering::Relaxed);
     if index == 2 {
         probe.display_checks.fetch_add(1, Ordering::Relaxed);
-        // Outside all three timers. Replay the previous aggregate delay without
-        // attributing it to any one system call.
-        if probe.replay_slow_display.swap(false, Ordering::AcqRel) {
-            std::thread::sleep(std::time::Duration::from_millis(398));
-        }
     }
     value
 }
@@ -915,18 +913,18 @@ pub(super) fn receive_on_display(
     expected: display_layout::Display,
     _desktop: display_layout::Bounds,
     placement: display_layout::Placement,
+    isolated: bool,
     motion: Option<(&DisplayWatch, CaptureEpoch)>,
-    still_current: impl FnOnce() -> bool,
+    mut still_current: impl FnMut() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
-    let mut check = Some(still_current);
     loop {
         let sample = motion
             .map(|(watch, epoch)| watch.begin(expected.id, epoch))
             .transpose()?;
         let mut expired = false;
-        let result = checked_display_post(expected, placement, sample, || {
+        let result = checked_display_post(expected, placement, sample, isolated, || {
             expired = sample.is_some_and(|s| s.expired());
-            !expired && check.take().is_some_and(|current| current())
+            !expired && still_current()
         });
         if expired {
             // The previous sample was consumed by begin. Retry once with a
@@ -945,36 +943,29 @@ fn checked_display_post(
     expected: display_layout::Display,
     placement: display_layout::Placement,
     sample: Option<display_watch::Sample>,
-    still_current: impl FnOnce() -> bool,
+    isolated: bool,
+    mut still_current: impl FnMut() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
     let id = u32::try_from(expected.id.0).map_err(|_| NativeFailure::TargetLost)?;
     #[cfg(test)]
     let started = std::time::Instant::now();
-    // SAFETY: CoreGraphics checks the scalar ID, and the pointer coordinates
-    // are only sent if the selected monitor still occupies that region.
-    let (rect, rotation) = unsafe {
-        if !sample.is_some_and(|s| s.reused) {
-            #[cfg(test)]
-            let active = timed_display_call(0, || CGDisplayIsActive(id));
-            #[cfg(not(test))]
-            let active = CGDisplayIsActive(id);
-            if active == 0 {
-                return Err(NativeFailure::TargetLost);
-            }
-        }
-        #[cfg(test)]
-        {
-            (
-                timed_display_call(1, || CGDisplayBounds(id)),
-                timed_display_call(2, || CGDisplayRotation(id)),
-            )
-        }
-        #[cfg(not(test))]
-        {
-            (CGDisplayBounds(id), CGDisplayRotation(id))
-        }
+    let query = display_query::Query::new(id, sample.is_some_and(|s| s.reused));
+    let (rect, rotation) = if isolated {
+        query.wait(&mut still_current)?
+    } else {
+        // Local source return must never queue behind a stalled remote query.
+        query.read()?
     };
+    #[cfg(test)]
+    if STATE.with_borrow(|s| {
+        s.as_ref()
+            .and_then(|s| s.gate.0.mouse_handoff_probe.get())
+            .is_some_and(|p| p.replay_slow_display.swap(false, Ordering::AcqRel))
+    }) {
+        // Keep the original after-query stall to exercise the final post guard.
+        std::thread::sleep(std::time::Duration::from_millis(398));
+    }
     let actual = display_layout::Bounds {
         left: rect.origin.x,
         top: rect.origin.y,
@@ -1535,8 +1526,38 @@ mod tests {
         ensure!(!probe.replay_slow_display.load(Ordering::Acquire));
         let posts = probe.pointer_posts.load(Ordering::Relaxed);
         ensure!(posts == 0, "398ms replay: late pointer posts={posts}");
+        let blocked = driver.begin().await?;
+        let control = driver.control();
+        probe.hold_query.store(true, Ordering::Release);
+        let started = std::time::Instant::now();
+        let cancel = async {
+            while !probe.query_waiting.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            control.request_recovery(blocked)
+        };
+        let (result, cancelled) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(driver.pointer(blocked, point), cancel)
+        })
+        .await?;
+        ensure!(cancelled && result == Err(ReceiveError::Stale));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while driver.snapshot(blocked) != ReceiveSnapshot::Retired {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        ensure!(probe.query_waiting.load(Ordering::Acquire));
+        ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 0);
+        let elapsed = started.elapsed();
+        probe.hold_query.store(false, Ordering::Release);
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            format!("macOS retired while query blocked: {elapsed:?}, posts=0\n").as_bytes(),
+        )?;
         let fresh = driver.begin().await?;
         ensure!(fresh != epoch);
+        ensure!(fresh != blocked);
         ensure!(driver.pointer(fresh, point).await? == ReceiveAck::Submitted);
         driver.stop_pointer(fresh).await?;
         ensure!(probe.pointer_posts.load(Ordering::Relaxed) == 1);

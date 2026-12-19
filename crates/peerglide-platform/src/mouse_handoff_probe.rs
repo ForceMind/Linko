@@ -30,6 +30,10 @@ pub(super) struct Probe {
     #[cfg(target_os = "macos")]
     pub(super) replay_slow_display: AtomicBool,
     #[cfg(target_os = "macos")]
+    pub(super) hold_query: AtomicBool,
+    #[cfg(target_os = "macos")]
+    pub(super) query_waiting: AtomicBool,
+    #[cfg(target_os = "macos")]
     pub(super) pointer_posts: AtomicU64,
     now_ms: AtomicU64,
     last_motion_ms: AtomicU64,
