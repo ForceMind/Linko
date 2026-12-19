@@ -1027,6 +1027,8 @@ impl RouteReturn {
                 self.target.desktop(),
                 self.placement,
                 #[cfg(target_os = "macos")]
+                false,
+                #[cfg(target_os = "macos")]
                 None,
                 #[cfg(target_os = "macos")]
                 || true,
@@ -1406,7 +1408,7 @@ fn submit_pointer(
     gate: &CaptureGate,
     point: ReceivePoint,
     #[cfg(target_os = "macos")] motion: Option<(&native::DisplayWatch, CaptureEpoch)>,
-    #[cfg(target_os = "macos")] still_current: impl FnOnce() -> bool,
+    #[cfg(target_os = "macos")] still_current: impl FnMut() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     let diagnostics = gate.0.diagnostics.get();
     #[cfg(windows)]
@@ -1424,6 +1426,8 @@ fn submit_pointer(
                     destination.target.display(),
                     destination.target.desktop(),
                     placement,
+                    #[cfg(target_os = "macos")]
+                    true,
                     #[cfg(target_os = "macos")]
                     motion,
                     #[cfg(target_os = "macos")]
@@ -1663,6 +1667,8 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
                 submit_pointer(&self.gate, point, motion, || {
                     let control = self.gate.0.receive.get();
                     stale = now_ms() >= expires
+                        || !self.source_available()
+                        || native::suppressed_modifiers_held()
                         || self.gate.receiving_epoch() != Some(epoch)
                         || control.is_none_or(|c| c.snapshot(epoch) != ReceiveSnapshot::Active);
                     !stale
