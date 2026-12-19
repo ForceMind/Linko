@@ -878,7 +878,9 @@ fn timed_display_call<T>(index: usize, call: impl FnOnce() -> T) -> T {
     let Some(probe) = probe else {
         return call();
     };
-    probe.display_call.store(index as u64 + 1, Ordering::Release);
+    probe
+        .display_call
+        .store(index as u64 + 1, Ordering::Release);
     let start = std::time::Instant::now();
     let value = call();
     let us = start.elapsed().as_micros() as u64;
