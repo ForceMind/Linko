@@ -847,12 +847,13 @@ fn commit_created<T>(
     Ok(event)
 }
 pub fn pointer(x: f64, y: f64) -> Result<()> {
-    receive_pointer(x, y)
+    receive_pointer(x, y, || true)
         .map_err(|error| anyhow::anyhow!("native pointer request failed: {error:?}"))
 }
 pub(super) fn receive_pointer(
     x: f64,
     y: f64,
+    still_current: impl FnOnce() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
     if !(ReceivePoint { x, y }).valid() {
@@ -866,6 +867,7 @@ pub(super) fn receive_pointer(
             x: b.origin.x + x * (b.size.width - 1.0),
             y: b.origin.y + y * (b.size.height - 1.0),
         },
+        still_current,
         #[cfg(test)]
         started,
     )
@@ -902,6 +904,7 @@ pub(super) fn receive_on_display(
     expected: display_layout::Display,
     _desktop: display_layout::Bounds,
     placement: display_layout::Placement,
+    still_current: impl FnOnce() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
     let id = u32::try_from(expected.id.0).map_err(|_| NativeFailure::TargetLost)?;
@@ -949,6 +952,7 @@ pub(super) fn receive_on_display(
             x: placement.desktop_x,
             y: placement.desktop_y,
         },
+        still_current,
         #[cfg(test)]
         started,
     )
@@ -956,6 +960,7 @@ pub(super) fn receive_on_display(
 
 fn receive_global_pointer(
     point: Point,
+    still_current: impl FnOnce() -> bool,
     #[cfg(test)] started: std::time::Instant,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
@@ -978,6 +983,11 @@ fn receive_global_pointer(
         let modifiers = MODIFIERS
             .lock()
             .map_err(|_| NativeFailure::BeforeSubmission)?;
+        // CoreGraphics can stall past cancellation. Do not publish a tap ordinal
+        // or post a late event even if the display itself still matches.
+        if !still_current() {
+            return Err(NativeFailure::BeforeSubmission);
+        }
         let tag = STATE.with_borrow(|state| {
             let Some(state) = state else {
                 return Ok(TAG);
