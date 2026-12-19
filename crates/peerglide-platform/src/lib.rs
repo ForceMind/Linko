@@ -1022,8 +1022,14 @@ impl RouteReturn {
         {
             #[cfg(windows)]
             let _dpi = windows_display::PhysicalContext::enter()?;
-            native::receive_on_display(self.target.display(), self.target.desktop(), self.placement)
-                .map_err(|error| anyhow::anyhow!("native source return failed: {error:?}"))
+            native::receive_on_display(
+                self.target.display(),
+                self.target.desktop(),
+                self.placement,
+                #[cfg(target_os = "macos")]
+                || true,
+            )
+            .map_err(|error| anyhow::anyhow!("native source return failed: {error:?}"))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -1397,6 +1403,7 @@ fn note_loop_gap(gate: &CaptureGate, last: &mut std::time::Instant) {
 fn submit_pointer(
     gate: &CaptureGate,
     point: ReceivePoint,
+    #[cfg(target_os = "macos")] still_current: impl FnOnce() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     let diagnostics = gate.0.diagnostics.get();
     #[cfg(windows)]
@@ -1414,10 +1421,17 @@ fn submit_pointer(
                     destination.target.display(),
                     destination.target.desktop(),
                     placement,
+                    #[cfg(target_os = "macos")]
+                    still_current,
                 )
             })
     } else {
-        native::receive_pointer(point.x, point.y)
+        native::receive_pointer(
+            point.x,
+            point.y,
+            #[cfg(target_os = "macos")]
+            still_current,
+        )
     };
     note_slow_sdk(gate, started, input_diagnostics::Count::SlowPointer);
     if let Some(diagnostics) = diagnostics {
@@ -1610,15 +1624,40 @@ impl receive_driver::ReceiveBackend for NativeReceiveBackend {
     fn pointer(
         &mut self,
         point: ReceivePoint,
-    ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
+        expires: u64,
+    ) -> std::result::Result<(), ReceiveError> {
+        use peerglide_actions::execution::NativeFailure;
         if !self.source_available() {
-            return Err(peerglide_actions::execution::NativeFailure::PermissionLost);
+            return Err(ReceiveError::Native(NativeFailure::PermissionLost));
         }
         #[cfg(windows)]
-        if let Some(result) = self.queue(inject_thread::Item::Pointer(point)) {
-            return result;
+        {
+            let _ = expires;
+            if let Some(result) = self.queue(inject_thread::Item::Pointer(point)) {
+                return result.map_err(ReceiveError::Native);
+            }
+            self.track_submission(|| submit_pointer(&self.gate, point))
+                .map_err(ReceiveError::Native)
         }
-        self.track_submission(|| submit_pointer(&self.gate, point))
+        #[cfg(target_os = "macos")]
+        {
+            let epoch = self.gate.receiving_epoch().ok_or(ReceiveError::Stale)?;
+            let mut stale = false;
+            let result = self.track_submission(|| {
+                submit_pointer(&self.gate, point, || {
+                    let control = self.gate.0.receive.get();
+                    stale = now_ms() >= expires
+                        || self.gate.receiving_epoch() != Some(epoch)
+                        || control.is_none_or(|c| c.snapshot(epoch) != ReceiveSnapshot::Active);
+                    !stale
+                })
+            });
+            if stale {
+                Err(ReceiveError::Stale)
+            } else {
+                result.map_err(ReceiveError::Native)
+            }
+        }
     }
     fn input(
         &mut self,
@@ -3556,7 +3595,7 @@ mod fresh_escape_tests {
         fn transfer_shared_keys(&mut self, epoch: CaptureEpoch, retained: &shared_keyboard::Keys) {
             self.state.transfer_shared_keys(epoch, retained, false);
         }
-        fn pointer(&mut self, _point: ReceivePoint) -> Result<(), NativeFailure> {
+        fn pointer(&mut self, _point: ReceivePoint, _expires: u64) -> Result<(), ReceiveError> {
             Ok(())
         }
         fn input(&mut self, event: Input) -> Result<(), NativeFailure> {

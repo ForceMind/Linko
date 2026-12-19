@@ -17,6 +17,18 @@ pub(super) struct Probe {
     pub(super) pointer_max_us: [AtomicU64; 5],
     #[cfg(target_os = "macos")]
     pub(super) pointer_last_us: [AtomicU64; 5],
+    #[cfg(target_os = "macos")]
+    pub(super) display_call: AtomicU64,
+    #[cfg(target_os = "macos")]
+    pub(super) display_max_us: [AtomicU64; 3],
+    #[cfg(target_os = "macos")]
+    pub(super) display_last_us: [AtomicU64; 3],
+    #[cfg(target_os = "macos")]
+    pub(super) display_checks: AtomicU64,
+    #[cfg(target_os = "macos")]
+    pub(super) replay_slow_display: AtomicBool,
+    #[cfg(target_os = "macos")]
+    pub(super) pointer_posts: AtomicU64,
     now_ms: AtomicU64,
     last_motion_ms: AtomicU64,
     dragging: AtomicBool,
