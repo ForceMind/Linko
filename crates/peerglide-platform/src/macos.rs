@@ -5,6 +5,8 @@ use anyhow::{ensure, Context};
 use input_diagnostics::ReceiveLoopPhase;
 use std::cell::Cell;
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut, sync::Mutex};
+mod display_watch;
+pub(super) use display_watch::DisplayWatch;
 type Ref = *mut c_void;
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -461,9 +463,15 @@ pub(super) fn capture_receiving(
         move |stop| unsafe {
             let receive_gate = gate.clone();
             let mut source_health = SourceHealth::new();
+            let display_watch = gate
+                .0
+                .receive_display
+                .get()
+                .and_then(|selection| DisplayWatch::register(selection.target.display().id));
             let mut backend = NativeReceiveBackend {
                 gate: gate.clone(),
                 observation: source_health.observation,
+                display_watch,
             };
             let mask = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
                 .iter()
@@ -887,6 +895,9 @@ fn timed_display_call<T>(index: usize, call: impl FnOnce() -> T) -> T {
     let value = call();
     let us = start.elapsed().as_micros() as u64;
     probe.display_call.store(0, Ordering::Release);
+    if index == 0 {
+        probe.active_queries.fetch_add(1, Ordering::Relaxed);
+    }
     probe.display_last_us[index].store(us, Ordering::Relaxed);
     probe.display_max_us[index].fetch_max(us, Ordering::Relaxed);
     if index == 2 {
@@ -904,6 +915,36 @@ pub(super) fn receive_on_display(
     expected: display_layout::Display,
     _desktop: display_layout::Bounds,
     placement: display_layout::Placement,
+    motion: Option<(&DisplayWatch, CaptureEpoch)>,
+    still_current: impl FnOnce() -> bool,
+) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
+    let mut check = Some(still_current);
+    loop {
+        let sample = motion
+            .map(|(watch, epoch)| watch.begin(expected.id, epoch))
+            .transpose()?;
+        let mut expired = false;
+        let result = checked_display_post(expected, placement, sample, || {
+            expired = sample.is_some_and(|s| s.expired());
+            !expired && check.take().is_some_and(|current| current())
+        });
+        if expired {
+            // The previous sample was consumed by begin. Retry once with a
+            // synchronous check, still against the original command deadline.
+            continue;
+        }
+        result?;
+        if let (Some((watch, _)), Some(sample)) = (motion, sample) {
+            watch.remember(sample);
+        }
+        return Ok(());
+    }
+}
+
+fn checked_display_post(
+    expected: display_layout::Display,
+    placement: display_layout::Placement,
+    sample: Option<display_watch::Sample>,
     still_current: impl FnOnce() -> bool,
 ) -> std::result::Result<(), peerglide_actions::execution::NativeFailure> {
     use peerglide_actions::execution::NativeFailure;
@@ -913,12 +954,14 @@ pub(super) fn receive_on_display(
     // SAFETY: CoreGraphics checks the scalar ID, and the pointer coordinates
     // are only sent if the selected monitor still occupies that region.
     let (rect, rotation) = unsafe {
-        #[cfg(test)]
-        let active = timed_display_call(0, || CGDisplayIsActive(id));
-        #[cfg(not(test))]
-        let active = CGDisplayIsActive(id);
-        if active == 0 {
-            return Err(NativeFailure::TargetLost);
+        if !sample.is_some_and(|s| s.reused) {
+            #[cfg(test)]
+            let active = timed_display_call(0, || CGDisplayIsActive(id));
+            #[cfg(not(test))]
+            let active = CGDisplayIsActive(id);
+            if active == 0 {
+                return Err(NativeFailure::TargetLost);
+            }
         }
         #[cfg(test)]
         {
@@ -952,7 +995,7 @@ pub(super) fn receive_on_display(
             x: placement.desktop_x,
             y: placement.desktop_y,
         },
-        still_current,
+        || sample.is_none_or(|s| s.unchanged()) && still_current(),
         #[cfg(test)]
         started,
     )
@@ -1684,6 +1727,7 @@ mod tests {
             let stages = probe.display_last_us.each_ref();
             let last = stages.map(|v| v.load(Ordering::Relaxed));
             let calls = probe.display_checks.load(Ordering::Relaxed);
+            let active = probe.active_queries.load(Ordering::Relaxed);
             let names = [
                 "none",
                 "CGDisplayIsActive",
@@ -1693,10 +1737,11 @@ mod tests {
             let pending = names[pending as usize];
             std::io::Write::write_all(
                 &mut std::io::stdout().lock(),
-                format!("macOS display checks={calls} pending={pending} active_bounds_rotation_max_us={max:?} last_us={last:?}\n").as_bytes(),
+                format!("macOS display checks={calls} active_queries={active} pending={pending} active_bounds_rotation_max_us={max:?} last_us={last:?}\n").as_bytes(),
             )?;
             if result.is_ok() {
                 ensure!(calls >= 139, "missing mapped display checks");
+                ensure!(active >= 22 && active < calls, "mapped query reuse missing");
             }
         }
         if result.is_err() {
