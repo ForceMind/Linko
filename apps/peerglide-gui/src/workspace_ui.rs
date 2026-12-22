@@ -3106,10 +3106,7 @@ mod tests {
                 assert!(!painted(&output, "100%"));
                 assert!(!painted(&output, "左侧"));
                 assert!(!painted(&output, "文件与剪贴板"));
-                assert!(painted(
-                    &output,
-                    if paired { "未连接" } else { "尚未连接" }
-                ));
+                assert!(painted(&output, if paired { "未连接" } else { "尚未连接" }));
                 if paired {
                     assert!(painted(&output, &app.config.peer_name));
                     assert!(painted(&output, desktop_ui::local_device_name()));
