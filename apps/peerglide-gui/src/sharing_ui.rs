@@ -160,7 +160,7 @@ impl App {
     fn sharing_files(&mut self, ui: &mut egui::Ui) {
         desktop_style::card(ui).inner_margin(16.0).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(165.0);
+            ui.set_min_height(174.0);
             art_title(ui, "folder", "文件");
             let mut files = std::mem::take(&mut self.file_panel);
             let task = files.sharing_summary(self, ui);
@@ -196,7 +196,7 @@ impl App {
     fn sharing_clipboard(&mut self, ui: &mut egui::Ui) {
         desktop_style::card(ui).inner_margin(16.0).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(165.0);
+            ui.set_min_height(174.0);
             art_title(ui, "clipboard", "剪贴板");
             #[cfg(any(windows, target_os = "macos"))]
             let active = self.clipboard_panel.is_active();
@@ -219,7 +219,7 @@ impl App {
     fn sharing_microphone(&mut self, ui: &mut egui::Ui) {
         desktop_style::card(ui).inner_margin(16.0).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(165.0);
+            ui.set_min_height(174.0);
             art_title(ui, "microphone", "麦克风");
             ui.horizontal_wrapped(|ui| {
                 #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]

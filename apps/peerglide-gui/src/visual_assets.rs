@@ -166,8 +166,8 @@ pub(super) fn v3_art(ui: &egui::Ui, rect: Rect, name: &str) {
                 continue;
             }
             let low = pixel[0].min(pixel[1]).min(pixel[2]);
-            if low > 232 {
-                pixel[3] = (255 - low).saturating_mul(12);
+            if low > 227 {
+                pixel[3] = 247_u8.saturating_sub(low).saturating_mul(13);
             }
         }
         let image = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);

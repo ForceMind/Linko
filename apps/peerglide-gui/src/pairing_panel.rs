@@ -759,9 +759,8 @@ impl Panel {
         }
         match self.supervisor.phase() {
             Phase::Listening => 280.0,
-            Phase::Verified | Phase::WaitingPeer => 155.0,
-            Phase::Completed => 150.0,
-            _ if self.supervisor.needs_poll() => 180.0,
+            Phase::Verified | Phase::WaitingPeer | Phase::Completed => 252.0,
+            _ if self.supervisor.needs_poll() => 252.0,
             _ if self.join_entry => 360.0,
             _ => 240.0,
         }
