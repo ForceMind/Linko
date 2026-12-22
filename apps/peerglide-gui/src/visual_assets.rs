@@ -159,7 +159,7 @@ pub(super) fn v3_art(ui: &egui::Ui, rect: Rect, name: &str) {
         let bytes = include_bytes!("../assets/devices/controls.png");
         let mut icon = eframe::icon_data::from_png_bytes(bytes).expect("bundled control atlas");
         let size = [icon.width as usize, icon.height as usize];
-        for (i, pixel) in icon.rgba.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in icon.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i % size[0];
             let y = i / size[0];
             if x > size[0] / 2 && y > size[1] * 7 / 10 {
