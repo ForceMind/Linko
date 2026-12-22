@@ -1,5 +1,7 @@
 # 屏跃：本机 Codex 接手开发
 
+桌面 V3（desktop-v3，基于 input-media-acceptance）沿用原生 GUI。顶部切换工作区、共享、手势和设置，品牌入口展开设备详情，紧急恢复常驻。设备为角色示意，配对仅在实际展示或输入阶段显示八位码。核对同提交 Actions 的 linko-gui-screenshots，重点检查紧凑布局和授权入口。截图与合成输入不代替 #3/C06。
+
 这是既有 Rust 工程的延续，不是重建项目。仓库 ForceMind/Linko（原名PeerGlide），main，MIT。
 先重新读取 GitHub 当前 main/PR/Issues/CI，不把本文件中的历史 SHA 当作最新状态。
 

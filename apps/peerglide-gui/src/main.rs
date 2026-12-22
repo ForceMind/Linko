@@ -46,6 +46,7 @@ mod resource_check;
 mod route_plan;
 #[cfg(any(windows, target_os = "macos"))]
 mod route_projection;
+mod settings_v3;
 mod sharing_ui;
 mod shell_ui;
 mod visual_assets;
@@ -319,6 +320,7 @@ enum Page {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
+    Overview,
     General,
     Permissions,
     Advanced,

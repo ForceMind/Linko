@@ -38,6 +38,50 @@ fn rejection_label(reason: Rejection) -> &'static str {
         Rejection::Cancelled => "已取消",
     }
 }
+
+fn paint_example(ui: &egui::Ui, rect: Rect, ink: egui::Color32) {
+    if !ui.is_rect_visible(rect) || rect.width() < 160.0 {
+        return;
+    }
+    let paint = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let accent = crate::desktop_style::tokens::faded(ink, 0.62);
+    let at = |x, y| rect.min + egui::vec2(rect.width() * x, rect.height() * y);
+    let path = [
+        at(0.20, 0.21),
+        at(0.17, 0.43),
+        at(0.17, 0.58),
+        at(0.19, 0.69),
+        at(0.23, 0.76),
+        at(0.29, 0.79),
+        at(0.39, 0.79),
+        at(0.50, 0.77),
+        at(0.64, 0.75),
+    ];
+    let stroke = PaintStroke::new(4.0, accent);
+    paint.add(egui::Shape::line(path.to_vec(), stroke));
+    paint.circle_filled(path[0], 6.0, accent);
+    let end = path[path.len() - 1];
+    paint.add(egui::Shape::convex_polygon(
+        vec![
+            end + egui::vec2(7.0, 0.0),
+            end + egui::vec2(-6.0, 7.0),
+            end + egui::vec2(-6.0, -7.0),
+        ],
+        accent,
+        PaintStroke::NONE,
+    ));
+    paint.text(
+        at(0.20, 0.12),
+        egui::Align2::CENTER_CENTER,
+        "示例",
+        egui::FontId::proportional(12.0),
+        crate::desktop_style::tokens::muted_color(ui.visuals().dark_mode),
+    );
+    let size = (rect.width() * 0.25).min(rect.height() * 0.58);
+    let art = Rect::from_center_size(at(0.82, 0.49), egui::Vec2::splat(size));
+    crate::visual_assets::v3_art(ui, art, "mouse");
+}
+
 struct Active {
     stroke: Stroke<'static>,
     time: f64,
@@ -234,8 +278,11 @@ impl GestureLab {
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, worker_running: bool) -> Option<Rect> {
         self.inspection = None;
-        ui.label("按住右键试画 · Esc 取消");
-        ui.small("全局捕获与动作关闭");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::desktop_style::heading_text("手势练习"));
+            crate::desktop_style::pill(ui, "仅在此窗口", crate::desktop_style::Tone::Accent);
+        });
+        ui.weak("按住右键试画 · Esc 取消 · 全局捕获与动作关闭");
         if worker_running {
             self.cancel();
             ui.label("设备会话运行期间暂停画布录制。请先停止设备会话，再进行窗口内测试。");
@@ -264,40 +311,10 @@ impl GestureLab {
         } else {
             (ui.ctx().viewport_rect().height() * 0.49).clamp(240.0, 450.0)
         };
-        let (rect, response) = ui
-            .horizontal_top(|ui| {
-                let canvas = ui.allocate_exact_size(
-                    egui::vec2((ui.available_width() - 64.0).max(1.0), height),
-                    Sense::click_and_drag(),
-                );
-                ui.vertical(|ui| {
-                    let clear = super::shell_ui::icon_button(
-                        ui,
-                        super::icons::Icon::Recover,
-                        "清空画布",
-                        false,
-                    );
-                    if clear.clicked() {
-                        self.cancel();
-                        self.samples.clear();
-                        self.result = None;
-                        self.completed = false;
-                        self.saved = false;
-                    }
-                    if super::shell_ui::icon_button(
-                        ui,
-                        super::icons::Icon::Folder,
-                        "样本标注与导出",
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.set_export_open(!self.export_open);
-                    }
-                });
-                canvas
-            })
-            .inner;
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), height),
+            Sense::click_and_drag(),
+        );
         crate::desktop_style::canvas_wash(ui.painter(), rect, ui.visuals().dark_mode);
         let (time, focused, escape, events) = ui.ctx().input(|i| {
             (
@@ -364,6 +381,11 @@ impl GestureLab {
             PaintStroke::new(1.0, line),
             egui::StrokeKind::Inside,
         );
+        // The illustration and faint example are only shown on a clean canvas.
+        // They never feed the recognizer or become part of an exported sample.
+        if self.samples.is_empty() && self.active.is_none() && self.result.is_none() && !probing {
+            paint_example(ui, rect, ink);
+        }
         if let Some(first) = self.samples.first() {
             painter.circle_filled(position(first), 5.0, ink);
         }
@@ -397,24 +419,34 @@ impl GestureLab {
         if self.active.is_some() {
             ui.ctx().request_repaint();
         }
-        match &self.result {
-            Some(Ok(m)) => {
-                ui.label(format!(
-                    "识别结果：{}  ·  距离 {:.3}",
-                    LABELS[m.id.0 as usize], m.distance
-                ));
+        ui.horizontal_wrapped(|ui| {
+            if super::shell_ui::icon_button(ui, super::icons::Icon::Recover, "重试", true).clicked()
+            {
+                self.cancel();
+                self.samples.clear();
+                self.result = None;
+                self.completed = false;
+                self.saved = false;
+                self.feedback.clear();
             }
-            Some(Err(reason)) => {
-                ui.label(format!("未识别 / 已取消：{}", rejection_label(*reason)));
+            match &self.result {
+                Some(Ok(m)) => {
+                    crate::desktop_style::pill(
+                        ui,
+                        LABELS[m.id.0 as usize],
+                        crate::desktop_style::Tone::Good,
+                    );
+                    ui.weak(format!("距离 {:.3}", m.distance));
+                }
+                Some(Err(reason)) => {
+                    ui.label(format!("未识别 / 已取消：{}", rejection_label(*reason)));
+                }
+                None if self.active.is_some() => {
+                    ui.weak("正在内存中记录");
+                }
+                None => {}
             }
-            None => {
-                ui.label(if self.active.is_some() {
-                    "正在内存中记录"
-                } else {
-                    "就绪"
-                });
-            }
-        }
+        });
 
         let mut save_rect = None;
         let export = egui::CollapsingHeader::new("样本标注与导出 · 可选")

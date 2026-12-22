@@ -36,14 +36,14 @@ fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
-            canvas: Color32::from_rgb(249, 248, 246),
+            canvas: Color32::from_rgb(250, 249, 252),
             surface: Color32::WHITE,
-            soft: Color32::from_rgb(241, 244, 249),
-            hover: Color32::from_rgb(232, 238, 255),
-            text: Color32::from_rgb(32, 37, 45),
-            muted: Color32::from_rgb(95, 111, 133),
-            line: Color32::from_rgb(226, 231, 239),
-            accent: Color32::from_rgb(78, 76, 170),
+            soft: Color32::from_rgb(244, 242, 249),
+            hover: Color32::from_rgb(239, 235, 255),
+            text: Color32::from_rgb(30, 28, 41),
+            muted: Color32::from_rgb(99, 97, 116),
+            line: Color32::from_rgb(231, 228, 238),
+            accent: Color32::from_rgb(101, 84, 232),
         }
     }
 }
@@ -54,7 +54,7 @@ fn tone_colors(dark: bool, tone: Tone) -> (Color32, Color32) {
         (false, Tone::Good) => ((226, 244, 237), (30, 103, 78)),
         (false, Tone::Warning) => ((255, 243, 213), (128, 82, 8)),
         (false, Tone::Danger) => ((253, 233, 235), (160, 44, 60)),
-        (false, Tone::Accent) => ((235, 234, 250), (73, 69, 158)),
+        (false, Tone::Accent) => ((241, 237, 255), (89, 64, 211)),
         (true, Tone::Neutral) => ((48, 57, 71), (205, 215, 230)),
         (true, Tone::Good) => ((29, 63, 53), (145, 222, 186)),
         (true, Tone::Warning) => ((74, 56, 26), (244, 204, 127)),
@@ -175,14 +175,11 @@ pub(super) fn status_text(text: &str, dark: bool, tone: Tone) -> RichText {
 }
 
 /// Small original dual-screen mark, painted locally without assets or timers.
-pub(super) fn brand_mark(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+pub(super) fn brand_mark(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
     let painter = ui.painter_at(rect);
-    let color = if ui.visuals().dark_mode {
-        Color32::from_rgb(177, 166, 255)
-    } else {
-        Color32::from_rgb(101, 84, 232)
-    };
+    painter.rect_filled(rect, 9, Color32::from_rgb(101, 84, 232));
+    let color = Color32::WHITE;
     let polygons = [
         [
             [54.0, 87.0],
@@ -214,6 +211,7 @@ pub(super) fn brand_mark(ui: &mut egui::Ui) {
             .extend_from_slice(&[0, 1, 4, 1, 2, 3, 1, 3, 4, 0, 4, 5]);
         painter.add(egui::Shape::mesh(mesh));
     }
+    response
 }
 
 pub(super) fn card(ui: &egui::Ui) -> egui::Frame {
@@ -221,7 +219,7 @@ pub(super) fn card(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::group(ui.style())
         .fill(colors.surface)
         .stroke(Stroke::new(1.0, colors.line))
-        .corner_radius(egui::CornerRadius::same(14))
+        .corner_radius(egui::CornerRadius::same(19))
         .inner_margin(18.0)
         .shadow(egui::epaint::Shadow {
             offset: [0, 2],
@@ -273,8 +271,8 @@ pub(super) fn pill(ui: &mut egui::Ui, label: &str, tone: Tone) {
 
 pub(super) fn primary(label: &str) -> egui::Button<'static> {
     egui::Button::new(semibold(label, 15.0).color(Color32::WHITE))
-        .fill(Color32::from_rgb(78, 76, 170))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(60, 57, 144)))
+        .fill(Color32::from_rgb(101, 84, 232))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(88, 66, 212)))
         .corner_radius(egui::CornerRadius::same(9))
         .min_size(egui::vec2(120.0, 38.0))
 }

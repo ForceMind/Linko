@@ -1,5 +1,6 @@
 //! Local rule editing and sandbox selection. Never enables capture or actions.
 use super::config_store::Store;
+use crate::desktop_style::{self, tokens, Tone};
 use eframe::egui;
 use peerglide_actions::{
     rules::{CompiledRules, Resolution, Rule, RuleBook, RuleError, Scope},
@@ -67,7 +68,9 @@ fn gesture_icon(ui: &mut egui::Ui, id: u32) {
         _ => return,
     };
     let position = |p: [f32; 2]| rect.min + egui::vec2(rect.width() * p[0], rect.height() * p[1]);
-    let stroke = egui::Stroke::new(2., ui.visuals().text_color());
+    let stroke = egui::Stroke::new(2.5, tokens::accent_color(ui.visuals().dark_mode));
+    ui.painter()
+        .circle_filled(position(path[0]), 2.8, stroke.color);
     for pair in path.windows(2) {
         ui.painter()
             .line_segment([position(pair[0]), position(pair[1])], stroke);
@@ -245,10 +248,8 @@ impl RuleEditor {
         CompiledRules::new(book).map(|r| r.resolve(gesture, &self.application))
     }
     pub fn preview_ui(&mut self, ui: &mut egui::Ui, gesture: Option<u32>) {
-        ui.separator();
-        ui.strong("匹配预览");
-        ui.label("匹配顺序：排除优先 → 精确应用 → 应用组 → 全局兜底。");
-        ui.horizontal(|ui| {
+        ui.weak("排除优先 → 精确应用 → 应用组 → 全局兜底");
+        ui.horizontal_wrapped(|ui| {
             ui.label("测试应用标识");
             ui.add(
                 egui::TextEdit::singleline(&mut self.application).hint_text("手动填入真实应用标识"),
@@ -280,8 +281,11 @@ impl RuleEditor {
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, dir: &Path, writable: bool) {
-        ui.strong("轨迹、范围与动作");
-        ui.small("仅本机预览 · 全局捕获与动作关闭");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(desktop_style::heading_text("规则与应用"));
+            desktop_style::pill(ui, "仅本机预览", Tone::Accent);
+        });
+        ui.weak("全局捕获与动作关闭");
         if !writable {
             ui.label("当前配置只读，可以查看与测试，不能编辑或保存。");
         }
@@ -302,7 +306,8 @@ impl RuleEditor {
             let mut delete = None;
             for (index, rule) in self.draft.rules.iter_mut().enumerate() {
                 ui.push_id(index, |ui| {
-                    ui.group(|ui| {
+                    desktop_style::card(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(format!("第 {} 条", index + 1));
                             gesture_icon(ui, rule.gesture);

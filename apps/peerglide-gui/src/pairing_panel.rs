@@ -25,10 +25,10 @@ const HALF: usize = 4;
 const CODE_LABEL: &str = "八位数字配对码";
 const CODE_CELLS_ID: &str = "pairing_code_cells";
 const CELL_W: f32 = 34.0;
-const CELL_H: f32 = 42.0;
-const CELL_GAP: f32 = 6.0;
-const GROUP_GAP: f32 = 16.0;
-const CARD_H: f32 = 56.0;
+const CELL_H: f32 = 48.0;
+const CELL_GAP: f32 = 2.0;
+const GROUP_GAP: f32 = 18.0;
+const CARD_H: f32 = 48.0;
 const CARD_MIN_W: f32 = 140.0;
 /// Pairing stages shown as dots. Each name stays visible beneath its dot.
 const STAGES: [&str; 5] = ["准备", "连接", "核验", "记住", "回执"];
@@ -428,94 +428,99 @@ impl Panel {
             now,
             tokens::RESIZE_SECS + tokens::HOVER_SECS,
         );
-        let height = motion::dialog_height(
+        let body_height = motion::dialog_height(
             &ctx,
             egui::Id::unique("pairing_window_height"),
             self.target_height(needs_identity),
-        )
-        .min((ctx.viewport_rect().height() - 72.0).max(1.0));
+        );
         let body_id = match phase {
             Phase::Listening => "pairing-code",
             Phase::Verified | Phase::WaitingPeer => "pairing-confirm",
             _ => "pairing-body",
         };
-        let width = (ui.available_width() - 36.0).clamp(1.0, 560.0);
+        let width = (ui.available_width() - 56.0).clamp(1.0, 460.0);
         let room = ui.available_height();
-        let top_gap = ((room - height - 108.0) * 0.45).clamp(8.0, 72.0);
-        let body_height = (height + 12.0).min(room - top_gap - 168.0).max(1.0);
-        let footer_width = 220.0;
+        let art_height = if entering_code || room < 560.0 {
+            76.0
+        } else {
+            104.0
+        };
+        let footer_room = if phase == Phase::Verified {
+            135.0
+        } else {
+            56.0
+        };
+        let chrome = art_height + footer_room + 100.0;
+        let top_gap = ((room - body_height - chrome) * 0.5).max(4.0);
+        let body_height = body_height.min(room - top_gap - chrome).max(1.0);
+        pairing_backdrop(ui);
         ui.vertical_centered(|ui| {
             ui.add_space(top_gap);
             let title = match phase {
-                Phase::Listening => "配对码",
+                Phase::Listening => "本次配对码",
                 Phase::Verified => "确认设备",
                 Phase::WaitingPeer => "等待另一台确认",
                 Phase::Completed => "已配对",
                 _ if entering_code => "输入八位码",
-                _ => "配对",
+                _ => "配对设备",
             };
-            let origin = ui.cursor().min.y;
-            let bounds = egui::Rect::from_center_size(
-                egui::pos2(
-                    ui.max_rect().center().x,
-                    origin + (body_height + 138.0) / 2.0,
-                ),
-                egui::vec2(width + 32.0, body_height + 152.0),
-            );
             let dark = ui.visuals().dark_mode;
-            ui.painter()
-                .rect_filled(bounds, 16.0, tokens::surface_color(dark));
-            ui.painter().rect_stroke(
-                bounds,
-                16.0,
-                egui::Stroke::new(1.0, tokens::line_color(dark)),
-                egui::StrokeKind::Inside,
-            );
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(title).size(26.0).strong());
-            ui.add_space(12.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(width, body_height + 64.0),
+                egui::vec2(width + 42.0, (room - top_gap).max(1.0)),
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
-                    ui.set_width(width);
-                    egui::ScrollArea::vertical()
-                        .id_salt(body_id)
-                        .max_height(body_height)
-                        .auto_shrink([false, true])
+                    desktop_style::card(ui)
+                        .corner_radius(egui::CornerRadius::same(22))
+                        .inner_margin(20.0)
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 12],
+                            blur: 28,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(if dark { 55 } else { 26 }),
+                        })
                         .show(ui, |ui| {
-                            ui.vertical_centered(|ui| self.body(app, ui, needs_identity));
+                            ui.set_width(width);
+                            ui.vertical_centered(|ui| {
+                                let symbol = match phase {
+                                    Phase::Verified | Phase::Completed => Icon::Check,
+                                    Phase::Failed(_) | Phase::Stopped(_) => Icon::Warning,
+                                    _ => Icon::Link,
+                                };
+                                super::visual_assets::handoff_art_with_height(
+                                    ui, symbol, art_height,
+                                );
+                                ui.label(desktop_style::semibold(title, 24.0));
+                                ui.add_space(8.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(body_id)
+                                    .max_height(body_height)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.add_space(12.0);
+                                            self.body(app, ui, needs_identity);
+                                        });
+                                    });
+                                if phase == Phase::Verified {
+                                    ui.label("两台分别确认。接收、键鼠和自动重连仍关闭。");
+                                    if app.config.fingerprint.is_some() {
+                                        ui.weak("若身份不同，这会替换原设备登记。");
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(width, 40.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| self.footer(app, ui, now, needs_identity, entering_code),
+                                );
+                            });
                         });
-                    if phase == Phase::Verified {
-                        ui.label("两台分别确认。接收、键鼠和自动重连仍关闭。");
-                        if app.config.fingerprint.is_some() {
-                            ui.weak("若身份不同，这会替换原设备登记。");
-                        }
-                    }
-                    ui.add_space(16.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(footer_width, 40.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| self.footer(app, ui, now, needs_identity, entering_code),
-                    );
                 },
             );
         });
     }
 
     fn body(&mut self, app: &mut App, ui: &mut egui::Ui, needs_identity: bool) {
-        let phase = self.supervisor.phase();
-        let symbol = match phase {
-            Phase::Verified | Phase::Completed => Icon::Check,
-            Phase::Failed(_) | Phase::Stopped(_) => Icon::Warning,
-            _ => Icon::Link,
-        };
-        let art_height = match phase {
-            Phase::Verified | Phase::WaitingPeer => 124.0,
-            _ if self.join_entry && !needs_identity => 76.0,
-            _ => 136.0,
-        };
-        super::visual_assets::handoff_art_with_height(ui, symbol, art_height);
         if !self.supervisor.needs_poll() && self.supervisor.phase() != Phase::Completed {
             if needs_identity {
                 ui.label("先创建本机安全身份，协同仍关闭。");
@@ -604,14 +609,17 @@ impl Panel {
         }
     }
 
-    fn prepare_identity(&mut self, app: &App, ui: &mut egui::Ui) {
+    fn prepare_identity(&mut self, app: &App, ui: &mut egui::Ui, width: f32) {
         let can_prepare = app.instance_lock.is_some()
             && app.config_store.is_some()
             && !app.enrollment_blocked
             && !app.quit_check_mode
             && !app.recording_mode;
         if ui
-            .add_enabled(can_prepare, egui::Button::new("准备这台电脑"))
+            .add_enabled(
+                can_prepare,
+                desktop_style::primary("准备这台电脑").min_size(egui::vec2(width, 38.0)),
+            )
             .clicked()
         {
             self.message = match Identity::create(&app.identity_dir()) {
@@ -681,38 +689,60 @@ impl Panel {
         needs_identity: bool,
         entering_code: bool,
     ) {
-        if needs_identity
-            && !self.supervisor.needs_poll()
-            && self.supervisor.phase() != Phase::Completed
+        // Keep the escape action next to the primary action, outside the scroll area.
+        let phase = self.supervisor.phase();
+        let preparing =
+            needs_identity && !self.supervisor.needs_poll() && phase != Phase::Completed;
+        let verifying = entering_code && self.join_entry;
+        let has_primary =
+            preparing || verifying || matches!(phase, Phase::Verified | Phase::Completed);
+        let width = if has_primary {
+            ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).max(1.0)
+        } else {
+            ui.available_width()
+        };
+        let size = egui::vec2(width, 38.0);
+        let dismiss = match phase {
+            Phase::Verified => "拒绝",
+            _ if self.supervisor.needs_poll() => "取消",
+            _ => "关闭",
+        };
+        if ui
+            .add(egui::Button::new(dismiss).min_size(size))
+            .on_hover_text("Esc 关闭")
+            .clicked()
         {
-            self.prepare_identity(app, ui);
+            self.close();
+            return;
         }
-        if entering_code && self.join_entry && ui.add(desktop_style::primary("核验设备")).clicked()
+        if preparing {
+            self.prepare_identity(app, ui, width);
+        }
+        if verifying
+            && ui
+                .add(desktop_style::primary("核验设备").min_size(size))
+                .clicked()
         {
             self.verify_join(app, ui.ctx(), now);
         }
-        if self.supervisor.phase() == Phase::Verified
-            && ui.add(desktop_style::primary("记住这台设备")).clicked()
+        if phase == Phase::Verified
+            && ui
+                .add(desktop_style::primary("记住这台设备").min_size(size))
+                .clicked()
         {
             if let Err(error) = self.approve(app) {
                 self.cancel();
                 self.message = format!("未确认：{error:#}");
             }
         }
-        if self.supervisor.phase() == Phase::Completed
-            && ui.add(desktop_style::primary("排列屏幕")).clicked()
+        if phase == Phase::Completed
+            && ui
+                .add(desktop_style::primary("排列屏幕").min_size(size))
+                .clicked()
         {
             app.page = super::Page::Devices;
-            app.device_tab = super::DeviceTab::Layout;
+            app.device_tab = super::DeviceTab::Device;
             self.open = false;
-        }
-        let dismiss = match self.supervisor.phase() {
-            Phase::Verified => "拒绝",
-            _ if self.supervisor.needs_poll() => "取消",
-            _ => "关闭",
-        };
-        if ui.button(dismiss).on_hover_text("Esc 关闭").clicked() {
-            self.close();
         }
     }
 
@@ -725,15 +755,33 @@ impl Panel {
     /// Leave room for the active step and keep the footer outside its scroll area.
     fn target_height(&self, needs_identity: bool) -> f32 {
         if needs_identity {
-            return 340.0;
+            return 144.0;
         }
         match self.supervisor.phase() {
-            Phase::Listening => 510.0,
-            Phase::Verified | Phase::WaitingPeer => 340.0,
-            Phase::Completed => 240.0,
-            _ if self.supervisor.needs_poll() => 260.0,
-            _ if self.join_entry => 510.0,
-            _ => 330.0,
+            Phase::Listening => 280.0,
+            Phase::Verified | Phase::WaitingPeer | Phase::Completed => 252.0,
+            _ if self.supervisor.needs_poll() => 252.0,
+            _ if self.join_entry => 360.0,
+            _ => 240.0,
+        }
+    }
+}
+
+/// Decorative devices behind the raised pairing card. Use the existing built-in
+/// art, independent of the enrollment state, without drawing live screen content.
+fn pairing_backdrop(ui: &egui::Ui) {
+    use super::visual_assets::{device_art, DeviceKind};
+    let bounds = ui.available_rect_before_wrap();
+    let mut painter = ui.painter_at(bounds);
+    let dark = ui.visuals().dark_mode;
+    desktop_style::canvas_wash(&painter, bounds, dark);
+    painter.multiply_opacity(if dark { 0.28 } else { 0.30 });
+    for (direction, kind) in [(-1.0, DeviceKind::Desktop), (1.0, DeviceKind::Laptop)] {
+        if let Some(art) = device_art(ui.ctx(), kind) {
+            let width = (bounds.width() * 0.36).min(bounds.height() * 0.56 * art.aspect);
+            let center = bounds.center() + egui::vec2(direction * bounds.width() * 0.26, 0.0);
+            let rect = egui::Rect::from_center_size(center, egui::vec2(width, width / art.aspect));
+            painter.image(art.texture.id(), rect, art.uv, egui::Color32::WHITE);
         }
     }
 }
@@ -1067,18 +1115,32 @@ fn paint_cells(
     let ink = ui.visuals().text_color();
     let fill = ui.visuals().extreme_bg_color;
     let radius = f32::from(tokens::RADIUS_CONTROL);
-    let font = egui::FontId::monospace(20.0);
+    let font = egui::FontId::monospace(27.0);
     let painter = ui.painter();
+    painter.rect_filled(row, radius, fill);
+    painter.rect_stroke(
+        row,
+        radius,
+        egui::Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
     for index in 0..CODE_LEN {
         let cell = cell_rect(row, index);
-        painter.rect_filled(cell, radius, fill);
         let active = caret_cell.map(|caret| caret.min(CODE_LEN - 1)) == Some(index);
-        let stroke = if active {
-            egui::Stroke::new(2.0, accent)
-        } else {
-            egui::Stroke::new(1.0, edge)
-        };
-        painter.rect_stroke(cell, radius, stroke, egui::StrokeKind::Inside);
+        if active {
+            painter.rect_stroke(
+                cell,
+                radius,
+                egui::Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        } else if index >= digits.len() {
+            let center = egui::pos2(cell.center().x, cell.bottom() - 12.0);
+            painter.line_segment(
+                [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
+                egui::Stroke::new(1.0, line),
+            );
+        }
         let Some(&digit) = digits.get(index) else {
             continue;
         };

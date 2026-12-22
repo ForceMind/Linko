@@ -138,6 +138,52 @@ fn cached_art(ctx: &egui::Context, name: &'static str, bytes: &[u8]) -> Option<D
     art
 }
 
+/// One local atlas, shared across pages. Cut out the white studio backdrop
+/// at the texture edges so the same assets work on both light and dark cards.
+pub(super) fn v3_art(ui: &egui::Ui, rect: Rect, name: &str) {
+    if !ui.is_rect_visible(rect) || !rect.is_positive() {
+        return;
+    }
+    let (x, y, w, h) = match name {
+        "folder" => (65., 6., 520., 418.),
+        "clipboard" => (700., 6., 470., 418.),
+        "microphone" => (118., 428., 406., 432.),
+        "gear" => (704., 428., 470., 432.),
+        "mouse" => (65., 873., 520., 373.),
+        "mountain" => (667., 895., 547., 300.),
+        _ => return,
+    };
+    let key = egui::Id::unique("linko-controls-atlas");
+    let cached = ui.ctx().data(|m| m.get_temp::<TextureHandle>(key));
+    let texture = cached.unwrap_or_else(|| {
+        let bytes = include_bytes!("../assets/devices/controls.png");
+        let mut icon = eframe::icon_data::from_png_bytes(bytes).expect("bundled control atlas");
+        let size = [icon.width as usize, icon.height as usize];
+        for (i, pixel) in icon.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = i % size[0];
+            let y = i / size[0];
+            if x > size[0] / 2 && y > size[1] * 7 / 10 {
+                continue;
+            }
+            let low = pixel[0].min(pixel[1]).min(pixel[2]);
+            if low > 227 {
+                pixel[3] = 247_u8.saturating_sub(low).saturating_mul(13);
+            }
+        }
+        let image = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+        let texture = ui
+            .ctx()
+            .load_texture("linko-controls", image, Default::default());
+        ui.ctx().data_mut(|m| m.insert_temp(key, texture.clone()));
+        texture
+    });
+    let uv = Rect::from_min_size(egui::pos2(x / 1254., y / 1254.), egui::vec2(w, h) / 1254.);
+    let scale = (rect.width() / w).min(rect.height() / h);
+    let dest = Rect::from_center_size(rect.center(), egui::vec2(w, h) * scale);
+    ui.painter()
+        .image(texture.id(), dest, uv, egui::Color32::WHITE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
