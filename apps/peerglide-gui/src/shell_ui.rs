@@ -58,6 +58,13 @@ impl App {
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         self.safety_controls(ui);
+                        if !expanded && !self.pairing_panel.open {
+                            let keys = icon_button(ui, Icon::Keyboard, "快捷键", false);
+                            self.record_layout_control("nav_shortcuts", &keys, ui.clip_rect());
+                            if keys.clicked() {
+                                self.navigate_to(Page::Shortcuts);
+                            }
+                        }
                         if expanded {
                             let free = ui.available_rect_before_wrap();
                             self.status_capsule(ui, free, window_width);

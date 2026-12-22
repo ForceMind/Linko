@@ -1864,12 +1864,11 @@ fn draw_workspace_device(
             egui::FontId::new(15.0, egui::FontFamily::Name("linko-semibold".into())),
             ui.visuals().text_color(),
         );
-        let mut title_rect = egui::Align2::CENTER_TOP.anchor_size(
+        let title_rect = egui::Align2::CENTER_TOP.anchor_size(
             egui::pos2(node.center().x, image_area.max.y + 5.0),
             title.size(),
         );
-        if local && title.size().x + 54.0 <= node.width() {
-            title_rect = title_rect.translate(egui::vec2(-26.0, 0.0));
+        if local && title_rect.right() + 52.0 <= node.right() {
             let (fill, ink) = desktop_style::selection_colors(ui);
             let badge = egui::Rect::from_min_size(
                 egui::pos2(title_rect.right() + 9.0, title_rect.center().y - 10.0),
