@@ -203,7 +203,11 @@ impl App {
             #[cfg(not(any(windows, target_os = "macos")))]
             let active = false;
             if ui
-                .button(if active { "查看请求" } else { "发送 / 接收" })
+                .button(if active {
+                    "查看请求"
+                } else {
+                    "发送 / 接收"
+                })
                 .clicked()
             {
                 self.navigate_to(Page::Clipboard);

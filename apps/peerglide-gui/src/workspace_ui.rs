@@ -379,7 +379,8 @@ impl App {
                 DeviceTab::Permissions
             };
         }
-        let permissions_open = self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open;
+        let permissions_open =
+            self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open;
         let popup_id = context_control_id("local-permissions");
         let popup_mix = motion::expand_amount(ui.ctx(), popup_id, permissions_open);
         if popup_mix > 0.0 {
@@ -589,11 +590,24 @@ impl App {
                 app.context_primary(ui);
             }
             if compact && app.child.is_some() && view.action == desktop_state::Action::None {
-                let native = app.active_mode == Some(SessionMode::Native) || app.routed_active;
-                if native {
+                let active = (app.active_mode == Some(SessionMode::Native) || app.routed_active)
+                    && app.connected
+                    && matches!(
+                        app.input_state,
+                        Some(
+                            WorkerInputState::Local
+                                | WorkerInputState::ControllingRemote
+                                | WorkerInputState::ReceivingRemote
+                        )
+                    );
+                if active {
                     ui.label("键鼠协同");
                     let input = app.input_short();
-                    ui.label(desktop_style::status_text(input.0, app.config.dark, input.1));
+                    ui.label(desktop_style::status_text(
+                        input.0,
+                        app.config.dark,
+                        input.1,
+                    ));
                     if session_toggle(ui, true, true).clicked() {
                         app.stop();
                     }
@@ -601,8 +615,8 @@ impl App {
                     ui,
                     context_control_id("session-toggle"),
                     Icon::Stop,
-                    "停止通信",
-                    Some("停止通信"),
+                    "停止当前会话",
+                    Some("停止"),
                     false,
                 )
                 .clicked()
@@ -1134,7 +1148,11 @@ fn session_toggle(ui: &mut egui::Ui, running: bool, enabled: bool) -> egui::Resp
     let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 22.0), egui::Sense::hover());
     let response = ui
         .add_enabled_ui(enabled, |ui| {
-            ui.interact(rect, context_control_id("session-toggle"), egui::Sense::click())
+            ui.interact(
+                rect,
+                context_control_id("session-toggle"),
+                egui::Sense::click(),
+            )
         })
         .inner;
     let name = if running {
@@ -1151,7 +1169,11 @@ fn session_toggle(ui: &mut egui::Ui, running: bool, enabled: bool) -> egui::Resp
     let painter = ui.painter();
     painter.rect_filled(rect, 11.0, fill);
     let offset = if running { 8.0 } else { -8.0 };
-    painter.circle_filled(rect.center() + egui::vec2(offset, 0.0), 8.0, egui::Color32::WHITE);
+    painter.circle_filled(
+        rect.center() + egui::vec2(offset, 0.0),
+        8.0,
+        egui::Color32::WHITE,
+    );
     if response.has_focus() {
         let stroke = egui::Stroke::new(2.0, tokens::accent_color(ui.visuals().dark_mode));
         painter.rect_stroke(rect.expand(2.0), 13.0, stroke, egui::StrokeKind::Outside);
@@ -3084,6 +3106,10 @@ mod tests {
                 assert!(!painted(&output, "100%"));
                 assert!(!painted(&output, "左侧"));
                 assert!(!painted(&output, "文件与剪贴板"));
+                assert!(painted(
+                    &output,
+                    if paired { "未连接" } else { "尚未连接" }
+                ));
                 if paired {
                     assert!(painted(&output, &app.config.peer_name));
                     assert!(painted(&output, desktop_ui::local_device_name()));

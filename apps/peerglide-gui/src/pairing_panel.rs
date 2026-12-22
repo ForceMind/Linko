@@ -445,7 +445,11 @@ impl Panel {
         } else {
             104.0
         };
-        let footer_room = if phase == Phase::Verified { 135.0 } else { 56.0 };
+        let footer_room = if phase == Phase::Verified {
+            135.0
+        } else {
+            56.0
+        };
         let chrome = art_height + footer_room + 100.0;
         let top_gap = ((room - body_height - chrome) * 0.5).max(4.0);
         let body_height = body_height.min(room - top_gap - chrome).max(1.0);
@@ -690,9 +694,8 @@ impl Panel {
         let preparing =
             needs_identity && !self.supervisor.needs_poll() && phase != Phase::Completed;
         let verifying = entering_code && self.join_entry;
-        let has_primary = preparing
-            || verifying
-            || matches!(phase, Phase::Verified | Phase::Completed);
+        let has_primary =
+            preparing || verifying || matches!(phase, Phase::Verified | Phase::Completed);
         let width = if has_primary {
             ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).max(1.0)
         } else {
@@ -738,7 +741,7 @@ impl Panel {
                 .clicked()
         {
             app.page = super::Page::Devices;
-            app.device_tab = super::DeviceTab::Layout;
+            app.device_tab = super::DeviceTab::Device;
             self.open = false;
         }
     }

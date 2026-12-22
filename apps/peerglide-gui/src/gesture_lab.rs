@@ -420,8 +420,7 @@ impl GestureLab {
             ui.ctx().request_repaint();
         }
         ui.horizontal_wrapped(|ui| {
-            if super::shell_ui::icon_button(ui, super::icons::Icon::Recover, "重试", true)
-                .clicked()
+            if super::shell_ui::icon_button(ui, super::icons::Icon::Recover, "重试", true).clicked()
             {
                 self.cancel();
                 self.samples.clear();

@@ -171,14 +171,17 @@ pub(super) fn v3_art(ui: &egui::Ui, rect: Rect, name: &str) {
             }
         }
         let image = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
-        let texture = ui.ctx().load_texture("linko-controls", image, Default::default());
+        let texture = ui
+            .ctx()
+            .load_texture("linko-controls", image, Default::default());
         ui.ctx().data_mut(|m| m.insert_temp(key, texture.clone()));
         texture
     });
     let uv = Rect::from_min_size(egui::pos2(x / 1254., y / 1254.), egui::vec2(w, h) / 1254.);
     let scale = (rect.width() / w).min(rect.height() / h);
     let dest = Rect::from_center_size(rect.center(), egui::vec2(w, h) * scale);
-    ui.painter().image(texture.id(), dest, uv, egui::Color32::WHITE);
+    ui.painter()
+        .image(texture.id(), dest, uv, egui::Color32::WHITE);
 }
 
 #[cfg(test)]

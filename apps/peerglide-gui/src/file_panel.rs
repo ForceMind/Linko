@@ -166,7 +166,11 @@ impl Panel {
             Some((name, label))
         } else {
             self.paused.as_ref().map(|paused| {
-                let label = if paused.confirmed { "已暂停" } else { "可重试" };
+                let label = if paused.confirmed {
+                    "已暂停"
+                } else {
+                    "可重试"
+                };
                 (task_label(&paused.request), label)
             })
         }) else {

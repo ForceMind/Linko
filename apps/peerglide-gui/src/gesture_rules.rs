@@ -69,7 +69,8 @@ fn gesture_icon(ui: &mut egui::Ui, id: u32) {
     };
     let position = |p: [f32; 2]| rect.min + egui::vec2(rect.width() * p[0], rect.height() * p[1]);
     let stroke = egui::Stroke::new(2.5, tokens::accent_color(ui.visuals().dark_mode));
-    ui.painter().circle_filled(position(path[0]), 2.8, stroke.color);
+    ui.painter()
+        .circle_filled(position(path[0]), 2.8, stroke.color);
     for pair in path.windows(2) {
         ui.painter()
             .line_segment([position(pair[0]), position(pair[1])], stroke);

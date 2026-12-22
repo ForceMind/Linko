@@ -17,13 +17,8 @@ impl App {
                 SettingsSection::Overview => "",
             };
             ui.horizontal_wrapped(|ui| {
-                if crate::shell_ui::icon_button(
-                    ui,
-                    Icon::Arrow(Direction::Left),
-                    "返回设置",
-                    true,
-                )
-                .clicked()
+                if crate::shell_ui::icon_button(ui, Icon::Arrow(Direction::Left), "返回设置", true)
+                    .clicked()
                 {
                     self.settings_section = SettingsSection::Overview;
                 }
