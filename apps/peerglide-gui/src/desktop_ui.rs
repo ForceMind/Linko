@@ -517,7 +517,12 @@ impl App {
         }
     }
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
-        self.subpage_header(ui, "快捷键", Page::Displays);
+        let back = if self.sidebar_open {
+            Page::Displays
+        } else {
+            Page::Settings
+        };
+        self.subpage_header(ui, "快捷键", back);
         desktop_style::card(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width().min(680.0));
             ui.strong("键鼠协同");
@@ -606,8 +611,7 @@ impl App {
             }
         });
     }
-    pub(super) fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.subpage_header(ui, "设置", Page::Displays);
+    pub(super) fn settings_details(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.application_menu_error.is_some() {
             desktop_style::card(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width().min(680.0));
@@ -642,6 +646,7 @@ impl App {
         segmented(ui, &mut self.settings_section, &SETTINGS_SECTIONS);
         ui.add_space(18.0);
         match self.settings_section {
+            SettingsSection::Overview => {}
             SettingsSection::General => {
                 desktop_style::card(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width().min(680.0));
@@ -785,14 +790,10 @@ impl App {
                 });
                 ui.add_space(14.0);
             }
-            SettingsSection::Advanced => {
-                egui::CollapsingHeader::new("高级诊断").show(ui, |ui| {
-                    self.diagnostics(ui);
-                });
-            }
+            SettingsSection::Advanced => self.diagnostics(ui),
         }
     }
-    /// Advanced diagnostics, collapsed by default.
+    /// Explicitly opened from the settings menu or the local device.
     fn diagnostics(&mut self, ui: &mut egui::Ui) {
         ui.strong("本GUI进程的系统权限");
         ui.weak("只在点击时读取，不申请或修改权限。实际输入进程会独立复查。");
@@ -1436,6 +1437,9 @@ impl App {
         }
     }
     pub(super) fn navigate_to(&mut self, page: Page) {
+        if page == Page::Settings {
+            self.settings_section = SettingsSection::Overview;
+        }
         self.page = page;
         self.screen_drag = None;
         self.context_menu = None;
@@ -1521,11 +1525,9 @@ impl App {
             None => (),
         }
     }
-    /// The compact canvas keeps recovery in the bottom bar, outside scrollable content.
+    /// Recovery is always in the fixed bar, including compact layouts.
     pub(super) fn safety_controls(&mut self, ui: &mut egui::Ui) {
-        if !self.compact_workspace() {
-            self.emergency_button(ui);
-        }
+        self.emergency_button(ui);
         self.session_stop_button(ui);
     }
 
@@ -1540,10 +1542,7 @@ impl App {
     }
 
     fn session_stop_button(&mut self, ui: &mut egui::Ui) {
-        if self.child.is_some()
-            || self.sidebar_open
-            || !matches!(self.page, Page::Displays | Page::Devices)
-        {
+        if self.child.is_some() || self.sidebar_open {
             let stop = ui.add_enabled(self.child.is_some(), |ui: &mut egui::Ui| {
                 shell_ui::icon_button(ui, Icon::Stop, "停止协同", true)
             });
@@ -1553,7 +1552,7 @@ impl App {
         }
         // The capsule carries the recovery state; this entry opens the full guidance.
         if (self.stopping.is_some() || self.recovery_blocked)
-            && shell_ui::icon_button(ui, Icon::Warning, "查看恢复状态", true).clicked()
+            && shell_ui::icon_button(ui, Icon::Warning, "查看恢复状态", self.sidebar_open).clicked()
         {
             self.dialog = Some(Dialog::Recovery);
         }
@@ -1599,17 +1598,7 @@ impl App {
             )
             .show(root, |ui| self.title_bar(ui, window_width));
         egui::Panel::bottom("status").show(root, |ui| {
-            if self.compact_workspace() {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 38.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| self.emergency_button(ui),
-                );
-            }
             ui.horizontal_wrapped(|ui| {
-                if !self.compact_workspace() {
-                    ui.small("Linko / 屏跃");
-                }
                 if !self.notice.is_empty() {
                     ui.separator();
                     let mut summary: String = self.notice.chars().take(64).collect();
@@ -1625,17 +1614,19 @@ impl App {
         });
         let expanded = self.sidebar_open;
         let sidebar_mix = motion::sidebar_mix(&ctx, egui::Id::unique("linko-sidebar"), expanded);
-        egui::Panel::left("navigation")
-            .exact_size(motion::sidebar_width_for(sidebar_mix))
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(tokens::canvas_color(self.config.dark))
-                    .inner_margin(egui::Margin::symmetric(shell_ui::SIDEBAR_MARGIN, 8)),
-            )
-            .show(root, |ui| {
-                ui.add_enabled_ui(!self.pairing_panel.open, |ui| self.sidebar(ui, sidebar_mix));
-            });
+        if expanded || sidebar_mix > 0.0 {
+            egui::Panel::left("navigation")
+                .exact_size(motion::sidebar_width_for(sidebar_mix))
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(tokens::canvas_color(self.config.dark))
+                        .inner_margin(egui::Margin::symmetric(shell_ui::SIDEBAR_MARGIN, 8)),
+                )
+                .show(root, |ui| {
+                    ui.add_enabled_ui(!self.pairing_panel.open, |ui| self.sidebar(ui, sidebar_mix));
+                });
+        }
         if self.page != Page::GestureLab && self.page != Page::GestureRules
             || self.child.is_some()
             || self.mouse_tab != MouseTab::Practice
@@ -1669,7 +1660,10 @@ impl App {
                     self.pairing_panel = pairing;
                     return;
                 }
-                if matches!(self.page, Page::GestureLab | Page::GestureRules) {
+                if self.sidebar_open && self.page == Page::Settings {
+                    self.subpage_header(ui, "设置", Page::Displays);
+                }
+                if self.sidebar_open && matches!(self.page, Page::GestureLab | Page::GestureRules) {
                     self.subpage_header(ui, "手势", Page::Shortcuts);
                 }
                 egui::ScrollArea::vertical()

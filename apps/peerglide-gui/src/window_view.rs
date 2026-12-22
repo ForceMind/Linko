@@ -60,18 +60,23 @@ impl Panel {
         *self = Self::default();
     }
 
-    pub(super) fn preview(&self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn preview(&self, ui: &egui::Ui, area: egui::Rect) -> bool {
         let Some((at, texture)) = &self.image else {
             return false;
         };
         if at.elapsed() >= Duration::from_secs(2) {
             return false;
         }
-        let width = ui.available_width().min(640.0);
-        ui.vertical_centered(|ui| {
-            let size = egui::vec2(width, width / texture.aspect_ratio());
-            ui.image((texture.id(), size));
-        });
+        let ratio = texture.aspect_ratio();
+        let width = area.width().min(area.height() * ratio);
+        let size = egui::vec2(width, width / ratio);
+        let rect = egui::Rect::from_center_size(area.center(), size);
+        ui.painter_at(area).image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
         true
     }
 }
@@ -264,7 +269,6 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(((ui.available_width() - 310.0) * 0.5).max(0.0));
             let select = ui
                 .add_enabled(enabled, desktop_style::primary("选择窗口"))
                 .clicked();
@@ -277,16 +281,14 @@ impl App {
                 }
                 ui.ctx().request_repaint();
             }
-            ui.small(if self.window_view.failed {
-                "未能继续，请重试"
-            } else if !session::available() {
-                "未安装窗口组件"
-            } else if !enabled {
-                "请先配对"
-            } else {
-                "仅观看 · 最多 10 分钟"
-            });
         });
+        if self.window_view.failed {
+            ui.label("未能继续，请重试");
+        } else if !session::available() {
+            ui.label("未安装窗口组件");
+        } else if !enabled {
+            ui.label("请先配对并打开可写窗口");
+        }
     }
 }
 
@@ -350,7 +352,9 @@ mod tests {
             let panel = &viewer.window_view;
             let (stamp, texture) = panel.image.as_ref().context("lost preview")?;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert!(panel.preview(ui));
+                let size = egui::vec2(ui.available_width().min(640.0), 480.0);
+                let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                assert!(panel.preview(ui, area));
             });
             let shapes = std::mem::take(&mut output.shapes);
             let meshes = ctx.tessellate(shapes, output.pixels_per_point);

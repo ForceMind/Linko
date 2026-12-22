@@ -148,6 +148,67 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    /// Compact status for the sharing overview. Approval and drag handling
+    /// continue to use the existing file page.
+    pub(super) fn sharing_summary(&mut self, app: &mut App, ui: &mut egui::Ui) -> bool {
+        let Some((name, label)) = (if let Some(active) = &self.active {
+            let name = active
+                .offer
+                .as_ref()
+                .map_or_else(|| task_label(&active.request), |offer| offer.name.as_str());
+            let label = if active.stopping {
+                "正在停止"
+            } else if active.offer.is_some() {
+                "等待接收确认"
+            } else {
+                "文件任务进行中"
+            };
+            Some((name, label))
+        } else {
+            self.paused.as_ref().map(|paused| {
+                let label = if paused.confirmed { "已暂停" } else { "可重试" };
+                (task_label(&paused.request), label)
+            })
+        }) else {
+            if !self.notice.is_empty() {
+                ui.add(egui::Label::new(&self.notice).truncate())
+                    .on_hover_text(&self.notice);
+            }
+            return false;
+        };
+        ui.add(egui::Label::new(name).truncate())
+            .on_hover_text(name);
+        if let Some(progress) = self.progress {
+            progress_meter(ui, progress, self.active.is_none());
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.small(label);
+            if self.active.is_some() {
+                if ui
+                    .add_enabled(self.can_pause(), egui::Button::new("暂停"))
+                    .clicked()
+                {
+                    self.pause(app);
+                }
+            } else if ui
+                .add_enabled(
+                    data_access::ready(app) && !self.edge_active(),
+                    egui::Button::new("继续"),
+                )
+                .clicked()
+            {
+                if let Err(error) = self.resume_paused(app) {
+                    self.notice = error.to_string();
+                }
+            }
+        });
+        if !self.notice.is_empty() {
+            ui.add(egui::Label::new(&self.notice).truncate())
+                .on_hover_text(&self.notice);
+        }
+        true
+    }
+
     pub(super) fn is_active(&self) -> bool {
         #[cfg(any(all(windows, target_env = "msvc"), target_os = "macos"))]
         if self.export.active()

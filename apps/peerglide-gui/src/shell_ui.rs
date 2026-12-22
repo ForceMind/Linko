@@ -28,7 +28,7 @@ impl App {
         matches!(self.page, Page::Devices | Page::Displays)
     }
 
-    /// Title bar: sidebar switch and brand, status capsule, then the fixed safety controls.
+    /// Keep navigation stationary across page changes and leave recovery outside its gate.
     pub(super) fn title_bar(&mut self, ui: &mut egui::Ui, window_width: f32) {
         ui.spacing_mut().item_spacing.x = tokens::SPACE_SM;
         let expanded = self.sidebar_open;
@@ -41,26 +41,72 @@ impl App {
                 } else {
                     "展开侧栏"
                 };
-                let toggle = icon_button(ui, Icon::Sidebar, label, false);
+                let toggle = desktop_style::brand_mark(ui).on_hover_text(label);
+                toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
                 self.record_layout_control("nav_sidebar", &toggle, ui.clip_rect());
-                if toggle.clicked() {
+                if toggle.clicked() && !self.pairing_panel.open {
                     self.sidebar_open = !expanded;
                 }
-                if expanded || !self.on_home() {
-                    desktop_style::brand_mark(ui);
-                    ui.label(desktop_style::semibold("屏跃", 17.0));
+                ui.label(desktop_style::semibold("Linko", 22.0));
+                if !expanded {
+                    let extra = (window_width - 920.0).max(0.0);
+                    ui.add_space(132.0 + extra * 0.5);
+                    ui.add_enabled_ui(!self.pairing_panel.open, |ui| self.top_navigation(ui));
                 }
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 40.0),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         self.safety_controls(ui);
-                        let free = ui.available_rect_before_wrap();
-                        self.status_capsule(ui, free, window_width);
+                        if expanded {
+                            let free = ui.available_rect_before_wrap();
+                            self.status_capsule(ui, free, window_width);
+                        }
                     },
                 );
             },
         );
+    }
+
+    fn top_navigation(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let fill = ui.visuals().widgets.inactive.bg_fill;
+        egui::Frame::NONE
+            .fill(fill)
+            .corner_radius(24)
+            .inner_margin(4)
+            .stroke(egui::Stroke::new(1.0, tokens::line_color(dark)))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 3],
+                blur: 14,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(16),
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().interact_size.y = 32.0;
+                for (page, icon, label, key) in [
+                    (Page::Displays, Icon::Device, "工作区", "nav_layout"),
+                    (Page::Sharing, Icon::Folder, "共享", "nav_sharing"),
+                    (Page::GestureLab, Icon::Gesture, "手势", "nav_gestures"),
+                    (Page::Settings, Icon::Sliders, "设置", "nav_settings"),
+                ] {
+                    let selected = match self.page {
+                        Page::Home => page == Page::Displays,
+                        Page::Shortcuts => page == Page::Settings,
+                        current => view_key(current) == view_key(page),
+                    };
+                    let response = icon_control(ui, icon, label, true, selected, false);
+                    self.record_layout_control(key, &response, ui.clip_rect());
+                    if response.clicked() {
+                        self.navigate_to(page);
+                        self.device_tab = DeviceTab::Device;
+                        if page == Page::GestureLab {
+                            self.mouse_tab = MouseTab::Practice;
+                        }
+                    }
+                }
+            });
     }
 
     /// The capsule always carries its short text; the full title and detail are its hover.
@@ -573,7 +619,11 @@ fn paint_control_surface(
     if response.is_pointer_button_down_on() {
         fill = widgets.active.weak_bg_fill;
     }
-    let radius = f32::from(tokens::RADIUS_CONTROL);
+    let radius = if framed {
+        f32::from(tokens::RADIUS_CONTROL)
+    } else {
+        rect.height() * 0.5
+    };
     let painter = ui.painter();
     painter.rect_filled(rect, radius, fill);
     let accent = tokens::accent_color(dark);
@@ -585,13 +635,6 @@ fn paint_control_surface(
         egui::Stroke::NONE
     };
     painter.rect_stroke(rect.shrink(0.5), radius, stroke, egui::StrokeKind::Inside);
-    if selected && !framed {
-        let marker = egui::Rect::from_min_size(
-            rect.min + egui::vec2(0.0, tokens::SPACE_SM),
-            egui::vec2(3.0, rect.height() - 2.0 * tokens::SPACE_SM),
-        );
-        painter.rect_filled(marker, 1.5, tokens::faded(accent, select));
-    }
 }
 
 /// Shape per tone, so color is never the only cue (spec 4.3). Waiting states spin only

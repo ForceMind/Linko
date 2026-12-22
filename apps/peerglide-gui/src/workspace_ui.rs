@@ -24,6 +24,8 @@ const CHIP_INSET: f32 = 10.0;
 /// the local screen plus 10 points (`dropped_edge`), so the screens must leave a real drop
 /// zone beside it: at 530 a 920 point window kept about 33 points, now about 79.
 const SIDE_BY_SIDE_W: f32 = 700.0;
+/// Wide workspaces use the full-width device artwork with space for the central seam.
+const WIDE_PAIR_W: f32 = 640.0;
 /// Leave a reachable top and bottom drop target outside the local screen's dead zone.
 const STACKED_LAYOUT_H: f32 = 680.0;
 /// Offsets shorter than this snap instead of rebounding, so a plain click never animates.
@@ -210,13 +212,18 @@ impl App {
             Vec2::new(ui.available_width(), height),
             egui::Sense::hover(),
         );
-        let area = canvas.shrink(20.0);
+        let compact = self.compact_workspace();
+        let mut area = canvas.shrink(20.0);
+        if compact {
+            // Keep the status and device controls clear of the drag targets.
+            area.min.y += 40.0;
+        }
         let zoom = self.workspace_zoom;
         let permissions = registered && self.device_tab == DeviceTab::Permissions;
         let card_width = 286.0;
         let arrange = |edge: &str| {
             let (local, peer) = workspace_rects(area, edge, registered, zoom);
-            if !permissions || local.center().x == peer.center().x {
+            if compact || !permissions || local.center().x == peer.center().x {
                 return (local, peer);
             }
             // Reserve space for the open card without changing stored screen positions.
@@ -297,7 +304,14 @@ impl App {
         let remaining = state.remaining(&ctx);
         let resting_local = local.translate(state.from_local * remaining);
         let resting_peer = match self.screen_drag {
-            Some((_, center, _)) => egui::Rect::from_center_size(center, peer.size()),
+            Some((_, center, _)) => {
+                let lift = if self.desktop_preferences.reduce_motion {
+                    1.0
+                } else {
+                    1.025
+                };
+                egui::Rect::from_center_size(center, peer.size() * lift)
+            }
             None => peer.translate(state.from_peer * remaining),
         };
         let (shown_local, shown_peer) = snapped.unwrap_or((resting_local, resting_peer));
@@ -311,7 +325,7 @@ impl App {
         if locked {
             devices.multiply_opacity(LOCKED_OPACITY);
         }
-        if registered {
+        if registered && !compact {
             let stroke = if snapped.is_some() {
                 let ink = tokens::accent_color(self.config.dark);
                 egui::Stroke::new(2.5, ink)
@@ -353,7 +367,7 @@ impl App {
             badge_scale: motion::badge_scale(state.local_badge.tick(&ctx)),
             spinner_head: head,
         };
-        let local_response = canvas_screen(ui, &devices, local_screen);
+        let (local_response, local_frame) = canvas_screen(ui, &devices, local_screen);
         self.record_layout_control("local_screen", &local_response, ui.clip_rect());
         if local_response.clicked() {
             self.workspace_peer_selected = false;
@@ -365,23 +379,32 @@ impl App {
                 DeviceTab::Permissions
             };
         }
-        if self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open {
-            let origin = if registered && local.center().x != peer.center().x {
+        let permissions_open = self.device_tab == DeviceTab::Permissions && !self.pairing_panel.open;
+        let popup_id = context_control_id("local-permissions");
+        let popup_mix = motion::expand_amount(ui.ctx(), popup_id, permissions_open);
+        if popup_mix > 0.0 {
+            let origin = if compact {
+                egui::pos2(area.center().x - card_width / 2.0 - 14.0, area.top() + 20.0)
+            } else if registered && local.center().x != peer.center().x {
                 egui::pos2(area.center().x - card_width / 2.0 - 14.0, local.top())
             } else {
                 local.right_top() + egui::vec2(8.0, 0.0)
             };
-            let popup = egui::Area::new(context_control_id("local-permissions"))
+            let slide = motion::lerp(tokens::VIEW_SLIDE_PX, 0.0, popup_mix);
+            let popup = egui::Area::new(popup_id.with("card"))
                 .order(egui::Order::Middle)
-                .fixed_pos(origin)
+                .fixed_pos(origin + egui::vec2(0.0, slide))
                 .constrain_to(ui.clip_rect())
                 .show(ui.ctx(), |ui| {
-                    card(ui).inner_margin(14.0).show(ui, |ui| {
-                        ui.set_width(card_width);
-                        self.device_permissions(ui);
+                    ui.multiply_opacity(popup_mix);
+                    ui.add_enabled_ui(permissions_open, |ui| {
+                        card(ui).inner_margin(14.0).show(ui, |ui| {
+                            ui.set_width(card_width.min((canvas.width() - 36.0).max(1.0)));
+                            self.device_permissions(ui);
+                        });
                     });
                 });
-            if !local_response.clicked() && popup.response.clicked_elsewhere() {
+            if permissions_open && !local_response.clicked() && popup.response.clicked_elsewhere() {
                 self.device_tab = DeviceTab::Device;
             }
         }
@@ -411,7 +434,17 @@ impl App {
                 badge_scale: motion::badge_scale(state.peer_badge.tick(&ctx)),
                 spinner_head: head,
             };
-            let peer_response = canvas_screen(ui, &devices, peer_screen);
+            let (peer_response, peer_frame) = canvas_screen(ui, &devices, peer_screen);
+            if compact && (self.screen_drag.is_none() || snapped.is_some()) {
+                paint_screen_seam(
+                    &devices,
+                    local_frame,
+                    peer_frame,
+                    self.connected && self.child.is_some() && self.stopping.is_none(),
+                    snapped.is_some(),
+                    self.config.dark,
+                );
+            }
             if peer_response.clicked() {
                 self.connection_details_open = true;
                 self.workspace_peer_selected = true;
@@ -464,6 +497,9 @@ impl App {
                 }
             });
         }
+        if compact {
+            self.canvas_connection(ui, canvas);
+        }
         ctx.data_mut(|data| data.insert_temp(motion_id, state));
         if self.compact_workspace() && !locked {
             return;
@@ -485,6 +521,61 @@ impl App {
         }
     }
 
+    /// The canvas title reports actual connection state and exposes the same
+    /// guarded enrollment flow as the empty device slot.
+    fn canvas_connection(&mut self, ui: &mut egui::Ui, canvas: egui::Rect) {
+        let (label, tone) = self.connection_short();
+        let label = if label == "未添加" {
+            "尚未连接"
+        } else {
+            label
+        };
+        let ink = desktop_style::status_colors(self.config.dark, tone).1;
+        let painter = ui.painter_at(canvas);
+        let font = egui::FontId::new(16.0, egui::FontFamily::Name("linko-semibold".into()));
+        let galley = painter.layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+        let plus = self.config.fingerprint.is_some();
+        let width = galley.size().x + 22.0 + if plus { 42.0 } else { 0.0 };
+        let center_y = canvas.top() + 29.0;
+        let left = canvas.center().x - width / 2.0;
+        let dot = egui::pos2(left + 4.0, center_y);
+        if tone == Tone::Good {
+            painter.circle_filled(dot, 4.5, ink);
+        } else {
+            value_glyph(
+                &painter,
+                egui::Rect::from_center_size(dot, Vec2::splat(14.0)),
+                ink,
+                tone,
+            );
+        }
+        let at = egui::pos2(left + 18.0, center_y - galley.size().y / 2.0);
+        let label_size = galley.size();
+        painter.galley(at, galley, ui.visuals().text_color());
+        let status = ui.interact(
+            egui::Rect::from_min_size(at, label_size),
+            canvas_control_id("connection-status"),
+            egui::Sense::hover(),
+        );
+        status.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
+        status.on_hover_text(self.peer_connection_label());
+        if plus {
+            let rect = egui::Rect::from_center_size(
+                egui::pos2(left + width - 17.0, center_y),
+                Vec2::splat(CANVAS_BUTTON_SIDE),
+            );
+            let response = ui
+                .add_enabled_ui(self.idle_writable(), |ui| {
+                    ui.put(rect, egui::Button::new("＋").corner_radius(16))
+                })
+                .inner
+                .on_hover_text("添加或重新核验电脑");
+            if response.clicked() {
+                self.open_setup();
+            }
+        }
+    }
+
     /// Keep the main action and details entry in view without reserving columns below the canvas.
     fn workspace_device_detail(&mut self, ui: &mut egui::Ui) {
         let compact = self.compact_workspace();
@@ -493,14 +584,39 @@ impl App {
             ui.add_space(4.0);
             ui.separator();
         }
-        ui.horizontal_wrapped(|ui| {
+        let controls = |ui: &mut egui::Ui, app: &mut Self| {
             if view.action != desktop_state::Action::AddDevice {
-                self.context_primary(ui);
+                app.context_primary(ui);
             }
-            if self.inline_connection_status() {
-                ui.small(view.title).on_hover_text(view.detail);
+            if compact && app.child.is_some() && view.action == desktop_state::Action::None {
+                let native = app.active_mode == Some(SessionMode::Native) || app.routed_active;
+                if native {
+                    ui.label("键鼠协同");
+                    let input = app.input_short();
+                    ui.label(desktop_style::status_text(input.0, app.config.dark, input.1));
+                    if session_toggle(ui, true, true).clicked() {
+                        app.stop();
+                    }
+                } else if canvas_button(
+                    ui,
+                    context_control_id("session-toggle"),
+                    Icon::Stop,
+                    "停止通信",
+                    Some("停止通信"),
+                    false,
+                )
+                .clicked()
+                {
+                    app.stop();
+                }
+            } else if compact
+                && app.child.is_none()
+                && view.action == desktop_state::Action::AddDevice
+            {
+                ui.weak("键鼠协同");
+                let _ = session_toggle(ui, false, false);
             }
-            let open = self.connection_details_open;
+            let open = app.connection_details_open;
             let label = if open {
                 "收起连接详情"
             } else {
@@ -511,18 +627,30 @@ impl App {
                 context_control_id("details"),
                 Icon::Info,
                 label,
-                (!self.compact_workspace()).then_some("设备详情"),
+                (!compact).then_some("设备详情"),
                 open,
             );
-            self.record_layout_control("workspace_details", &response, ui.clip_rect());
+            app.record_layout_control("workspace_details", &response, ui.clip_rect());
             if response.clicked() {
-                self.connection_details_open = !open;
+                app.connection_details_open = !open;
             }
-            if !self.compact_workspace() && ui.button("文件与剪贴板").clicked() {
-                self.connection_details_open = false;
-                self.navigate_to(Page::Transfers);
+            if !compact && ui.button("文件与剪贴板").clicked() {
+                app.connection_details_open = false;
+                app.navigate_to(Page::Transfers);
             }
-        });
+        };
+        if compact {
+            ui.vertical_centered(|ui| {
+                card(ui)
+                    .corner_radius(egui::CornerRadius::same(26))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| controls(ui, self));
+                    });
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| controls(ui, self));
+        }
         if let Some(view) = self.workspace_attention() {
             ui.label(desktop_style::status_text(
                 view.title,
@@ -1000,6 +1128,37 @@ impl App {
     }
 }
 
+/// Session switch is an action on the currently running worker, never a
+/// preference or a shortcut around the explicit start confirmation.
+fn session_toggle(ui: &mut egui::Ui, running: bool, enabled: bool) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 22.0), egui::Sense::hover());
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.interact(rect, context_control_id("session-toggle"), egui::Sense::click())
+        })
+        .inner;
+    let name = if running {
+        "停止键鼠协同"
+    } else {
+        "键鼠协同尚未开启"
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    let fill = if running {
+        tokens::accent_color(ui.visuals().dark_mode)
+    } else {
+        ui.visuals().widgets.inactive.bg_fill
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 11.0, fill);
+    let offset = if running { 8.0 } else { -8.0 };
+    painter.circle_filled(rect.center() + egui::vec2(offset, 0.0), 8.0, egui::Color32::WHITE);
+    if response.has_focus() {
+        let stroke = egui::Stroke::new(2.0, tokens::accent_color(ui.visuals().dark_mode));
+        painter.rect_stroke(rect.expand(2.0), 13.0, stroke, egui::StrokeKind::Outside);
+    }
+    response.on_hover_text(name)
+}
+
 fn local_system_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "macOS"
@@ -1267,7 +1426,11 @@ struct ScreenView<'a> {
 
 /// Paint one screen with its selection ring (M2), focus ring and status badge, as a
 /// focusable button named after the device and its status.
-fn canvas_screen(ui: &egui::Ui, painter: &egui::Painter, view: ScreenView<'_>) -> egui::Response {
+fn canvas_screen(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    view: ScreenView<'_>,
+) -> (egui::Response, egui::Rect) {
     let response = ui.interact(view.target, view.id, egui::Sense::click());
     let label = format!("{} · {}", view.name, view.status);
     let enabled = ui.is_enabled();
@@ -1277,12 +1440,99 @@ fn canvas_screen(ui: &egui::Ui, painter: &egui::Painter, view: ScreenView<'_>) -
     let focused = response.has_focus();
     let frame = draw_workspace_device(ui, painter, view.shown, view.name, view.kind, ring, focused);
     let badge = (view.badge, view.badge_scale, view.spinner_head);
-    paint_badge(painter, frame.right_top(), badge, ui.visuals());
+    if !matches!(view.badge, Badge::Local | Badge::Connected) {
+        paint_badge(painter, frame.right_top(), badge, ui.visuals());
+    }
     let hover = match view.hint {
         Some(hint) => format!("{label}\n{hint}"),
         None => label,
     };
-    response.on_hover_text(hover)
+    (response.on_hover_text(hover), frame)
+}
+
+/// Mark the two facing display edges and the safe connecting path. Keep the
+/// disconnected seam muted, so a spatial arrangement alone never implies a
+/// running input session.
+fn paint_screen_seam(
+    painter: &egui::Painter,
+    local: egui::Rect,
+    peer: egui::Rect,
+    connected: bool,
+    snapping: bool,
+    dark: bool,
+) {
+    let delta = peer.center() - local.center();
+    let horizontal = delta.x.abs() >= delta.y.abs();
+    let (a, b, axis) = if horizontal {
+        let y = (local.center().y + peer.center().y) * 0.5;
+        let a = if delta.x >= 0.0 {
+            local.right()
+        } else {
+            local.left()
+        };
+        let b = if delta.x >= 0.0 {
+            peer.left()
+        } else {
+            peer.right()
+        };
+        (
+            egui::pos2(a, y.clamp(local.top(), local.bottom())),
+            egui::pos2(b, y.clamp(peer.top(), peer.bottom())),
+            egui::vec2(1.0, 0.0),
+        )
+    } else {
+        let x = (local.center().x + peer.center().x) * 0.5;
+        let a = if delta.y >= 0.0 {
+            local.bottom()
+        } else {
+            local.top()
+        };
+        let b = if delta.y >= 0.0 {
+            peer.top()
+        } else {
+            peer.bottom()
+        };
+        (
+            egui::pos2(x.clamp(local.left(), local.right()), a),
+            egui::pos2(x.clamp(peer.left(), peer.right()), b),
+            egui::vec2(0.0, 1.0),
+        )
+    };
+    let ink = if connected || snapping {
+        tokens::accent_color(dark)
+    } else {
+        tokens::muted_color(dark)
+    };
+    let normal = egui::vec2(-axis.y, axis.x);
+    let marker = normal * 12.0;
+    let mid = a.lerp(b, 0.5);
+    painter.line_segment([a, b], egui::Stroke::new(1.3, ink));
+    for point in [a, b] {
+        painter.line_segment(
+            [point - marker, point + marker],
+            egui::Stroke::new(if snapping { 5.0 } else { 3.0 }, ink),
+        );
+    }
+    let fill = if dark {
+        egui::Color32::from_rgb(40, 39, 54)
+    } else {
+        egui::Color32::WHITE
+    };
+    painter.circle_filled(
+        mid + egui::vec2(0.0, 2.0),
+        13.0,
+        egui::Color32::from_black_alpha(12),
+    );
+    painter.circle_filled(mid, 13.0, fill);
+    painter.circle_stroke(mid, 13.0, egui::Stroke::new(1.0, tokens::line_color(dark)));
+    let stroke = egui::Stroke::new(1.6, ink);
+    let start = mid - axis * 6.0;
+    let end = mid + axis * 6.0;
+    painter.line_segment([start, end], stroke);
+    for (tip, inward) in [(start, axis), (end, -axis)] {
+        painter.line_segment([tip, tip + inward * 3.5 + normal * 3.5], stroke);
+        painter.line_segment([tip, tip + inward * 3.5 - normal * 3.5], stroke);
+    }
 }
 
 /// Badge disc at `center` with a cut-out ring in the surface color. `badge` carries the
@@ -1511,9 +1761,10 @@ fn draw_workspace_device(
     ring: f32,
     focused: bool,
 ) -> egui::Rect {
-    let label_height = node.height() * 0.20;
+    let label_height = (node.height() * 0.20).min(40.0);
     let image_area =
         egui::Rect::from_min_max(node.min, egui::pos2(node.max.x, node.max.y - label_height));
+    let local = kind.is_some();
     let artwork = match kind {
         None => visual_assets::peer_screen(ui.ctx()),
         Some(visual_assets::DeviceKind::Unknown) => {
@@ -1591,10 +1842,26 @@ fn draw_workspace_device(
             egui::FontId::new(15.0, egui::FontFamily::Name("linko-semibold".into())),
             ui.visuals().text_color(),
         );
-        let title_rect = egui::Align2::CENTER_TOP.anchor_size(
+        let mut title_rect = egui::Align2::CENTER_TOP.anchor_size(
             egui::pos2(node.center().x, image_area.max.y + 5.0),
             title.size(),
         );
+        if local && title.size().x + 54.0 <= node.width() {
+            title_rect = title_rect.translate(egui::vec2(-26.0, 0.0));
+            let (fill, ink) = desktop_style::selection_colors(ui);
+            let badge = egui::Rect::from_min_size(
+                egui::pos2(title_rect.right() + 9.0, title_rect.center().y - 10.0),
+                egui::vec2(43.0, 20.0),
+            );
+            labels.rect_filled(badge, 10.0, fill);
+            labels.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                "本机",
+                egui::FontId::proportional(11.5),
+                ink,
+            );
+        }
         if node.contains_rect(title_rect) {
             labels.galley(title_rect.min, title, ui.visuals().text_color());
         }
@@ -1610,9 +1877,16 @@ fn workspace_rects(
 ) -> (egui::Rect, egui::Rect) {
     let vertical = paired && matches!(edge, "top" | "bottom");
     let height_budget = if vertical { STACKED_LAYOUT_H } else { 240.0 };
-    let scale = (canvas.width() / if vertical { 270.0 } else { SIDE_BY_SIDE_W })
+    let width_budget = if vertical {
+        270.0
+    } else if canvas.width() >= 740.0 {
+        WIDE_PAIR_W
+    } else {
+        SIDE_BY_SIDE_W
+    };
+    let scale = (canvas.width() / width_budget)
         .min(canvas.height() / height_budget)
-        .clamp(0.0, 1.85);
+        .clamp(0.0, 2.2);
     let zoom = if zoom.is_finite() {
         zoom.clamp(0.6, 1.0)
     } else {
