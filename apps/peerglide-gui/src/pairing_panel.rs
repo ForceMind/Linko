@@ -466,7 +466,7 @@ impl Panel {
             };
             let dark = ui.visuals().dark_mode;
             ui.allocate_ui_with_layout(
-                egui::vec2(width + 42.0, 0.0),
+                egui::vec2(width + 42.0, (room - top_gap).max(1.0)),
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
                     desktop_style::card(ui)

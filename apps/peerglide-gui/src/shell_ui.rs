@@ -50,7 +50,7 @@ impl App {
                 ui.label(desktop_style::semibold("Linko", 22.0));
                 if !expanded {
                     let extra = (window_width - 920.0).max(0.0);
-                    ui.add_space(132.0 + extra * 0.5);
+                    ui.add_space(161.0 + extra * 0.5);
                     ui.add_enabled_ui(!self.pairing_panel.open, |ui| self.top_navigation(ui));
                 }
                 ui.allocate_ui_with_layout(

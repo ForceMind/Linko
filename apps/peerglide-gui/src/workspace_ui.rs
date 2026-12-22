@@ -489,6 +489,13 @@ impl App {
                     "＋"
                 };
                 let response = ui.put(add, egui::Button::new(label).frame(false));
+                if primary && add.height() > 105.0 {
+                    let center = add.center() - egui::vec2(0.0, 34.0);
+                    let rect = egui::Rect::from_center_size(center, Vec2::splat(22.0));
+                    let ink = tokens::accent_color(self.config.dark);
+                    devices.circle_filled(center, 17.0, tokens::faded(ink, 0.12));
+                    Icon::Plus.paint(&devices, rect, ink);
+                }
                 self.record_layout_control("add_device", &response, ui.clip_rect());
                 if primary {
                     self.record_layout_control("primary_action", &response, ui.clip_rect());
@@ -654,13 +661,21 @@ impl App {
             }
         };
         if compact {
-            ui.vertical_centered(|ui| {
-                card(ui)
+            let key = context_control_id("control-width");
+            let width = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(190.0);
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - width) * 0.5).max(0.0));
+                let frame = card(ui)
                     .corner_radius(egui::CornerRadius::same(26))
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| controls(ui, self));
+                        controls(ui, self);
                     });
+                let actual = frame.response.rect.width();
+                if (actual - width).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(key, actual));
+                    ui.ctx().request_repaint();
+                }
             });
         } else {
             ui.horizontal_wrapped(|ui| controls(ui, self));
@@ -1164,7 +1179,7 @@ fn session_toggle(ui: &mut egui::Ui, running: bool, enabled: bool) -> egui::Resp
     let fill = if running {
         tokens::accent_color(ui.visuals().dark_mode)
     } else {
-        ui.visuals().widgets.inactive.bg_fill
+        tokens::line_color(ui.visuals().dark_mode)
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 11.0, fill);

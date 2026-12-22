@@ -494,8 +494,10 @@ impl App {
             MouseTab::Rules => self.gesture_rules.ui(ui, &self.dir, writable),
             MouseTab::Practice => {
                 self.gesture_lab.ui(ui, self.child.is_some());
-                self.gesture_rules
-                    .preview_ui(ui, self.gesture_lab.matched_id());
+                ui.collapsing("规则预览", |ui| {
+                    self.gesture_rules
+                        .preview_ui(ui, self.gesture_lab.matched_id());
+                });
                 self.use_recorded_gesture(ui);
             }
         }
@@ -1597,10 +1599,9 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(16, 6)),
             )
             .show(root, |ui| self.title_bar(ui, window_width));
-        egui::Panel::bottom("status").show(root, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if !self.notice.is_empty() {
-                    ui.separator();
+        if !self.notice.is_empty() {
+            egui::Panel::bottom("status").show(root, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut summary: String = self.notice.chars().take(64).collect();
                     if self.notice.chars().count() > 64 {
                         summary.push('…');
@@ -1609,9 +1610,9 @@ impl App {
                     if ui.small_button("详情").clicked() {
                         self.notice_details = true;
                     }
-                }
+                });
             });
-        });
+        }
         let expanded = self.sidebar_open;
         let sidebar_mix = motion::sidebar_mix(&ctx, egui::Id::unique("linko-sidebar"), expanded);
         if expanded || sidebar_mix > 0.0 {

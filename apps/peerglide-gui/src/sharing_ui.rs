@@ -12,7 +12,7 @@ fn art_title(ui: &mut egui::Ui, art: &str, label: &str) {
         let width = (ui.available_width() * 0.43).min(130.0);
         let (rect, _) = ui.allocate_exact_size(vec2(width, 88.0), Sense::hover());
         crate::visual_assets::v3_art(ui, rect, art);
-        ui.label(desktop_style::heading_text(label));
+        ui.label(desktop_style::semibold(label, 22.0));
     });
     ui.add_space(10.0);
 }
@@ -22,8 +22,9 @@ impl App {
         self.sharing_peer_header(ui);
         ui.add_space(12.0);
         desktop_style::card(ui).inner_margin(18.0).show(ui, |ui| {
-            let height = (ui.ctx().viewport_rect().height() * 0.36).clamp(185.0, 320.0);
+            let height = (ui.ctx().viewport_rect().height() * 0.33).clamp(185.0, 320.0);
             let width = ui.available_width();
+            ui.set_min_width(width);
             if width >= 630.0 {
                 let artwork_width = (width * 0.59).max(240.0);
                 ui.horizontal(|ui| {
@@ -197,21 +198,21 @@ impl App {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(165.0);
             art_title(ui, "clipboard", "剪贴板");
-            ui.weak("纯文本 · PNG");
             #[cfg(any(windows, target_os = "macos"))]
             let active = self.clipboard_panel.is_active();
             #[cfg(not(any(windows, target_os = "macos")))]
             let active = false;
-            if ui
-                .button(if active {
+            ui.horizontal_wrapped(|ui| {
+                let label = if active {
                     "查看请求"
                 } else {
                     "发送 / 接收"
-                })
-                .clicked()
-            {
-                self.navigate_to(Page::Clipboard);
-            }
+                };
+                if ui.button(label).clicked() {
+                    self.navigate_to(Page::Clipboard);
+                }
+                ui.weak("纯文本 · PNG");
+            });
         });
     }
 
