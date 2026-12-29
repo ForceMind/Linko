@@ -1323,6 +1323,8 @@ impl App {
         Ok(())
     }
     fn stop(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.worker_permissions.cancel_permission();
         self.window_view.stop();
         self.cancel_drop_handoffs();
         self.layout_request = None;
@@ -1927,6 +1929,8 @@ impl App {
         }
         self.process_tray_commands(ctx);
         self.poll();
+        #[cfg(target_os = "macos")]
+        self.worker_permissions.poll_permission(ctx);
         if let Some(remaining) = self.worker_permissions.expires_in() {
             ctx.request_repaint_after(remaining);
         }

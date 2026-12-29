@@ -859,7 +859,7 @@ impl App {
                 .on_hover_text(view.detail);
             self.record_layout_control("primary_action", &response, ui.clip_rect());
             if response.clicked() {
-                self.workspace_action(view.action);
+                self.workspace_primary_action(view.action);
             }
         }
     }
