@@ -2559,6 +2559,35 @@ mod tests {
     }
 
     #[test]
+    fn leftward_return_after_receiving_requires_the_mirrored_edge() {
+        let size = (1512.0, 982.0);
+        let incoming = Edge::Right;
+        let hint = layout_hint_once(incoming, incoming, &mut None).unwrap();
+        assert_eq!(hint.suggested(), Edge::Left);
+        for configured in [incoming, hint.suggested()] {
+            let mut gate = EdgeGate::default();
+            gate.require_interior();
+            let mut hits = 0;
+            let mut misses = 0;
+            for sample in 0..1180 {
+                let point = ((1179 - sample) as f64 * 2.0 / 3.0, 490.5);
+                let result = primary_edge_entry(&mut gate, configured, point, size, sample, None);
+                match result {
+                    Ok(0.5) => hits += 1,
+                    Err(Count::EdgeMiss) => misses += 1,
+                    Err(Count::EdgeRearm) if hits == 1 => (),
+                    other => panic!("unexpected crossing result: {other:?}"),
+                }
+            }
+            if configured == incoming {
+                assert_eq!((hits, misses), (0, 1180));
+            } else {
+                assert_eq!(hits, 1);
+            }
+        }
+    }
+
+    #[test]
     fn primary_edge_entry_ignores_secondary_displays_without_rearming() {
         let size = (1920.0, 1080.0);
         let interior = (959.5, 539.5);

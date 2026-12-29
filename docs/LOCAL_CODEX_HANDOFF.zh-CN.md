@@ -1,5 +1,7 @@
 # 屏跃：本机 Codex 接手开发
 
+配对方向（#516）。Actions 52456422815 的 Windows 和 Ubuntu 作业复现全新八位码配对后双方都向右切出。现在仅无旧设置、无旧设备的输码端在配对事务中默认向左，显示码端仍向右。已有布局须在工作区核对。合成左移可以复现全部未命中，现场摘要没有 Mac 的布局方向，不能据此认定真机根因。#3/C06 仍须验证双向触边、首移和恢复。
+
 Mac 授权引导（mac-input-permission-guide）仅由明确的申请按钮触发。同包 peerglide 的 request-input-permission 每次只请求一项。GUI 返回后重新运行只读 diagnose-context，申请进程退出状态不代表授权。拒绝、已授权、双缺和升级后的系统列表归属须在 #3/C06 真机核对。
 
 桌面 V3（desktop-v3，基于 input-media-acceptance）沿用原生 GUI。顶部切换工作区、共享、手势和设置，品牌入口展开设备详情，紧急恢复常驻。设备为角色示意，配对仅在实际展示或输入阶段显示八位码。核对同提交 Actions 的 linko-gui-screenshots，重点检查紧凑布局和授权入口。截图与合成输入不代替 #3/C06。
