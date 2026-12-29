@@ -17,6 +17,7 @@ impl Action {
         match self {
             Self::AddDevice => "添加另一台电脑",
             Self::StartInput => "开启键鼠协同…",
+            Self::CheckPermissions if cfg!(target_os = "macos") => "检查并申请权限…",
             Self::CheckPermissions => "检查本机键鼠权限",
             Self::Connect => "连接电脑 · 仅通信",
             Self::Recovery => "查看恢复指引",

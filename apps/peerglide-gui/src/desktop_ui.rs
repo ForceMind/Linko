@@ -220,6 +220,16 @@ impl App {
             && !self.exit_confirmed
             && self.wizard.is_none()
     }
+    // Only the explicitly labelled primary action may trigger a system prompt.
+    pub(super) fn workspace_primary_action(&mut self, action: desktop_state::Action) {
+        #[cfg(target_os = "macos")]
+        if action == desktop_state::Action::CheckPermissions && self.native_start_available() {
+            self.native_confirmation = false;
+            self.worker_permissions.request_permission();
+            return;
+        }
+        self.workspace_action(action);
+    }
     pub(super) fn workspace_action(&mut self, action: desktop_state::Action) {
         match action {
             desktop_state::Action::CheckPermissions if self.native_start_available() => {
@@ -279,7 +289,7 @@ impl App {
                     )
                     .clicked()
             {
-                self.workspace_action(view.action);
+                self.workspace_primary_action(view.action);
             }
             if self.child.is_some() && ui.button("停止协同").clicked() {
                 self.stop();
@@ -789,6 +799,10 @@ impl App {
                     ui.set_min_width(ui.available_width().min(680.0));
                     let idle = self.child.is_none() && self.stopping.is_none();
                     self.worker_permissions.ui(ui, idle);
+                    #[cfg(target_os = "macos")]
+                    if self.writable() && !self.recovery_blocked && self.dialog.is_none() {
+                        self.worker_permissions.permission_button(ui, idle);
+                    }
                 });
                 ui.add_space(14.0);
             }
@@ -1204,6 +1218,11 @@ impl App {
             .max_height(body_height)
             .show(ui, |ui| {
                 self.worker_permissions.native_start_details(ui);
+                #[cfg(target_os = "macos")]
+                if self.writable() && !self.recovery_blocked {
+                    let idle = permission_idle && self.stopping.is_none();
+                    self.worker_permissions.permission_button(ui, idle);
+                }
                 ui.separator();
                 let points = if routed {
                     routed_start_points()

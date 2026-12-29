@@ -1,4 +1,7 @@
 //! Read-only observations from the actual sibling worker, never input authority.
+//! The macOS permission request runs separately and cannot supply an observation.
+#[cfg(target_os = "macos")]
+mod mac_prompt;
 use super::desktop_ui::{icon_row, safety_point, SafetyPoint};
 use super::icons::{self, Icon};
 use super::{desktop_style, motion};
@@ -275,6 +278,8 @@ fn run_with_timeout(path: &Path, cancel: &AtomicBool, timeout: Duration) -> Outc
 
 #[derive(Default)]
 pub struct Checker {
+    #[cfg(target_os = "macos")]
+    prompt: Option<mac_prompt::Prompt>,
     receiver: Option<mpsc::Receiver<Observation>>,
     cancel: Option<Arc<AtomicBool>>,
     task: Option<std::thread::JoinHandle<()>>,
@@ -285,7 +290,7 @@ impl Checker {
         self.readiness_at(Instant::now())
     }
     fn readiness_at(&self, now: Instant) -> Readiness {
-        if self.receiver.is_some() {
+        if self.needs_poll() {
             return Readiness::Checking;
         }
         let Some(observed) = self.result else {
@@ -309,6 +314,10 @@ impl Checker {
             .filter(|remaining| !remaining.is_zero())
     }
     pub fn needs_poll(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.prompt.is_some() {
+            return true;
+        }
         self.receiver.is_some()
     }
     pub fn poll(&mut self) {
@@ -331,7 +340,7 @@ impl Checker {
         }
     }
     pub(super) fn start(&mut self) {
-        if self.receiver.is_some() {
+        if self.needs_poll() {
             return;
         }
         self.result = None;
@@ -367,7 +376,7 @@ impl Checker {
     fn check_button(&mut self, ui: &mut egui::Ui, idle: bool) {
         if ui
             .add_enabled(
-                idle && self.receiver.is_none(),
+                idle && !self.needs_poll(),
                 egui::Button::new("检查键鼠权限"),
             )
             .clicked()
@@ -770,6 +779,8 @@ mod tests {
     fn checker(checking: bool, observation: Option<(Outcome, Instant)>) -> Checker {
         let result = observation.map(|(outcome, finished)| Observation { outcome, finished });
         Checker {
+            #[cfg(target_os = "macos")]
+            prompt: None,
             receiver: checking.then(|| mpsc::channel().1),
             cancel: None,
             task: None,
@@ -997,6 +1008,8 @@ mod tests {
             })
             .is_ok());
         let mut checker = Checker {
+            #[cfg(target_os = "macos")]
+            prompt: None,
             receiver: Some(rx),
             cancel: None,
             task: None,

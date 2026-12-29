@@ -12,6 +12,8 @@ mod layout_control;
 mod layout_probe;
 mod layout_routes;
 mod multi_peer;
+#[cfg(target_os = "macos")]
+mod permission_request;
 mod pairing_worker;
 mod reconnect;
 mod secondary_layout;
@@ -125,6 +127,10 @@ enum Command {
     /// 在本进程临时隐藏窗口检查触摸板注册与撤销，不捕获或注入输入。
     #[cfg(windows)]
     DiagnoseTouchpad,
+    /// Local GUI only. No session, event tap or input authority.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    RequestInputPermission,
     /// 只读检查本进程的前台/焦点与系统权限，不创建身份或启用输入。
     DiagnoseContext {
         /// 明确输出应用标识（Windows 可能包含个人安装路径）；默认不输出。
@@ -502,6 +508,8 @@ fn main() -> Result<()> {
             println!("touchpad-window/1 {status}");
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Command::RequestInputPermission => permission_request::request(),
         Command::DiagnoseContext {
             include_application_id,
             observe_ms,
