@@ -73,7 +73,12 @@ async fn first_motion_after_grant_in_both_connection_roles() -> Result<()> {
     let mut dialer_status = crate::InputReporter::new(false);
     let mut listener_status = crate::InputReporter::new(false);
     for end in [End::PeerClose, End::PacketLoss, End::Release] {
-        for (source_dials, edge) in [(true, Edge::Right), (false, Edge::Left)] {
+        let mut routes = vec![(true, Edge::Right), (false, Edge::Left)];
+        if end == End::Release {
+            // Also exercise the fresh GUI pair: code display on the left, entrant on the right.
+            routes.extend([(false, Edge::Right), (true, Edge::Left)]);
+        }
+        for (source_dials, edge) in routes {
             let (source, target) = if source_dials {
                 (&mut dialer_status, &mut listener_status)
             } else {
@@ -406,6 +411,21 @@ async fn exercise(
         }
         if native && outbound && end == End::Release {
             let snapshot = diagnostics.snapshot(Phase::End);
+            for stage in [
+                Count::EdgeHit,
+                Count::AcquireSent,
+                Count::Granted,
+                Count::Committed,
+            ] {
+                ensure!(
+                    snapshot.count(stage) == 2,
+                    "missed a source crossing: {stage:?}"
+                );
+            }
+            writeln!(
+                std::io::stdout().lock(),
+                "source crossings verified: source_dials={source_dials} edge={edge:?} count=2"
+            )?;
             ensure!(
                 snapshot.count(Count::EdgeReturn) == 1 && snapshot.count(Count::PeerRelease) == 1,
                 "edge return and peer release were not counted separately"

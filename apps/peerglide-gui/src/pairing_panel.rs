@@ -2075,7 +2075,11 @@ mod tests {
         assert!(b.config.fingerprint.as_deref() == Some(aid.fingerprint().as_str()));
         // A fresh pair must listen on opposite sides before either user edits the layout.
         assert_eq!(a.displayed_edge(), "right");
-        assert_eq!(b.displayed_edge(), "left", "return edge on the code entrant");
+        assert_eq!(
+            b.displayed_edge(),
+            "left",
+            "return edge on the code entrant"
+        );
         for app in [&a, &b] {
             assert!(
                 !app.config.native
