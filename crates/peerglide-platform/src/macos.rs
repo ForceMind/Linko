@@ -2117,6 +2117,16 @@ mod tests {
         ));
 
         let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let left = Point {
+            x: bounds.origin.x,
+            y: bounds.origin.y + bounds.size.height * 0.5,
+        };
+        assert!(!mouse_moved(left, (-12, 0), false));
+        let Captured::Position { x, route, .. } = events.try_recv().unwrap() else {
+            panic!("left edge did not reach the local position queue");
+        };
+        assert_eq!(route, local);
+        assert!(x.abs() <= 1.0);
         let edge = Point {
             x: bounds.origin.x + (bounds.size.width - 1.0).max(0.0),
             y: bounds.origin.y + bounds.size.height * 0.5,

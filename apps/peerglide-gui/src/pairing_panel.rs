@@ -2073,6 +2073,9 @@ mod tests {
         assert!(a.confirmed_fingerprint.is_none() && b.confirmed_fingerprint.is_none());
         assert!(a.config.fingerprint.as_deref() == Some(bid.fingerprint().as_str()));
         assert!(b.config.fingerprint.as_deref() == Some(aid.fingerprint().as_str()));
+        // A fresh pair must listen on opposite sides before either user edits the layout.
+        assert_eq!(a.displayed_edge(), "right");
+        assert_eq!(b.displayed_edge(), "left", "return edge on the code entrant");
         for app in [&a, &b] {
             assert!(
                 !app.config.native
@@ -2100,8 +2103,9 @@ mod tests {
         drop(pb);
         drop(a);
         drop(b);
-        for dir in [aa, bb] {
+        for (dir, expected_edge) in [(aa, "right"), (bb, "left")] {
             let app = App::load(dir);
+            assert_eq!(app.displayed_edge(), expected_edge);
             assert!(!app.pairing_pending());
             app.validate_pairing_receipt()?;
             assert!(
