@@ -98,17 +98,23 @@ fn local_offer_address(ip: IpAddr, listening: SocketAddr) -> Option<String> {
 }
 
 impl Origin {
-    fn capture(app: &App, next: Config) -> Result<Self> {
+    fn capture(app: &App, mut next: Config) -> Result<Self> {
         let local = Identity::load(&app.identity_dir())?.certificate;
         let peer = optional_peer(&app.dir)?;
         anyhow::ensure!(
             peer.as_deref().map(transport::fingerprint) == app.config.fingerprint,
             "旧设备资料不一致，请先核验原文件"
         );
+        let raw = config_store::read(&app.dir.join("settings.json"))?;
+        // The code host defaults to right. Mirror only a fresh joiner's default
+        // in the pending transaction. Even a saved right edge may be deliberate.
+        if !next.listen && peer.is_none() && raw.is_none() && next.edge == "right" {
+            next.edge = "left".into();
+        }
         Ok(Self {
             generation: 0,
             config: app.config.clone(),
-            raw: config_store::read(&app.dir.join("settings.json"))?,
+            raw,
             peer,
             local,
             next,
@@ -1875,6 +1881,21 @@ mod tests {
         }
         anyhow::bail!("GUI配对模型专项超时")
     }
+    #[test]
+    fn first_join_only_mirrors_an_unsaved_default_layout() -> Result<()> {
+        let fixture = crate::tests::Fixture::new()?;
+        let mut app = App::load(fixture.path.clone());
+        Identity::create(&app.identity_dir())?;
+        let mut next = app.config.clone();
+        next.listen = false;
+        assert_eq!(Origin::capture(&app, next.clone())?.next.edge, "left");
+        assert_eq!(app.config.edge, "right");
+        assert!(!app.dir.join("settings.json").exists());
+        app.save_config()?;
+        assert_eq!(Origin::capture(&app, next)?.next.edge, "right");
+        Ok(())
+    }
+
     fn claim_order_case(binary: &Path, case: u8) -> Result<()> {
         let fixture = crate::tests::Fixture::new()?;
         let mut a = App::load(fixture.path.join("a"));
