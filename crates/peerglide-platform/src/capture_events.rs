@@ -323,7 +323,7 @@ mod tests {
         drop(next);
         assert!(events.is_empty());
 
-        let mut closed = Box::pin(events.recv());
+        let mut closed = std::pin::pin!(events.recv());
         assert!(closed.as_mut().poll(&mut cx).is_pending());
         drop(sender);
         assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
