@@ -12,9 +12,9 @@ mod layout_control;
 mod layout_probe;
 mod layout_routes;
 mod multi_peer;
+mod pairing_worker;
 #[cfg(target_os = "macos")]
 mod permission_request;
-mod pairing_worker;
 mod reconnect;
 mod secondary_layout;
 mod session;
